@@ -337,6 +337,7 @@ impl App {
             Target::RunFile => self.run_active_file(),
             Target::MarkdownLink(link) => self.open_markdown_link(link),
             Target::MarkdownToc(target) => self.press_toc(target),
+            Target::EditorOutline(target) => self.press_editor_outline(target),
             Target::MarkdownText(_) => self.click_markdown(x, y),
             Target::MarkdownHandle(element) => self.start_markdown_drag(element, y),
             Target::MarkdownInsert(element, side) => {

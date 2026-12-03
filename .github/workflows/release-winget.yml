@@ -10,8 +10,8 @@ permissions:
 jobs:
   submit:
     if: >-
-      github.repository == 'DEEIX-AI/Winc' && !github.event.release.draft &&
-      !github.event.release.prerelease && !contains(github.event.release.tag_name, '+') &&
+      !github.event.release.draft && !github.event.release.prerelease &&
+      !contains(github.event.release.tag_name, '+') &&
       !contains(github.event.release.tag_name, '-')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

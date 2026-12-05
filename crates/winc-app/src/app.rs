@@ -92,6 +92,7 @@ pub use workspace::global::{GlobalSearch, ResultRow};
 pub(crate) use workspace::outline::{
     OUTLINE_GAP, OUTLINE_TOP, has_children as outline_has_children,
 };
+pub use editor::outline::EditorOutlineTarget;
 pub use workspace::outline::{OutlineEmpty, OutlineKind, OutlineState, OutlineTarget};
 pub use workspace::picker::{
     PICKER_ICON_X, PICKER_MAX_ROWS, PICKER_PAD, PICKER_ROW, PICKER_TEXT_X, PLACES_FOOTER,
@@ -1140,6 +1141,21 @@ impl App {
             self.preview.markdown.toc_shown = false;
             let glow = self.clock(animation::TOC_GLOW);
             self.preview.markdown.toc_glow = glow.map(|clock| (toc(hover), clock));
+        }
+        let outline_toc = |h: Hover| {
+            matches!(
+                h,
+                Hover::EditorOutline(_) | Hover::Scrollbar(Scrollbar::EditorOutline)
+            )
+        };
+        if outline_toc(hover) != outline_toc(self.pointer.hover) {
+            if self.caches.outline_toc.shown {
+                self.caches.outline_toc.close = self.clock(animation::TOC_FADE);
+            }
+            self.caches.outline_toc.rest = outline_toc(hover).then(Instant::now);
+            self.caches.outline_toc.shown = false;
+            let glow = self.clock(animation::TOC_GLOW);
+            self.caches.outline_toc.glow = glow.map(|clock| (outline_toc(hover), clock));
         }
         if self.move_history_card(self.pointer.hover, hover) {
             self.pointer.hover = hover;

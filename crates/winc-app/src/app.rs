@@ -43,6 +43,7 @@ pub use editor::folding::FoldMotion;
 pub(crate) use editor::folding::fold_column;
 pub use editor::format::{FormatState, ToolAnswer};
 pub use editor::hint::NameHint;
+pub use editor::outline::EditorOutlineTarget;
 pub(crate) use editor::scrollbar::{ScrollArea, Scrollbars, ThumbLook};
 pub use editor::sticky::StickyRow;
 pub(crate) use editor::sticky::{place_sticky_rows, sticky_limit};
@@ -1140,6 +1141,21 @@ impl App {
             self.preview.markdown.toc_shown = false;
             let glow = self.clock(animation::TOC_GLOW);
             self.preview.markdown.toc_glow = glow.map(|clock| (toc(hover), clock));
+        }
+        let outline_toc = |h: Hover| {
+            matches!(
+                h,
+                Hover::EditorOutline(_) | Hover::Scrollbar(Scrollbar::EditorOutline)
+            )
+        };
+        if outline_toc(hover) != outline_toc(self.pointer.hover) {
+            if self.caches.outline_toc.shown {
+                self.caches.outline_toc.close = self.clock(animation::TOC_FADE);
+            }
+            self.caches.outline_toc.rest = outline_toc(hover).then(Instant::now);
+            self.caches.outline_toc.shown = false;
+            let glow = self.clock(animation::TOC_GLOW);
+            self.caches.outline_toc.glow = glow.map(|clock| (outline_toc(hover), clock));
         }
         if self.move_history_card(self.pointer.hover, hover) {
             self.pointer.hover = hover;

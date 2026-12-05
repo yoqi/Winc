@@ -196,6 +196,8 @@ pub struct Hits {
     pub(crate) markdown_toc_tops: Vec<f32>,
     /// 标题指示条列出的各标题所在的顶层块，与 `markdown_toc_tops` 对应。
     pub(crate) markdown_toc_blocks: Vec<usize>,
+    /// 上一帧编辑区右上角大纲指示条与悬浮卡片的可点击位置。
+    pub(crate) editor_outline: Vec<(Rect, crate::app::EditorOutlineTarget)>,
     /// 上一帧 Markdown 预览左侧行号栏（含与正文的间距）的宽度，拖动把手据此定位。
     pub(crate) markdown_numbers: f32,
     /// PDF 预览缩略图栏中各页的位置，以及点击后正文滚动到的位置（逻辑像素）。
@@ -275,6 +277,7 @@ impl Hits {
             markdown_toc,
             markdown_toc_tops,
             markdown_toc_blocks,
+            editor_outline,
             markdown_numbers,
             suggest_card,
             search_preview,
@@ -350,6 +353,7 @@ impl Hits {
         markdown_toc.clear();
         markdown_toc_tops.clear();
         markdown_toc_blocks.clear();
+        editor_outline.clear();
         pdf_thumbs.clear();
         pdf_tools.clear();
         *latex_status = Rect::default();

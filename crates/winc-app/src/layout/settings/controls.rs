@@ -89,6 +89,7 @@ impl Setting {
             | Setting::CursorBlinking
             | Setting::EditorLigatures
             | Setting::ItalicComments
+            | Setting::HighlightOutlineSymbols
             | Setting::Outline
             | Setting::LineNumbers
             | Setting::DiffInline

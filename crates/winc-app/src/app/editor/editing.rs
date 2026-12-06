@@ -58,6 +58,11 @@ impl App {
         self.config.editor_italic_comments != Some(false)
     }
 
+    /// 是否突出显示大纲识别到的函数、类等符号（`editor.highlightOutlineSymbols`），默认为是。
+    pub(crate) fn highlight_outline_symbols(&self) -> bool {
+        self.config.editor_highlight_outline_symbols != Some(false)
+    }
+
     /// 返回竖向括号对引导线的显示方式。
     pub(crate) fn bracket_pair_guides(&self) -> winc_config::BracketGuides {
         self.config.bracket_pair_guides.unwrap_or_default()

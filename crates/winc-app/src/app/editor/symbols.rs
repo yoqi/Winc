@@ -247,4 +247,158 @@ impl App {
             (doc.scroll_line, doc.scroll_x) = list.scroll;
         }
     }
+
+    /// 返回文档 `doc` 在编辑区中需要突出显示的大纲符号范围，按 `(line, start_col)` 升序排列。
+    ///
+    /// 若大纲面板已提取当前文档同版本的符号则直接复用；否则按文档版本号缓存提取结果，
+    /// 超过 [`SYNC_OUTLINE_LINES`] 行的文件在后台线程提取，完成前沿用旧结果。
+    pub(crate) fn outline_symbol_spans(
+        &self,
+        doc: &winc_editor::Document,
+    ) -> std::sync::Arc<Vec<OutlineSymbolSpan>> {
+        /// 同步提取符号的行数上限；超过此行数时转入后台线程，避免编辑时阻塞绘制。
+        const SYNC_OUTLINE_LINES: usize = 8000;
+
+        if !self.highlight_outline_symbols() || doc.is_large() || doc.is_pending() {
+            return std::sync::Arc::default();
+        }
+
+        let mut cache = self.caches.outline_highlights.borrow_mut();
+        cache.poll();
+
+        // 移除已关闭文档的缓存，避免长期累积。
+        if cache.docs.len() > self.editor.documents.len().saturating_add(4) {
+            let open: std::collections::HashSet<_> =
+                self.editor.documents.iter().map(|d| d.id).collect();
+            cache.docs.retain(|id, _| open.contains(id));
+        }
+
+        if let Some((rev, spans)) = cache.docs.get(&doc.id)
+            && *rev == doc.revision
+        {
+            return std::sync::Arc::clone(spans);
+        }
+
+        if self.panels.outline.kind == crate::app::OutlineKind::Symbols
+            && self.panels.outline.source() == Some((doc.id, doc.revision))
+        {
+            let spans = std::sync::Arc::new(spans_from_symbols(&self.panels.outline.items));
+            cache
+                .docs
+                .insert(doc.id, (doc.revision, std::sync::Arc::clone(&spans)));
+            return spans;
+        }
+
+        if let Some(items) = self.lsp_symbols(doc) {
+            let spans = std::sync::Arc::new(spans_from_symbols(items));
+            cache
+                .docs
+                .insert(doc.id, (doc.revision, std::sync::Arc::clone(&spans)));
+            return spans;
+        }
+
+        let Some(rope) = doc.text().rope().cloned() else {
+            return std::sync::Arc::default();
+        };
+        let language = doc.highlighter.language();
+
+        let proxy = if rope.len_lines() <= SYNC_OUTLINE_LINES {
+            None
+        } else {
+            self.link.proxy.clone()
+        };
+        let Some(proxy) = proxy else {
+            let items = symbols::symbols(&rope, language);
+            let spans = std::sync::Arc::new(spans_from_symbols(&items));
+            cache
+                .docs
+                .insert(doc.id, (doc.revision, std::sync::Arc::clone(&spans)));
+            return spans;
+        };
+
+        let same_job = cache
+            .pending
+            .as_ref()
+            .is_some_and(|(id, rev, _)| *id == doc.id && *rev == doc.revision);
+        if !same_job {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (id, rev) = (doc.id, doc.revision);
+            std::thread::spawn(move || {
+                let items = symbols::symbols(&rope, language);
+                let spans = std::sync::Arc::new(spans_from_symbols(&items));
+                let _ = tx.send((id, rev, spans));
+                let _ = proxy.send_event(super::UserEvent::Outline);
+            });
+            cache.pending = Some((doc.id, doc.revision, rx));
+        }
+
+        cache
+            .docs
+            .get(&doc.id)
+            .map(|(_, spans)| std::sync::Arc::clone(spans))
+            .unwrap_or_default()
+    }
+}
+
+/// 编辑区中需要突出显示的大纲符号范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutlineSymbolSpan {
+    /// 符号所在行号（从 0 起）。
+    pub line: usize,
+    /// 名字在所在行内的起始列（字符偏移，从 0 起）。
+    pub start_col: usize,
+    /// 名字在所在行内的结束列（字符偏移，不含）。
+    pub end_col: usize,
+    /// 符号种类。
+    pub kind: winc_editor::symbols::SymbolKind,
+}
+
+/// 将提取到的符号列表转换为按 `(line, start_col)` 排序的突出显示范围。
+pub(crate) fn spans_from_symbols(items: &[Symbol]) -> Vec<OutlineSymbolSpan> {
+    let mut spans: Vec<OutlineSymbolSpan> = items
+        .iter()
+        .filter_map(|sym| {
+            let len = sym.name.chars().count();
+            (len > 0).then_some(OutlineSymbolSpan {
+                line: sym.line,
+                start_col: sym.col,
+                end_col: sym.col + len,
+                kind: sym.kind,
+            })
+        })
+        .collect();
+    spans.sort_by_key(|s| (s.line, s.start_col));
+    spans
+}
+
+/// 各文档的大纲符号高亮范围缓存。
+#[derive(Default)]
+pub(crate) struct OutlineHighlightsCache {
+    /// 文档标识对应的 `(版本号, 符号范围列表)`。
+    docs: std::collections::HashMap<DocumentId, (u64, std::sync::Arc<Vec<OutlineSymbolSpan>>)>,
+    /// 后台正在提取的结果。
+    pending: Option<(
+        DocumentId,
+        u64,
+        std::sync::mpsc::Receiver<(DocumentId, u64, std::sync::Arc<Vec<OutlineSymbolSpan>>)>,
+    )>,
+}
+
+impl OutlineHighlightsCache {
+    /// 接收后台线程完成的符号提取结果并写入缓存。
+    fn poll(&mut self) {
+        let Some((_, _, rx)) = &self.pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((id, rev, spans)) => {
+                self.docs.insert(id, (rev, spans));
+                self.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+            }
+        }
+    }
 }

@@ -116,6 +116,7 @@ settings-editor-line-height = 行高
 settings-editor-font-weight = 字重
 settings-editor-ligatures = 连字
 settings-italic-comments = 斜体注释
+settings-highlight-outline-symbols = 突出显示大纲符号
 settings-tab-width = 制表符长度
 settings-auto-save = 自动保存
 settings-auto-save-off = 关闭
@@ -357,6 +358,7 @@ settings-bracket-guides-horizontal-desc = 用横线连接竖线与不在同一�
 settings-highlight-active-bracket-pair-desc = 用更深的颜色绘制光标所在括号对的引导线
 settings-editor-ligatures-desc = 字体支持时把 ->、=== 等显示为连字
 settings-italic-comments-desc = 以斜体显示代码注释
+settings-highlight-outline-symbols-desc = 在编辑器中加粗并标出大纲识别到的函数、类等符号声明
 settings-render-line-endings-desc = 在行尾标出换行符：↓ LF，↵ CRLF，← CR
 settings-whole-lines-desc = 超过 10000 字符的行不截断，超出部分不着色
 settings-word-wrap-desc = 长行按编辑区宽度折行显示

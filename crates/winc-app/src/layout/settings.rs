@@ -72,6 +72,8 @@ pub enum Setting {
     EditorLigatures,
     /// 代码注释使用斜体（`editor.italicComments`）。
     ItalicComments,
+    /// 突出显示大纲符号（`editor.highlightOutlineSymbols`）。
+    HighlightOutlineSymbols,
     /// Tab 宽度。
     TabWidth,
     /// 自动保存。
@@ -441,6 +443,7 @@ impl Setting {
             S::EditorFontWeight => "editor.fontWeight",
             S::EditorLigatures => "editor.fontLigatures",
             S::ItalicComments => "editor.italicComments",
+            S::HighlightOutlineSymbols => "editor.highlightOutlineSymbols",
             S::TabWidth => "editor.tabWidth",
             S::AutoSave => "editor.autoSave",
             S::HotExit => "editor.hotExit",
@@ -609,6 +612,7 @@ impl Setting {
             Setting::EditorFontWeight => t!("settings-editor-font-weight"),
             Setting::EditorLigatures => t!("settings-editor-ligatures"),
             Setting::ItalicComments => t!("settings-italic-comments"),
+            Setting::HighlightOutlineSymbols => t!("settings-highlight-outline-symbols"),
             Setting::TabWidth => t!("settings-tab-width"),
             Setting::AutoSave => t!("settings-auto-save"),
             Setting::HotExit => t!("settings-hot-exit"),
@@ -819,6 +823,9 @@ impl Setting {
             Setting::RenderLineEndings => Some(t!("settings-render-line-endings-desc")),
             Setting::EditorLigatures => Some(t!("settings-editor-ligatures-desc")),
             Setting::ItalicComments => Some(t!("settings-italic-comments-desc")),
+            Setting::HighlightOutlineSymbols => {
+                Some(t!("settings-highlight-outline-symbols-desc"))
+            }
             Setting::LineNumbers => Some(t!("settings-line-numbers-desc")),
             Setting::DiffInline => Some(t!("settings-diff-inline-desc")),
             Setting::DiffCollapse => Some(t!("settings-diff-collapse-desc")),

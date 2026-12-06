@@ -1,6 +1,7 @@
 //! 字形：按语法着色绘制一行文字，以及自动换行的分段与显示列的计算。
 
 use winc_config::RenderWhitespace;
+use winc_editor::symbols::SymbolKind;
 
 use super::*;
 use crate::view::shaped::{self, SHAPED_RUN};
@@ -26,6 +27,17 @@ pub(in crate::view) fn token_font(kind: TokenKind, size: f32, italic_comments: b
     let mut font = Font::mono(size);
     font.italic = italic_comments && kind == TokenKind::Comment;
     font
+}
+
+/// 返回大纲符号 `kind` 在编辑器中突出显示时使用的主题色；`Heading` 与 `Section` 保留原语法着色。
+pub(super) fn outline_symbol_color(p: &Palette, kind: SymbolKind) -> Option<Color> {
+    match kind {
+        SymbolKind::Function | SymbolKind::Method => Some(p.syntax_function),
+        SymbolKind::Type => Some(p.syntax_builtin),
+        SymbolKind::Module => Some(p.syntax_keyword),
+        SymbolKind::Variable => Some(p.syntax_property),
+        SymbolKind::Heading | SymbolKind::Section => None,
+    }
 }
 
 /// 按升序且互不重叠的列范围 `faded` 判断各列是否变淡；列须按升序查询。
@@ -55,15 +67,83 @@ impl<'a> Fade<'a> {
     }
 }
 
+/// 按升序排列的符号范围判断各列是否属于大纲符号；列须按升序查询。
+struct SymbolCursor<'a> {
+    /// 相对本行字符切片的 `(起点列, 终点列, 符号种类)`。
+    spans: &'a [(usize, usize, SymbolKind)],
+    /// 第一个终点在已查询的列之后的范围。
+    next: usize,
+}
+
+impl<'a> SymbolCursor<'a> {
+    /// 创建从第 0 列开始查询的状态。
+    fn new(spans: &'a [(usize, usize, SymbolKind)]) -> Self {
+        Self { spans, next: 0 }
+    }
+
+    /// 返回第 `col` 列所属的大纲符号种类（不在符号内时为 `None`），以及状态相同的终点（不含）。
+    fn at(&mut self, col: usize) -> (Option<SymbolKind>, usize) {
+        while self.spans.get(self.next).is_some_and(|s| s.1 <= col) {
+            self.next += 1;
+        }
+        match self.spans.get(self.next) {
+            Some(&(start, end, kind)) if start <= col => (Some(kind), end),
+            Some(&(start, ..)) => (None, start),
+            None => (None, usize::MAX),
+        }
+    }
+}
+
+/// 计算第 `col` 列字符的字体、颜色，以及相同样式连续段的终点（不含）。
+fn resolve_glyph_style(
+    p: &Palette,
+    size: f32,
+    italic_comments: bool,
+    tokens: &[winc_syntax::Token],
+    token_idx: &mut usize,
+    fade: &mut Fade<'_>,
+    symbols: &mut SymbolCursor<'_>,
+    col: usize,
+    default_limit: usize,
+) -> (Font, Color, usize) {
+    while tokens.get(*token_idx).is_some_and(|t| t.end <= col) {
+        *token_idx += 1;
+    }
+    let current = tokens.get(*token_idx).filter(|t| t.start <= col);
+    let kind = current.map_or(TokenKind::Text, |t| t.kind);
+    let (dim, fade_end) = fade.at(col);
+    let (sym, sym_end) = symbols.at(col);
+    let mut font = token_font(kind, size, italic_comments);
+    if sym.is_some() {
+        font = font.bold();
+    }
+    let color = if dim {
+        p.text_dim
+    } else if let Some(sym_color) = sym.and_then(|s| outline_symbol_color(p, s)) {
+        sym_color
+    } else {
+        p.token(kind)
+    };
+    let token_end = match current {
+        Some(t) => t.end,
+        None => tokens.get(*token_idx).map_or(default_limit, |t| t.start),
+    };
+    (font, color, token_end.min(fade_end).min(sym_end))
+}
+
 /// 绘制自动换行时一行中的一段（`range` 范围内的字符），从第 `start` 格开始（后续各段先留出缩进），
-/// 基线为 `baseline`，返回绘制结束时的格数。`faded` 中的列改用 [`Palette::text_dim`]；各字符之前
-/// 留出虚拟宽度 `gaps`（内联提示另行绘制）。
+/// 基线为 `baseline`，返回绘制结束时的格数。`faded` 中的列改用 [`Palette::text_dim`]；
+/// `symbols` 中的大纲符号加粗并按符号色突出显示；各字符之前留出虚拟宽度 `gaps`（内联提示另行绘制）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_glyph_run(
     app: &App,
     frame: &mut Frame<'_>,
     (chars, range): (&[char], Range<usize>),
-    (tokens, faded): (&[winc_syntax::Token], &[Range<usize>]),
+    (tokens, faded, symbols): (
+        &[winc_syntax::Token],
+        &[Range<usize>],
+        &[(usize, usize, SymbolKind)],
+    ),
     (origin_x, start, baseline): (f32, usize, f32),
     tab_width: usize,
     gaps: text::Gaps<'_>,
@@ -80,6 +160,7 @@ pub(super) fn draw_glyph_run(
     // 需要整形的一段文字绘制到本段末尾为止，下一段从断开处接着绘制。
     let segment = &chars[..range.end];
     let mut fade = Fade::new(faded);
+    let mut sym_cursor = SymbolCursor::new(symbols);
     let mut gap = text::GapCursor::new(gaps, range.start);
     for col in range {
         let c = chars[col];
@@ -90,19 +171,18 @@ pub(super) fn draw_glyph_run(
         if c == ' ' || c == '\t' || x > clip.right() || col < joined {
             continue;
         }
-        while tokens.get(token).is_some_and(|t| t.end <= col) {
-            token += 1;
-        }
-        let kind = tokens
-            .get(token)
-            .filter(|t| t.start <= col)
-            .map_or(TokenKind::Text, |t| t.kind);
-        let font = (token_font(kind, app.fonts.code, italic_comments), cell);
-        let color = match fade.at(col).0 {
-            true => p.text_dim,
-            false => p.token(kind),
-        };
-        joined = col + draw_grid_char(frame, font, (x, baseline), (segment, col), color, clip);
+        let (font, color, _) = resolve_glyph_style(
+            p,
+            app.fonts.code,
+            italic_comments,
+            tokens,
+            &mut token,
+            &mut fade,
+            &mut sym_cursor,
+            col,
+            chars.len(),
+        );
+        joined = col + draw_grid_char(frame, (font, cell), (x, baseline), (segment, col), color, clip);
     }
     cells
 }
@@ -235,24 +315,30 @@ pub(in crate::view) fn draw_glyphs(
     tab_width: usize,
     clip: Rect,
 ) -> usize {
-    let text = (chars, tokens, &[][..]);
+    let text = (chars, tokens, &[][..], &[][..]);
     let layout = (tab_width, text::Gaps::NONE);
     draw_faded_glyphs(app, frame, text, (origin_x, baseline), layout, clip)
 }
 
 /// 绘制一行的字符，按 `tokens` 着色，`faded`（升序且互不重叠的列范围）中的列改用
-/// [`Palette::text_dim`]；各字符之前留出虚拟宽度 `gaps`（内联提示另行绘制）。返回本行占用的格数，
-/// 含行尾的虚拟宽度。
+/// [`Palette::text_dim`]，`symbols` 中的大纲符号加粗并按符号色突出显示；各字符之前留出虚拟宽度 `gaps`
+/// （内联提示另行绘制）。返回本行占用的格数，含行尾的虚拟宽度。
 pub(in crate::view) fn draw_faded_glyphs(
     app: &App,
     frame: &mut Frame<'_>,
-    (chars, tokens, faded): (&[char], &[winc_syntax::Token], &[Range<usize>]),
+    (chars, tokens, faded, symbols): (
+        &[char],
+        &[winc_syntax::Token],
+        &[Range<usize>],
+        &[(usize, usize, SymbolKind)],
+    ),
     (origin_x, baseline): (f32, f32),
     (tab_width, gaps): (usize, text::Gaps<'_>),
     clip: Rect,
 ) -> usize {
     let p = &*app.palette;
     let mut fade = Fade::new(faded);
+    let mut sym_cursor = SymbolCursor::new(symbols);
     let cell = app.metrics.cell;
     let ligatures = app.config.editor_font_ligatures == Some(true);
     let italic_comments = app.italic_comments();
@@ -285,32 +371,28 @@ pub(in crate::view) fn draw_faded_glyphs(
             continue;
         }
 
-        while tokens.get(token).is_some_and(|t| t.end <= col) {
-            token += 1;
-        }
-
-        let current = tokens.get(token).filter(|t| t.start <= col);
-        let kind = current.map_or(TokenKind::Text, |t| t.kind);
-        let font = (token_font(kind, app.fonts.code, italic_comments), cell);
-        let (dim, fade_end) = fade.at(col);
-        let color = if dim { p.text_dim } else { p.token(kind) };
+        let (font, color, style_end) = resolve_glyph_style(
+            p,
+            app.fonts.code,
+            italic_comments,
+            tokens,
+            &mut token,
+            &mut fade,
+            &mut sym_cursor,
+            col,
+            chars.len(),
+        );
         let at = (x, baseline);
-        // 连字只在同一种颜色之内：到所在记号的末尾，或到下一个记号的开头；也不跨过变淡的边界和
-        // 内联提示。
-        let limit = match current {
-            Some(t) => t.end,
-            None => tokens.get(token).map_or(chars.len(), |t| t.start),
-        }
-        .min(fade_end)
-        .min(next_gap(gaps, col));
+        // 连字只在同一种样式之内：到所在记号、变淡边界、大纲符号边界或内联提示的末尾。
+        let limit = style_end.min(next_gap(gaps, col));
         if ligatures && let Some(end) = ligature_run(chars, col, limit) {
             let run: String = chars[col..end].iter().collect();
-            if frame.cell_ligatures(font.0, at, cell, &run, color, clip) {
+            if frame.cell_ligatures(font, at, cell, &run, color, clip) {
                 joined = end;
                 continue;
             }
         }
-        joined = col + draw_grid_char(frame, font, at, (chars, col), color, clip);
+        joined = col + draw_grid_char(frame, (font, cell), at, (chars, col), color, clip);
     }
     cells + gap.at(chars.len())
 }
@@ -534,4 +616,93 @@ pub(in crate::view) fn loose_cells(chars: &[char], tab_width: usize) -> Vec<usiz
             width
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Theme;
+
+    #[test]
+    fn outline_symbol_makes_font_bold_and_uses_symbol_color() {
+        let p = crate::theme::palette(Theme::Dark);
+        let tokens = [winc_syntax::Token {
+            start: 0,
+            end: 2,
+            kind: TokenKind::Keyword,
+        }];
+        let faded = [10..12];
+        let symbols = [
+            (3, 8, SymbolKind::Function),
+            (10, 14, SymbolKind::Type),
+            (15, 19, SymbolKind::Heading),
+        ];
+        let mut token_idx = 0;
+        let mut fade = Fade::new(&faded);
+        let mut sym = SymbolCursor::new(&symbols);
+
+        // 关键字 `fn`：普通字重、关键字颜色，终点到 2
+        let (font, color, end) = resolve_glyph_style(
+            &p,
+            13.0,
+            true,
+            &tokens,
+            &mut token_idx,
+            &mut fade,
+            &mut sym,
+            0,
+            20,
+        );
+        assert_eq!(font, Font::mono(13.0));
+        assert_eq!(color, p.syntax_keyword);
+        assert_eq!(end, 2);
+
+        // 函数名列 3..8：加粗、函数颜色，终点到 8
+        let (font, color, end) = resolve_glyph_style(
+            &p,
+            13.0,
+            true,
+            &tokens,
+            &mut token_idx,
+            &mut fade,
+            &mut sym,
+            3,
+            20,
+        );
+        assert_eq!(font, Font::mono(13.0).bold());
+        assert_eq!(color, p.syntax_function);
+        assert_eq!(end, 8);
+
+        // 既在大纲符号内又被标记为变淡（10..12）：加粗但使用 text_dim，终点被 fade 截断到 12
+        let (font, color, end) = resolve_glyph_style(
+            &p,
+            13.0,
+            true,
+            &tokens,
+            &mut token_idx,
+            &mut fade,
+            &mut sym,
+            10,
+            20,
+        );
+        assert_eq!(font, Font::mono(13.0).bold());
+        assert_eq!(color, p.text_dim);
+        assert_eq!(end, 12);
+
+        // Heading 符号：加粗但保留普通 token 颜色
+        let (font, color, end) = resolve_glyph_style(
+            &p,
+            13.0,
+            true,
+            &tokens,
+            &mut token_idx,
+            &mut fade,
+            &mut sym,
+            15,
+            20,
+        );
+        assert_eq!(font, Font::mono(13.0).bold());
+        assert_eq!(color, p.token(TokenKind::Text));
+        assert_eq!(end, 19);
+    }
 }

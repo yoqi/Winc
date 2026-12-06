@@ -15,11 +15,13 @@ use winc_core::wrap::Breaks;
 use winc_editor::Document;
 use winc_editor::git::Blame;
 use winc_editor::git::merge::Conflict;
+use winc_editor::symbols::SymbolKind;
 use winc_syntax::{Language, Token};
 
 use super::*;
 use crate::app::FoldMotion;
 use crate::app::animation::CaretTarget;
+use crate::app::editor::symbols::OutlineSymbolSpan;
 use crate::app::git::merge::MergeTarget;
 
 /// 绘制当前文档的文本区，`index` 是它在 `documents` 中的位置。
@@ -133,6 +135,11 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             app.git.changes.hunks(id)
         };
         let doc = &app.editor.documents[index];
+        let outline_spans = if columns.is_none() {
+            app.outline_symbol_spans(doc)
+        } else {
+            Default::default()
+        };
         let text = doc.text();
         let tab_width = doc.tab_width(app.editor.tab_width);
         let lh = app.fonts.line_height;
@@ -257,6 +264,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
                 .lsp_action_line()
                 .filter(|(doc, _)| *doc == id)
                 .map(|(_, line)| line),
+            outline_spans: &outline_spans,
         };
 
         screen.draw_conflict_tints(frame, &conflicts);
@@ -440,6 +448,8 @@ struct Screen<'a> {
     http_mark: Option<(usize, crate::app::editor::http::RunMark)>,
     /// 本文档显示快速修复灯泡的行（从 0 起）；每帧查询一次，供各行共用。
     lsp_action: Option<usize>,
+    /// 本文档在编辑区中突出显示的大纲符号范围，按 `(line, start_col)` 升序排列。
+    outline_spans: &'a [OutlineSymbolSpan],
 }
 
 /// 行尾可点击的区域及其所在的行。
@@ -494,6 +504,8 @@ struct Scratch {
     inlay_hits: Vec<crate::app::hits::InlayHit>,
     /// 逐行复用：本行标为未使用的诊断覆盖的列（相对 `Row::chars`），升序且互不重叠。
     faded: Vec<Range<usize>>,
+    /// 逐行复用：本行大纲符号在 `Row::chars` 内的 `(start, end, kind)`，按 `start` 升序。
+    line_symbols: Vec<(usize, usize, SymbolKind)>,
     /// 当前文档可用的快速修复按钮。
     lsp_actions: Option<Rect>,
     /// 主光标的位置；输入法候选框跟随该位置。
@@ -533,6 +545,7 @@ impl Scratch {
             lsp_hits: Vec::new(),
             inlay_hits: Vec::new(),
             faded: Vec::new(),
+            line_symbols: Vec::new(),
             lsp_actions: None,
             ime_cursor: None,
             caret: CaretDraw::default(),

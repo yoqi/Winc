@@ -42,6 +42,8 @@ pub struct Config {
     pub editor_font_ligatures: Option<bool>,
     /// 代码注释是否使用斜体，默认为是。
     pub editor_italic_comments: Option<bool>,
+    /// 是否突出显示大纲识别的函数、类等符号，默认为是。
+    pub editor_highlight_outline_symbols: Option<bool>,
     /// 界面字体（文件树、标签、状态栏）。
     pub ui_font: Option<String>,
     /// 界面字号（点）。

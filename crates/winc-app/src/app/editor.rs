@@ -23,7 +23,7 @@ pub(super) mod navigation;
 pub(super) mod paste;
 pub(super) mod scrollbar;
 pub(super) mod sticky;
-pub(super) mod symbols;
+pub(crate) mod symbols;
 
 /// 编辑区跨帧复用的缓存和待采用的计算结果。
 pub(crate) struct EditorCaches {
@@ -47,6 +47,8 @@ pub(crate) struct EditorCaches {
     pub highlight_pending: bool,
     /// 光标旁括号的配对结果缓存。
     pub brace_cache: Option<(BraceKey, Option<(usize, usize)>)>,
+    /// 各文档的大纲符号高亮范围缓存，跨帧复用。
+    pub(crate) outline_highlights: std::cell::RefCell<editor::symbols::OutlineHighlightsCache>,
 }
 
 /// 编辑区顶部的输入条：查找条与跳转条。

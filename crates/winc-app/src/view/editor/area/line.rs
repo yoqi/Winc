@@ -58,6 +58,7 @@ impl Screen<'_> {
             lsp_hits,
             inlay_hits,
             faded,
+            line_symbols,
             lsp_actions,
             ime_cursor,
             caret,
@@ -172,7 +173,25 @@ impl Screen<'_> {
             guide_indent,
             (vertical_guides, horizontal_guides),
         );
-        self.draw_marks(frame, &row);
+        line_symbols.clear();
+        if !self.outline_spans.is_empty() {
+            let from = self.outline_spans.partition_point(|s| s.line < line);
+            for span in &self.outline_spans[from..] {
+                if span.line != line {
+                    break;
+                }
+                let start = span.start_col.saturating_sub(first_col);
+                let end = span.end_col.saturating_sub(first_col).min(chars.len());
+                if start < end
+                    && line_symbols
+                        .last()
+                        .is_none_or(|&(_, prev_end, _)| prev_end <= start)
+                {
+                    line_symbols.push((start, end, span.kind));
+                }
+            }
+        }
+        self.draw_marks(frame, &row, line_symbols);
 
         self.color_line(
             &row,
@@ -185,7 +204,7 @@ impl Screen<'_> {
         if self.doc.lsp_attached() {
             self.faded_columns(&row, faded);
         }
-        let cells = self.draw_content(frame, &row, (tokens, faded));
+        let cells = self.draw_content(frame, &row, (tokens, faded, line_symbols));
         self.draw_inlays(frame, &row, inlay_hits);
         self.draw_line_ending(frame, &row);
         if self.doc.lsp_attached() {
@@ -571,10 +590,27 @@ impl Screen<'_> {
     }
 
     /// 绘制查找结果、光标所在词或重命名符号的其他出现和配对的括号。
-    fn draw_marks(&self, frame: &mut Frame<'_>, row: &Row<'_>) {
+    fn draw_marks(
+        &self,
+        frame: &mut Frame<'_>,
+        row: &Row<'_>,
+        symbols: &[(usize, usize, SymbolKind)],
+    ) {
         let (app, p, lh, text_rect) = (self.app, &*self.app.palette, self.lh, self.text_rect);
         let (line_start, line_end) = (row.line_start, row.line_end);
         let shown = row.shown_cols();
+        for &(start, end, kind) in symbols {
+            if end <= shown.start || start >= shown.end {
+                continue;
+            }
+            let Some(color) = super::super::glyphs::outline_symbol_color(p, kind) else {
+                continue;
+            };
+            self.spans(row, line_start + start, line_start + end, &mut |top, x0, x1| {
+                let rect = Rect::new(x0, top + 1.0, x1 - x0, lh - 2.0);
+                frame.rect_clipped(rect, 3.0, color.alpha(0.13), text_rect);
+            });
+        }
         if self.show_matches {
             let current = app.bars.search.current_match();
 
@@ -669,15 +705,19 @@ impl Screen<'_> {
         }
     }
 
-    /// 绘制文字，`tokens` 是本行的高亮结果，`faded` 中的列改用 [`Palette::text_dim`]；返回最后
-    /// 一段绘制到的单元格数。
+    /// 绘制文字，`tokens` 是本行的高亮结果，`faded` 中的列改用 [`Palette::text_dim`]，
+    /// `symbols` 中的大纲符号加粗并按符号色突出显示；返回最后一段绘制到的单元格数。
     ///
-    /// 按列对齐的表格不支持语言服务器，不处理 `faded`。
+    /// 按列对齐的表格不支持语言服务器，不处理 `faded` 与 `symbols`。
     fn draw_content(
         &self,
         frame: &mut Frame<'_>,
         row: &Row<'_>,
-        (tokens, faded): (&[Token], &[Range<usize>]),
+        (tokens, faded, symbols): (
+            &[Token],
+            &[Range<usize>],
+            &[(usize, usize, SymbolKind)],
+        ),
     ) -> usize {
         let (app, origin_x, tab_width, text_rect) =
             (self.app, self.origin_x, self.tab_width, self.text_rect);
@@ -701,7 +741,7 @@ impl Screen<'_> {
                     app,
                     frame,
                     (chars, range),
-                    (tokens, faded),
+                    (tokens, faded, symbols),
                     (origin_x, breaks.indent_of(part), base),
                     tab_width,
                     row.gaps,
@@ -724,7 +764,7 @@ impl Screen<'_> {
                     app,
                     frame,
                     (chars, 0..chars.len()),
-                    (tokens, faded),
+                    (tokens, faded, symbols),
                     (row.x0, row.base, row.baseline),
                     tab_width,
                     text::Gaps::NONE,
@@ -733,7 +773,7 @@ impl Screen<'_> {
                 None => draw_faded_glyphs(
                     app,
                     frame,
-                    (chars, tokens, faded),
+                    (chars, tokens, faded, symbols),
                     (row.x0, row.baseline),
                     (tab_width, row.gaps),
                     text_rect,

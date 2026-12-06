@@ -52,3 +52,44 @@ fn visible_selections_match_a_linear_filter() {
         );
     }
 }
+
+/// 大纲符号转换后的高亮范围按 `(line, start_col)` 排序并准确记录名字长度。
+#[test]
+fn outline_spans_preserve_line_order_and_char_columns() {
+    use winc_editor::symbols::{Symbol, SymbolKind};
+
+    let items = vec![
+        Symbol {
+            name: "run".into(),
+            kind: SymbolKind::Function,
+            line: 10,
+            col: 3,
+            container: None,
+            depth: 0,
+            heading: 0,
+        },
+        Symbol {
+            name: "User".into(),
+            kind: SymbolKind::Type,
+            line: 2,
+            col: 7,
+            container: None,
+            depth: 0,
+            heading: 0,
+        },
+        Symbol {
+            name: "中文标题".into(),
+            kind: SymbolKind::Heading,
+            line: 2,
+            col: 2,
+            container: None,
+            depth: 0,
+            heading: 1,
+        },
+    ];
+    let spans = crate::app::editor::symbols::spans_from_symbols(&items);
+    assert_eq!(spans.len(), 3);
+    assert_eq!((spans[0].line, spans[0].start_col, spans[0].end_col), (2, 2, 6));
+    assert_eq!((spans[1].line, spans[1].start_col, spans[1].end_col), (2, 7, 11));
+    assert_eq!((spans[2].line, spans[2].start_col, spans[2].end_col), (10, 3, 6));
+}

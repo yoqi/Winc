@@ -116,6 +116,7 @@ settings-editor-line-height = Line Height
 settings-editor-font-weight = Font Weight
 settings-editor-ligatures = Ligatures
 settings-italic-comments = Italic Comments
+settings-highlight-outline-symbols = Highlight Outline Symbols
 settings-tab-width = Tab Width
 settings-auto-save = Auto Save
 settings-auto-save-off = Off
@@ -357,6 +358,7 @@ settings-bracket-guides-horizontal-desc = Connect guides to brackets in other co
 settings-highlight-active-bracket-pair-desc = Draw the guides of the pair containing the cursor in a stronger color
 settings-editor-ligatures-desc = Show ->, === and similar as ligatures when the font has them
 settings-italic-comments-desc = Show code comments in italics
+settings-highlight-outline-symbols-desc = Highlight outline symbols such as functions and classes in the editor
 settings-render-line-endings-desc = Mark line endings: ↓ LF, ↵ CRLF, ← CR
 settings-whole-lines-desc = Don’t cut off lines over 10,000 characters; the rest isn’t highlighted
 settings-word-wrap-desc = Wrap long lines at the editor width

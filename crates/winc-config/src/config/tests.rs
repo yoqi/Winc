@@ -519,6 +519,7 @@ fn round_trips_through_json() {
         editor_font_weight: Some(500),
         editor_font_ligatures: Some(true),
         editor_italic_comments: Some(false),
+        editor_highlight_outline_symbols: Some(false),
         editor_rulers: vec![80, 120],
         render_line_endings: Some(true),
         cursor_style: Some(CursorStyle::Underline),

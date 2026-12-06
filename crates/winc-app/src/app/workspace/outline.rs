@@ -180,6 +180,13 @@ impl Default for OutlineState {
     }
 }
 
+impl OutlineState {
+    /// 最近一次开始提取的文档及其版本号。
+    pub(crate) fn source(&self) -> Option<(DocumentId, u64)> {
+        self.source
+    }
+}
+
 /// 记录收起状态时区分文档的键。
 ///
 /// 已保存的文件按路径区分，关闭后重新打开、重新启动后仍能对应；未保存过的文档按文档标识区分。

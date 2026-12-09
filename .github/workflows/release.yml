@@ -248,7 +248,7 @@ jobs:
 
   publish:
     name: Assemble draft release
-    needs: [prepare, server-assets, macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, windows-arm64]
+    needs: [prepare, server-assets, linux-x64, linux-arm64, windows-x64, windows-arm64]
     if: needs.prepare.outputs.release-tag != ''
     runs-on: ubuntu-24.04
     permissions:

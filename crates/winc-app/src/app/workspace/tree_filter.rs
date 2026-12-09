@@ -8,6 +8,11 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::*;
 use crate::layout::PANEL_FIELD;
+use winc_i18n::t;
+
+/// 过滤时最多为多少个匹配项展开目录。取自调参：超过数百个时树已无法浏览，应继续输入缩小
+/// 范围。
+const MATCHES: usize = 500;
 
 impl App {
     /// 打开文件树的过滤框并把焦点放进去，选中其中已有的文字；没有打开目录时不做任何事。
@@ -51,6 +56,10 @@ impl App {
             return;
         };
         ws.set_filter(text);
+        self.reveal_filtered();
+        let Some(ws) = &mut self.editor.workspace else {
+            return;
+        };
         let filter = ws.filter();
         let first = (!filter.is_empty())
             .then(|| (ws.rows().iter()).position(|e| e.label().to_lowercase().contains(filter)))
@@ -61,6 +70,30 @@ impl App {
         self.panels.tree.scroll = 0.0;
         if let Some(index) = first {
             self.scroll_tree_to(index, false);
+        }
+    }
+
+    /// 过滤时在整个项目中查找匹配的文件和目录并展开它们的上级目录。查找的是快速打开的索引（不含
+    /// 忽略的文件），索引尚未建好时在建好后再次调用。
+    pub(in crate::app) fn reveal_filtered(&mut self) {
+        let Some(filter) = self
+            .editor
+            .workspace
+            .as_ref()
+            .map(|ws| ws.filter().to_owned())
+        else {
+            return;
+        };
+        if filter.is_empty() {
+            return;
+        }
+        self.prepare_index();
+        let files = self.overlays.picker.index.named(&filter, MATCHES);
+        if files.len() == MATCHES {
+            self.flash(t!("workspace-tree-filter-capped", count = MATCHES));
+        }
+        if let Some(ws) = &mut self.editor.workspace {
+            ws.reveal_matches(&files);
         }
     }
 
@@ -107,8 +140,11 @@ impl App {
             .map(|f| f.text().to_owned());
         if text.as_deref() == Some("") && self.focus != Focus::TreeFilter {
             self.close_tree_filter();
-        } else if let (Some(text), Some(ws)) = (text, &mut self.editor.workspace) {
+        } else if let (Some(text), Some(ws)) = (text, &mut self.editor.workspace)
+            && ws.filter() != text.to_lowercase()
+        {
             ws.set_filter(&text);
+            self.reveal_filtered();
         }
         if self.focus != Focus::Tree {
             self.end_tree_visual();

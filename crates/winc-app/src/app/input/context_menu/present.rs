@@ -1,54 +1,13 @@
-//! 弹出菜单：右键点中的是什么、各项的文字和勾选、交给系统菜单显示。
+//! 弹出菜单：按右键位置选择菜单、各项的文字和勾选、交给系统菜单显示。
 
 use winc_editor::git::Ref;
 use winc_i18n::t;
 
 use crate::app::preview::images::is_picture_file;
 
+#[cfg(target_os = "macos")]
+use super::prepare::Prepared;
 use super::*;
-
-/// 菜单中一项需要的数据，由 `Prepared` 持有，弹出菜单时借给系统菜单。
-#[cfg(target_os = "macos")]
-struct Prepared {
-    label: MenuLabel,
-    /// 快捷键的按键字符和修饰键位。
-    key: (String, usize),
-    icon: Option<Snapshot>,
-    /// 图标的逻辑尺寸（宽，高）。
-    icon_size: (f32, f32),
-    enabled: bool,
-    checked: bool,
-    /// 按住 `⌥` 时代替前一项（[`MenuEntry::Alternate`]）。
-    alternate: bool,
-    tag: isize,
-    children: Vec<Option<Prepared>>,
-}
-
-#[cfg(target_os = "macos")]
-impl Prepared {
-    fn item(&self) -> crate::macos::MenuItem<'_> {
-        crate::macos::MenuItem {
-            title: &self.label.title,
-            subtitle: self.label.subtitle.as_deref(),
-            tooltip: self.label.tooltip.as_deref(),
-            icon: self.icon.as_ref().map(|image| crate::macos::MenuIcon {
-                image,
-                size: self.icon_size,
-            }),
-            key: &self.key.0,
-            modifiers: self.key.1,
-            enabled: self.enabled,
-            checked: self.checked,
-            alternate: self.alternate,
-            tag: self.tag,
-            submenu: self
-                .children
-                .iter()
-                .map(|c| c.as_ref().map(Prepared::item))
-                .collect(),
-        }
-    }
-}
 
 /// 子菜单 `items` 这一行用谁的图标：第一项打开整个目录组时用它的，其余子菜单没有图标。
 pub(super) fn submenu_lead(items: &[MenuEntry]) -> Option<MenuCommand> {
@@ -225,223 +184,6 @@ impl App {
         self.open_context_menu(target, (x, y));
     }
 
-    /// 返回右键点击的最近列表条目。
-    fn recent_context_target(&self, x: f32, y: f32) -> Option<MenuTarget> {
-        let entry = if self.overlays.picker.open {
-            if !self.overlays.picker.folders {
-                return None;
-            }
-            let parts = crate::app::workspace::picker::picker_parts(self, self.layout.picker);
-            if !parts.list.contains(x, y) {
-                return None;
-            }
-            let row = parts.row_at(y, crate::layout::drawn_scroll(self.overlays.picker.scroll))?;
-            self.recent_entry(*self.overlays.picker.hits.get(row)?)?
-        } else {
-            if self.blocks_context_menu(x, y) {
-                return None;
-            }
-            match hit(&self.hits.start, x, y)? {
-                StartAction::Recent(i) | StartAction::Forget(i) => {
-                    Recent::Folder(self.state.recent.get(i)?)
-                }
-                StartAction::RecentFile(i) | StartAction::ForgetFile(i) => {
-                    Recent::File(self.state.recent_files.get(i)?)
-                }
-                _ => return None,
-            }
-        };
-        Some(match entry {
-            Recent::Folder(path) => MenuTarget::Recent(path.to_path_buf(), true),
-            Recent::File(path) => MenuTarget::Recent(path.to_path_buf(), false),
-        })
-    }
-
-    /// 右键点在搜索面板的一个结果行上（含写全名时伸出侧栏的一段）：选中这一行，焦点给结果
-    /// 列表，返回它（文件路径，第几处匹配）。
-    fn search_context_target(&mut self, x: f32, y: f32) -> Option<(PathBuf, Option<usize>)> {
-        if !self.panel_shown() {
-            return None;
-        }
-        let in_list = self.panel_parts().results.contains(x, y) && self.panel_rect().contains(x, y);
-        if !in_list && !self.in_result_overflow(x, y) {
-            return None;
-        }
-        let index = self.result_row_at(y)?;
-        self.panels.global.select_row(index);
-        self.focus = Focus::Results;
-        self.panels.global.selected.clone()
-    }
-
-    /// 右键点在提交视图里的一条储藏上：返回它是第几条储藏。
-    fn stash_context_target(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.commit_shown() || self.git.commit.hits_generation != self.git.generation {
-            return None;
-        }
-        match hit(&self.hits.commit, x, y)? {
-            CommitTarget::Stash(i) | CommitTarget::StashApply(i) | CommitTarget::StashMenu(i) => {
-                Some(i)
-            }
-            _ => None,
-        }
-    }
-
-    /// 右键点在提交视图里一个仓库的标题行上（标题、折叠箭头、分支或勾选框）：返回该仓库的
-    /// 根目录。多仓库时才有这些行；当前仓库与其他仓库、没有更改的仓库都一样，不切换当前仓库。
-    fn commit_repository_target(&self, x: f32, y: f32) -> Option<PathBuf> {
-        if !self.commit_shown() || self.git.commit.hits_generation != self.git.generation {
-            return None;
-        }
-        match hit(&self.hits.commit, x, y)? {
-            CommitTarget::CurrentRepository
-            | CommitTarget::CurrentFold
-            | CommitTarget::CurrentBranch
-            | CommitTarget::CurrentCheck => self.git.root.clone(),
-            CommitTarget::OtherRepository(i)
-            | CommitTarget::OtherFold(i)
-            | CommitTarget::OtherBranch(i)
-            | CommitTarget::OtherGroupCheck(i) => self.git.repositories.get(i).cloned(),
-            _ => None,
-        }
-    }
-
-    /// 右键点在提交视图改动列表里的一个文件上：选中它（不打开预览），返回它的路径。
-    ///
-    /// 点击目录或组标题时选中其下的各个文件，返回第一个文件的路径。
-    fn commit_context_target(&mut self, x: f32, y: f32) -> Option<PathBuf> {
-        if !self.panels.sidebar.visible
-            || self.panels.sidebar.view != SidebarView::Commit
-            || self.git.commit.hits_generation != self.git.generation
-        {
-            return None;
-        }
-        let (index, path) = match hit(&self.hits.commit, x, y)? {
-            CommitTarget::File(i) | CommitTarget::Check(i) => {
-                (i, self.git.status.as_ref()?.entries.get(i)?.path.clone())
-            }
-            // 目录：菜单作用于它下面的各个文件（都已在选区里时作用于整个选区）。
-            CommitTarget::Dir(row) | CommitTarget::DirCheck(row) => {
-                let files = self.commit_dir_files(row);
-                let first = files.first()?.clone();
-                if !files.iter().all(|f| self.commit_is_selected(f)) {
-                    self.select_commit_files(files);
-                }
-                self.focus = Focus::CommitList;
-                return Some(first);
-            }
-            // 组标题的处理方式同目录：菜单作用于组内的各个文件，组收起时同样适用。
-            CommitTarget::Group(group) | CommitTarget::GroupCheck(group) => {
-                let files: Vec<PathBuf> = self
-                    .git
-                    .status
-                    .as_ref()?
-                    .entries
-                    .iter()
-                    .filter(|e| group.holds(e, self.git.commit.staging()))
-                    .map(|e| e.path.clone())
-                    .collect();
-                let first = files.first()?.clone();
-                if !files.iter().all(|f| self.commit_is_selected(f)) {
-                    self.select_commit_files(files);
-                }
-                self.focus = Focus::CommitList;
-                return Some(first);
-            }
-            _ => return None,
-        };
-        // 点在选区里的文件上时菜单作用于选中的各个文件，否则只选这一个。
-        if !self.commit_is_selected(&path) {
-            self.git.commit.clear_selection();
-            self.set_commit_cursor(&path, self.commit_file_row_at(y, index));
-            self.git.commit.selected = Some(path.clone());
-        }
-        self.focus = Focus::CommitList;
-        Some(path)
-    }
-
-    /// 返回右键点击处所在的编辑区文档；该位置不应弹出编辑区菜单时返回 `None`。
-    ///
-    /// 点在选区外时光标先移到点击处；点在选区内时保留选区，菜单作用于该选区。不显示文本的
-    /// 文档没有菜单。
-    fn editor_context_target(&mut self, x: f32, y: f32) -> Option<DocumentId> {
-        let l = self.layout;
-        if !l.editor.contains(x, y) {
-            return None;
-        }
-
-        if self.hex_active() {
-            if let Some(at) = self.hex_byte_at(x, y) {
-                let inside = (self.editor.active().and_then(|d| d.hex.as_deref()))
-                    .is_some_and(|v| v.selection().contains(&at));
-                if !inside {
-                    self.hex_press(x, y);
-                    self.pointer.drag = Drag::None;
-                }
-            }
-            return self.editor.active().map(|d| d.id);
-        }
-        let pos = self.pos_at(x.max(l.text.x), y)?;
-        let doc = self.editor.active_mut()?;
-        if !doc.shows_text() {
-            return None;
-        }
-        if !(doc.selection.from()..=doc.selection.to()).contains(&pos) {
-            doc.selection = Selection::point(pos);
-            doc.goal_cell = None;
-        }
-        let id = doc.id;
-
-        self.focus = Focus::Editor;
-        self.ime.preedit.clear();
-        Some(id)
-    }
-
-    /// 右键点在终端的标签上：它成为正在看的标签，返回它的编号。
-    fn aux_tab_context_target(&self, x: f32, y: f32) -> Option<crate::app::AuxTab> {
-        use crate::app::terminal::HeaderHit;
-        match crate::layout::hit(self.terminal_hits_at(x, y), x, y)? {
-            HeaderHit::AuxTab(tab) | HeaderHit::AuxClose(tab) => Some(tab),
-            _ => None,
-        }
-    }
-
-    /// 右键点在文件树下方大纲的标题行上。
-    fn outline_header_context_target(&self, x: f32, y: f32) -> bool {
-        !self.outline_docked()
-            && crate::layout::hit(&self.hits.outline, x, y)
-                == Some(crate::app::OutlineTarget::Header)
-    }
-
-    fn terminal_tab_context_target(&mut self, x: f32, y: f32) -> Option<u16> {
-        use crate::app::terminal::HeaderHit;
-        let index = match crate::layout::hit(self.terminal_hits_at(x, y), x, y)? {
-            HeaderHit::Tab(i) | HeaderHit::Close(i) => i,
-            // 拆分出的终端：先换到前台，菜单作用于它。
-            HeaderHit::Pane(i, at) | HeaderHit::ClosePane(i, at) => {
-                self.select_terminal_pane(i, at);
-                i
-            }
-            _ => return None,
-        };
-        self.activate_terminal_tab(index);
-        self.focus = Focus::Terminal;
-        self.terminal.tabs.get(index).map(|t| t.id)
-    }
-
-    /// 右键点在终端面板的网格上（标签栏以下）：焦点给终端，弹终端的菜单；返回点着的命令块。
-    ///
-    /// 程序要了鼠标时右键已经上报给程序了，到不了这里（按着 `⇧` 时才到）。
-    fn terminal_context_target(&mut self, x: f32, y: f32) -> Option<(u16, Option<u32>)> {
-        let hit = self.terminal_contains(x, y)
-            && y >= self.terminal_view().y
-            && self.terminal.tab().is_some();
-        if !hit {
-            return None;
-        }
-        self.focus = Focus::Terminal;
-        Some((self.terminal.tab()?.id, self.terminal_block_under(x, y)))
-    }
-
     /// 为 `target` 生成菜单项，并在窗口坐标 `at`（逻辑像素）处弹出系统菜单。
     ///
     /// 目标文档已不存在时不弹出。
@@ -491,6 +233,13 @@ impl App {
                 .map(|vim| MenuEntry::Item(MenuCommand::VimKeyOwner(vim), true))
                 .to_vec(),
             MenuTarget::OpenWorktree => open_worktree_menu(),
+            // 终端模块关闭时没有「新建终端」。
+            MenuTarget::StartupView => (winc_config::StartupView::ALL.iter().enumerate())
+                .filter(|(_, view)| {
+                    **view != winc_config::StartupView::Terminal || self.terminal_enabled()
+                })
+                .map(|(i, _)| MenuEntry::Item(MenuCommand::StartupView(i), true))
+                .collect(),
             MenuTarget::PullMode => (0..winc_config::PullMode::ALL.len())
                 .map(|i| MenuEntry::Item(MenuCommand::PullMode(i), true))
                 .collect(),
@@ -519,12 +268,14 @@ impl App {
                 .map(|i| MenuEntry::Item(MenuCommand::SmoothCaret(i), true))
                 .collect(),
             MenuTarget::DefaultShell => default_shell_menu(self.terminal.shells.len()),
+            MenuTarget::HostShell => default_shell_menu(self.host_shells().len()),
             MenuTarget::Proxy => ProxyMode::LISTED
                 .iter()
                 .map(|&mode| MenuEntry::Item(MenuCommand::ProxyMode(mode), true))
                 .collect(),
             MenuTarget::Zoom => zoom_menu(),
             MenuTarget::BackgroundImage => background_menu(),
+            MenuTarget::CommitPrompt => commit_prompt_menu(self.settings.custom_commit_prompt),
             MenuTarget::BackgroundFit => background_fit_menu(),
             MenuTarget::TextWidth => text_width_menu(),
             MenuTarget::SplitPreviewPosition => (winc_config::SplitPosition::ALL.into_iter())
@@ -546,8 +297,12 @@ impl App {
             &MenuTarget::Tool(task, id) => {
                 let row = self.settings.tool_row(tool_setting(task, id));
                 let install = row.is_some_and(|r| !r.install.is_empty());
-                let removable = row.is_some_and(|r| r.removable);
-                tool_menu(task, id, install, removable)
+                let removal = row.and_then(|r| r.removal);
+                // 主机上去掉这一项即改用全局的命令，全局写了命令时选不到自动选择，不列出「自动」。
+                let host = self.settings.listed.remote_host.is_some() && task == Task::Format;
+                let auto = !host || !self.config.format_commands.contains_key(id);
+                let global = host && self.host_overrides(false, id);
+                tool_menu(task, id, auto, global, install, removal)
             }
             MenuTarget::Project => {
                 let root = self.session_path();
@@ -634,17 +389,16 @@ impl App {
                     ]);
                     menu.extend(self.git_change_items(path));
                 }
-                let is_repo_root = path
-                    .as_deref()
-                    .is_some_and(|p| self.git_root_at(p).is_some());
-                if is_repo_root {
+                let whole_repo = self.tree_repository(path.as_deref()).is_some();
+                if whole_repo {
                     menu.extend([
                         MenuEntry::Separator,
+                        MenuEntry::Item(MenuCommand::CompareWithBranch, true),
                         MenuEntry::Item(MenuCommand::GitAction(Action::GitShowLog), true),
                     ]);
                 }
                 let ignore = (path.as_deref()).map_or_else(Vec::new, |p| self.ignore_kinds(p));
-                if !ignore.is_empty() && file_in_repo.is_none() && !is_repo_root {
+                if !ignore.is_empty() && file_in_repo.is_none() && !whole_repo {
                     menu.push(MenuEntry::Separator);
                 }
                 menu.extend(ignore_menus(&ignore));
@@ -672,6 +426,14 @@ impl App {
                     doc.path.is_some(),
                     in_repo,
                 );
+                // 当前文档有支持查找实现的服务器时，「转到实现」紧随「转到定义」。
+                let active = self.editor.active().is_some_and(|doc| doc.id == *id);
+                if active && self.lsp_implementation_available() {
+                    let definition = (menu.iter())
+                        .position(|e| matches!(e, MenuEntry::Item(MenuCommand::GoToDefinition, _)));
+                    let at = definition.map_or(0, |i| i + 1);
+                    menu.insert(at, MenuEntry::Item(MenuCommand::GoToImplementation, true));
+                }
                 // 光标在链接上时第一项是「打开链接」。
                 if self.link_at_caret().is_some() {
                     menu.insert(0, MenuEntry::Item(MenuCommand::OpenLink, true));
@@ -699,6 +461,7 @@ impl App {
                     let history = Action::GitSelectionHistory;
                     menu.extend([
                         MenuEntry::Separator,
+                        MenuEntry::Item(MenuCommand::GitAction(Action::GitFileHistory), true),
                         MenuEntry::Item(MenuCommand::GitAction(history), true),
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
                     ]);
@@ -812,6 +575,8 @@ impl App {
             .into_iter()
             .map(|position| MenuEntry::Item(MenuCommand::MoveOutline(position), true))
             .collect(),
+            // 块把手菜单：作用在被点击把手的那个单元上。
+            MenuTarget::MarkdownBlock(element, _) => block_menu(self, *element),
             MenuTarget::TerminalTab(id) => vec![
                 MenuEntry::Item(MenuCommand::RenameTerminal, true),
                 MenuEntry::Item(MenuCommand::SplitTerminal, self.terminal_splittable(*id)),
@@ -914,7 +679,8 @@ impl App {
                     return;
                 };
                 let docs = self.editor.tabs();
-                let path = docs[index].path.as_deref();
+                let doc = &docs[index];
+                let path = doc.path.as_deref();
                 let span = self.tab_span(*id, index);
                 let selection = self.tab_selection();
                 let targets = if selection.contains(id) {
@@ -924,6 +690,12 @@ impl App {
                 };
                 let movable = (targets.iter().filter_map(|&t| self.editor.document(t)))
                     .all(crate::app::workspace::tab_windows::movable);
+                let savable = |doc: &winc_editor::Document| {
+                    !doc.terminal
+                        && (self.reading_stdin(doc.id)
+                            || (doc.title.is_none() && doc.unwritable_reason().is_none()))
+                };
+                let save = (targets.iter().filter_map(|&t| self.editor.document(t))).any(savable);
                 // 差异标签没有自己的路径，复制和定位的是它所比较的文件。
                 let file = self.document_file_target(*id);
                 let mut menu = tab_menu(
@@ -931,6 +703,8 @@ impl App {
                     targets.len(),
                     docs.len(),
                     TabFileActions {
+                        save,
+                        save_as: savable(doc),
                         opened: path.is_some(),
                         copy: file.is_some(),
                         relative: file.is_some_and(|p| self.relative_path(p).is_some()),
@@ -939,7 +713,6 @@ impl App {
                     docs.iter().any(|d| !d.is_dirty()),
                     movable,
                 );
-                let doc = &docs[index];
                 // 与当前标签、其他标签比较：这个标签不能比较时都没有；右键的就是当前标签时前一项
                 // 不可用，其他标签列在子菜单中。
                 if crate::app::editor::compare::comparable(doc) {
@@ -1120,6 +893,7 @@ impl App {
                 .map(|i| MenuEntry::Item(MenuCommand::NewTerminalShell(i), true))
                 .collect(),
             MenuTarget::StatusPlaces(_) => self.location_menu(),
+            MenuTarget::Ports(_, forwards, pending) => App::ports_menu(forwards, pending),
             MenuTarget::RebaseAction(_) => (crate::app::git::rebase::REBASE_ACTIONS.iter())
                 .map(|&action| MenuEntry::Item(MenuCommand::RebaseAction(action), true))
                 .collect(),
@@ -1148,6 +922,7 @@ impl App {
                 let (held, stale) = (self.git.held_branches(), self.git.stale_branches());
                 let all = &self.git.branches;
                 let same = !in_log || self.active_log_root() == self.git.root.as_deref();
+                let web = self.web_repo(None).is_some();
                 let branches = (commit.iter().filter(|_| same).flat_map(|c| &c.refs))
                     .filter_map(|r| match r {
                         Ref::Head(name) | Ref::Branch(name) => {
@@ -1158,8 +933,15 @@ impl App {
                     })
                     .map(|i| {
                         let running = self.git.branch.running.is_some();
-                        let ops =
-                            crate::app::git::branch::branch_ops(i, all, &held, &stale, running);
+                        let ops = crate::app::git::branch::branch_ops(
+                            i,
+                            all,
+                            &held,
+                            &stale,
+                            running,
+                            !self.git.remotes.is_empty(),
+                            web,
+                        );
                         (all[i].name.clone(), ops)
                     })
                     .collect();
@@ -1179,6 +961,8 @@ impl App {
                 &self.git.held_branches(),
                 &self.git.stale_branches(),
                 self.git.branch.running.is_some(),
+                !self.git.remotes.is_empty(),
+                self.web_repo(None).is_some(),
             ),
             MenuTarget::TagOps(index) => {
                 crate::app::git::branch::tag_ops(*index, self.git.branch.running.is_some())
@@ -1206,6 +990,9 @@ impl App {
         // 编辑 Markdown 时取 Markdown 的键位（「粘贴为纯文本」只在这里有键）。
         let context = match &target {
             MenuTarget::Tree(_) => Context::Tree,
+            // 块把手菜单在可编辑的预览里弹出，键位按 Markdown 的算，写作命令的快捷键被关掉时
+            // （分栏模式下 `markdown.shortcuts = false`）这些键不生效，菜单右侧也就不显示它们。
+            MenuTarget::MarkdownBlock(..) if self.markdown_keys() => Context::Markdown,
             MenuTarget::Editor(_) | MenuTarget::Markdown(_) if self.markdown_keys() => {
                 Context::Markdown
             }
@@ -1213,6 +1000,7 @@ impl App {
             | MenuTarget::Diff(..)
             | MenuTarget::DiffGutter(..)
             | MenuTarget::Markdown(_)
+            | MenuTarget::MarkdownBlock(..)
             | MenuTarget::LogCommit(_)
             | MenuTarget::LogCommits(_) => Context::Editor,
             MenuTarget::Terminal(..) | MenuTarget::TerminalTab(_) => Context::Terminal,
@@ -1238,6 +1026,7 @@ impl App {
                 | MenuTarget::VimKey(_)
                 | MenuTarget::OpenWorktree
                 | MenuTarget::PullMode
+                | MenuTarget::StartupView
                 | MenuTarget::AiProtocol
                 | MenuTarget::Proxy
                 | MenuTarget::LogPlacement
@@ -1249,6 +1038,7 @@ impl App {
                 | MenuTarget::SmoothCaret
                 | MenuTarget::Zoom
                 | MenuTarget::BackgroundImage
+                | MenuTarget::CommitPrompt
                 | MenuTarget::BackgroundFit
                 | MenuTarget::TextWidth
                 | MenuTarget::SplitPreviewPosition
@@ -1271,6 +1061,7 @@ impl App {
             MenuTarget::VimKey(c) => Some(Setting::VimKey(c)),
             MenuTarget::OpenWorktree => Some(Setting::GitOpenWorktree),
             MenuTarget::PullMode => Some(Setting::GitPullMode),
+            MenuTarget::StartupView => Some(Setting::StartupView),
             MenuTarget::AiProtocol => Some(Setting::AiProtocol),
             MenuTarget::Proxy => Some(Setting::Proxy),
             MenuTarget::LogPlacement => Some(Setting::GitLogPlacement),
@@ -1331,9 +1122,15 @@ impl App {
         });
         self.set_hover(Hover::None);
 
-        // 没有系统菜单（macOS 以外的平台，以及没有窗口的测试中）：在窗口里画出来，由应用自己
-        // 处理悬停、点击和按键，打开期间菜单按钮保持按下的样子。
-        if !cfg!(target_os = "macos") || self.window.handle.is_none() {
+        // 没有系统菜单（macOS 以外的平台，以及没有窗口的测试中），或者需要顶部横排图标网格的
+        // 块把手菜单：统一在窗口里自绘，由应用自己处理悬停、点击和按键。
+        let use_popup = !cfg!(target_os = "macos")
+            || self.window.handle.is_none()
+            || matches!(
+                self.overlays.context_menu.as_ref().map(|m| &m.target),
+                Some(MenuTarget::MarkdownBlock(..))
+            );
+        if use_popup {
             let rows = self.popup_rows(&entries, context, &mut 0);
             if let Some(menu) = &mut self.overlays.context_menu {
                 let mut popup = PopupMenu::new(rows, at, right_aligned);
@@ -1371,57 +1168,6 @@ impl App {
             // 菜单关闭后才返回，系统跟踪菜单时收走了这次按下的松开：它保持的布局到此结束。
             self.end_pane_hold_after_press();
         }
-    }
-
-    /// 先算好各菜单项需要的数据（标题、快捷键、图标、是否打勾），再借给系统菜单。
-    ///
-    /// 菜单项按显示顺序从 1 起编号，和 [`MenuEntry::command_at`] 数的一样。
-    /// `numbered` 是已经编到的号。
-    #[cfg(target_os = "macos")]
-    fn prepare_menu(
-        &mut self,
-        entries: &[MenuEntry],
-        context: Context,
-        numbered: &mut isize,
-    ) -> Vec<Option<Prepared>> {
-        use crate::macos::key_equivalent;
-
-        entries
-            .iter()
-            .map(|entry| match entry {
-                MenuEntry::Item(command, enabled) | MenuEntry::Alternate(command, enabled) => {
-                    Some(Prepared {
-                        tag: {
-                            *numbered += 1;
-                            *numbered
-                        },
-                        label: self.menu_label(*command),
-                        key: command
-                            .shortcut(context)
-                            .and_then(key_equivalent)
-                            .unwrap_or_default(),
-                        icon: self.menu_icon(*command),
-                        icon_size: self.menu_icon_size(*command),
-                        enabled: *enabled,
-                        checked: self.menu_checked(*command),
-                        alternate: matches!(entry, MenuEntry::Alternate(..)),
-                        children: Vec::new(),
-                    })
-                }
-                MenuEntry::Submenu(title, items) => Some(Prepared {
-                    label: self.submenu_label(title, items),
-                    key: Default::default(),
-                    icon: submenu_lead(items).and_then(|c| self.menu_icon(c)),
-                    icon_size: submenu_lead(items).map_or(MENU_ICON, |c| self.menu_icon_size(c)),
-                    enabled: true,
-                    checked: false,
-                    alternate: false,
-                    tag: 0,
-                    children: self.prepare_menu(items, context, numbered),
-                }),
-                MenuEntry::Separator => None,
-            })
-            .collect()
     }
 
     /// 文件树工具栏「⋯」的菜单：列出收起的各个工具，按工具栏中的顺序排列。

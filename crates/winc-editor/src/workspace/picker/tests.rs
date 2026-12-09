@@ -347,8 +347,13 @@ fn ignore_rules_above_a_repository_do_not_apply_inside_it() {
 fn an_ignored_nested_repository_is_indexed_by_its_own_rules() {
     let root = crate::test_util::scratch("index-nested-repo");
     write(&root, ".git/HEAD");
-    std::fs::write(root.join(".gitignore"), "/*\n!/.gitignore\n!/docs/\n").unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        "/*\n!/.gitignore\n!/docs/\n/docs/lib/\n",
+    )
+    .unwrap();
     write(&root, "docs/a.md");
+    write(&root, "docs/lib/.git/HEAD");
     write(&root, "sub/.git/HEAD");
     write(&root, "sub/pom.xml");
     write(&root, "sub/target/out.class");
@@ -365,8 +370,17 @@ fn an_ignored_nested_repository_is_indexed_by_its_own_rules() {
     write(&root, "sub/src/Main.java");
     let cancel = AtomicBool::new(false);
     let changed = [root.join("sub/src")];
-    let files = updated(&root, &index.files, &changed, &cancel).expect("新目录收录进来");
+    let mut files = updated(&root, &index.files, &changed, &cancel).expect("新目录收录进来");
     assert!(files.paths.iter().any(|p| p == "sub/src/Main.java"));
+
+    // 变化通知落在子仓库本身，或包含它的目录上：结果都与重新遍历相同。
+    for (changed, file) in [("sub", "sub/A.java"), ("docs", "docs/lib/B.java")] {
+        write(&root, file);
+        let changed = [root.join(changed)];
+        files = updated(&root, &files, &changed, &cancel).expect("收录新文件");
+        let fresh = FileIndex::collect_now(&root);
+        assert_eq!(files.paths.iter().collect::<Vec<_>>(), paths(&fresh));
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

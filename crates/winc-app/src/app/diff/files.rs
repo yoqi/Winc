@@ -21,6 +21,7 @@ impl App {
     pub(super) fn enter_diff_file(&mut self, forward: bool, last: bool) -> bool {
         self.diff.land = Some(last);
         let entered = self.step_peek_file(forward)
+            || self.step_history_commit(forward)
             || self.step_log_file(forward)
             || self.step_changed_file(forward);
         if !entered {
@@ -79,16 +80,18 @@ impl App {
         {
             return;
         }
-        let Some(name) = self.next_diff_file_name(forward) else {
+        let commit = self.next_history_commit(forward);
+        let Some(name) = commit.clone().or_else(|| self.next_diff_file_name(forward)) else {
             self.flash(none);
             return;
         };
         self.diff.cross = Some((Instant::now(), cross));
         let name = name.as_str();
-        self.flash(if forward {
-            t!("git-press-again-next-file", name = name)
-        } else {
-            t!("git-press-again-previous-file", name = name)
+        self.flash(match (commit.is_some(), forward) {
+            (true, true) => t!("git-press-again-older-commit", name = name),
+            (true, false) => t!("git-press-again-newer-commit", name = name),
+            (false, true) => t!("git-press-again-next-file", name = name),
+            (false, false) => t!("git-press-again-previous-file", name = name),
         });
     }
 

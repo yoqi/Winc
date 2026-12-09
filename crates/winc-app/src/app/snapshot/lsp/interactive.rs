@@ -67,6 +67,39 @@ fn lsp_navigation_falls_back_when_empty() {
     finish_server_fixture(app, dir);
 }
 
+/// 服务器因文本刚修改（`ContentModified`）拒绝定义请求时，同一个请求再发一次并采用服务器的结果；
+/// 一直拒绝时重发有限次，之后才沿用文本查找。
+#[test]
+fn lsp_navigation_resends_a_request_rejected_for_modified_content() {
+    let definitions = |trace: &Path| {
+        let methods = methods(trace);
+        methods
+            .iter()
+            .filter(|m| *m == "textDocument/definition")
+            .count()
+    };
+    let (mut app, dir, trace) = ready("lsp-modified-nav");
+    app.jump_to(1, 4, 0);
+    app.go_to_definition();
+    wait_for(&mut app, |app| app.overlays.picker.places.is_some());
+    let places = app.overlays.picker.places.as_ref().unwrap();
+    assert_eq!(places.kind, PlacesKind::Definitions);
+    assert_eq!(definitions(&trace), 2);
+    finish_server_fixture(app, dir);
+
+    let (mut app, dir, trace) = ready("lsp-stuck-nav");
+    app.jump_to(1, 4, 0);
+    app.go_to_definition();
+    wait_for(&mut app, |_| definitions(&trace) == 3);
+    for _ in 0..20 {
+        app.poll_lsp(None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(definitions(&trace), 3, "重发的次数有限");
+    assert!(app.overlays.picker.places.is_none());
+    finish_server_fixture(app, dir);
+}
+
 /// 服务器给出跨行的目标范围（整个文件）时，跳转后只放光标，不选中。
 #[test]
 fn lsp_definition_of_a_whole_file_places_the_caret() {
@@ -458,7 +491,21 @@ fn lsp_semantic_tokens_follow_edits_until_refreshed() {
     finish_server_fixture(app, dir);
 }
 
-/// 确认符号列表和粘滞滚动共用同一份服务器符号缓存。
+/// 确认撤销之后、新结果到达之前，未改动的行仍用语义标记着色。
+#[test]
+fn lsp_semantic_tokens_survive_undo() {
+    let (mut app, dir, _) = ready("lsp-semantic-undo");
+    idle(&mut app);
+    wait_for(&mut app, |app| app.lsp_full_semantic_is_current());
+    app.jump_to(1, 0, 0);
+    app.run(Command::Insert("x".into()));
+    app.run(Command::Undo);
+    assert_eq!(token_at(&app, 0), Some(TokenKind::Variable));
+    finish_server_fixture(app, dir);
+}
+
+/// 确认符号列表和粘滞滚动共用同一份服务器符号缓存；编辑后、新结果到达之前固定行沿用平移后的
+/// 范围，标记语言不使用服务器符号。
 #[test]
 fn lsp_symbols_feed_the_picker_and_sticky_ranges() {
     let (mut app, dir, _) = ready("lsp-symbols");
@@ -479,6 +526,18 @@ fn lsp_symbols_feed_the_picker_and_sticky_ranges() {
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].start, 0);
     assert_eq!(scopes[0].end, Some(2));
+    let doc = app.editor.active_mut().unwrap();
+    let vue = winc_syntax::Highlighter::new(winc_syntax::detect("a.vue"));
+    let rust = std::mem::replace(&mut doc.highlighter, vue);
+    let doc = app.editor.active().unwrap();
+    assert!(app.lsp_sticky(doc, &[1, 2], false, 2).is_none());
+    app.editor.active_mut().unwrap().highlighter = rust;
+    app.overlays.picker.open = false;
+    app.jump_to(0, usize::MAX, 0);
+    app.run(Command::Insert("\n".into()));
+    let doc = app.editor.active().unwrap();
+    let scopes = app.lsp_sticky(doc, &[1, 2], false, 2).unwrap();
+    assert_eq!((scopes[0].start, scopes[0].end), (0, Some(3)));
     finish_server_fixture(app, dir);
 }
 

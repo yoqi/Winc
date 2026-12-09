@@ -57,17 +57,26 @@ fn branch_menu_creates_switches_pushes_and_deletes() {
     assert_eq!(head(&app), "featurex");
     assert!(app.git.branches.iter().any(|b| b.name == "side"));
 
-    // 菜单里：当前分支只能从它新建分支、重命名和复制名字，别的分支另外还能检出、比较、合并、
-    // 变基、删除。没有上游：分支选择器里的拉取灰显。
+    // 菜单里：当前分支只能从它新建分支、重命名、复制名字和推送（没有远程时不显示拉取），别的
+    // 分支另外还能检出、比较、推送、合并、变基、删除。没有上游：分支选择器里的拉取灰显。
     assert!(!app.picker_action_enabled(crate::app::PickerPart::Pull));
     let ops = |app: &App, name: &str| {
-        branch_ops(index_of(app, name), &app.git.branches, &[], &[], false)
-            .iter()
-            .filter(|entry| matches!(entry, MenuEntry::Item(..)))
-            .count()
+        branch_ops(
+            index_of(app, name),
+            &app.git.branches,
+            &[],
+            &[],
+            false,
+            !app.git.remotes.is_empty(),
+            false,
+        )
+        .iter()
+        .filter(|entry| matches!(entry, MenuEntry::Item(..)))
+        .count()
     };
-    assert_eq!(ops(&app, "featurex"), 3);
-    assert_eq!(ops(&app, "main"), 9);
+    // 此夹具没有远程：多了推送，没有拉取。
+    assert_eq!(ops(&app, "featurex"), 4);
+    assert_eq!(ops(&app, "main"), 10);
 
     // 检出 main，再删除 featurex。
     let main = index_of(&app, "main");
@@ -561,6 +570,107 @@ fn pulling_keeps_uncommitted_changes_and_reports_a_conflicting_restore() {
     let _ = std::fs::remove_dir_all(&remote);
 }
 
+/// 分支面板和分支选择器中，悬停落后的分支行出现拉取按钮，点击更新该分支，不切换分支。
+#[test]
+fn the_pull_button_on_a_branch_row_updates_that_branch() {
+    use crate::app::git::log::LogTarget;
+    use crate::app::{PickerPart, StatusItem};
+
+    let Some((mut app, root)) = picker_repo("git-pull-row", false) else {
+        return;
+    };
+    let remote = root.with_extension("row-remote.git");
+    let _ = std::fs::remove_dir_all(&remote);
+    git_in(&root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    git_in(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    // 超长的名字放不下分支面板：悬停时名字展开到面板之外，按钮随之伸出。
+    let long = "one-with-a-name-far-too-long-for-the-branch-panel-to-show";
+    for branch in [long, "two", "three"] {
+        git_in(&root, &["checkout", "-q", "-b", branch, "main"]);
+        git_in(&root, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git_in(&root, &["push", "-q", "-u", "origin", branch]);
+        git_in(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+    }
+    git_in(&root, &["checkout", "-q", "main"]);
+    app.git_refresh();
+    let behind =
+        |app: &App, name: &str| (app.git.branches.iter()).any(|b| b.name == name && b.behind > 0);
+    let on_main = |app: &App| (app.git.branches.iter()).any(|b| b.current && b.name == "main");
+    let center = |r: cpui_render::Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+
+    app.run_action(Action::GitShowLog);
+    paint(&mut app);
+    // 指针移到分支面板中的分支行上，返回该行和随之出现的按钮。
+    let hover_row = |app: &mut App, name: &str| {
+        let rows: Vec<_> = (app.hits.log.iter())
+            .filter_map(|&(rect, target)| match target {
+                LogTarget::BranchRow(i) => Some((rect, app.log_branch_index(i)?)),
+                _ => None,
+            })
+            .collect();
+        let (row, _) = (rows.into_iter())
+            .find(|&(_, b)| app.git.branches[b].name == name)
+            .unwrap();
+        app.on_mouse_move(row.x + 40.0, row.y + row.h / 2.0);
+        paint(app);
+        let button = (app.hits.log.iter())
+            .find(|(_, t)| matches!(t, LogTarget::PullBranch(_)))
+            .expect("分支面板中的拉取按钮")
+            .0;
+        app.on_mouse_move(center(button).0, center(button).1);
+        paint(app);
+        (row, button)
+    };
+    let (row, button) = hover_row(&mut app, long);
+    assert!(button.x > row.right());
+    click(&mut app, center(button));
+    app.git_refresh();
+    assert!(!behind(&app, long));
+
+    paint(&mut app);
+    let (_, button) = hover_row(&mut app, "two");
+    click(&mut app, center(button));
+    app.git_refresh();
+    assert!(!behind(&app, "two"));
+    // 拉取后列表重新排序：同一处紧接着的第二下不签出分支，也不拉取换到该处的分支。
+    paint(&mut app);
+    // 两下之间的刷新在当前线程上运行 `git`，耗时可能超过连击的间隔：仍按紧接着的第二下计。
+    if let Some(last) = &mut app.pointer.last_click {
+        last.at = std::time::Instant::now();
+    }
+    click(&mut app, center(button));
+    app.git_refresh();
+    assert!(on_main(&app) && behind(&app, "three"));
+
+    app.open_status_menu(StatusItem::Branch);
+    paint(&mut app);
+    let rows = app.overlays.picker.branch_rows.as_ref().unwrap().len();
+    let line = (0..rows)
+        .find(|&i| {
+            app.picker_branch_at(i)
+                .is_some_and(|b| app.git.branches[b].name == "three")
+        })
+        .unwrap();
+    let parts = crate::app::workspace::picker::picker_parts(&app, app.layout.picker);
+    let row = parts.row(line, app.overlays.picker.scroll);
+    app.on_mouse_move(row.x + 40.0, row.y + row.h / 2.0);
+    paint(&mut app);
+    let button = (app.hits.picker_parts.iter())
+        .find(|(_, part)| matches!(part, PickerPart::PullRow(_)))
+        .expect("分支选择器中的拉取按钮")
+        .0;
+    click(&mut app, center(button));
+    app.git_refresh();
+    assert!(!behind(&app, "three"));
+    assert!(on_main(&app));
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
 /// 发布前的提示框写明目标远程和地址（按名字排在前面的远程不会被选中）；勾选「不再询问」后写入
 /// 配置，设置中的开关随之关闭，之后推送不再询问。
 #[test]
@@ -635,6 +745,95 @@ fn publishing_asks_with_the_target_remote_until_told_not_to() {
 
     let _ = std::fs::remove_dir_all(&fork);
     let _ = std::fs::remove_dir_all(&origin);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 异步推送预览稍后打开对话框时仍带上选定的本地源分支，不会退回当前分支 / `HEAD`。
+/// 分支菜单里推送其他分支：确认框以该分支为源、目标是它的上游，确认后推的是它，不是 `HEAD`；
+/// 没有上游的分支发布到同名的分支并设为上游，即使没有新的提交。
+#[test]
+fn pushing_another_branch_pushes_that_branch() {
+    use crate::app::git::branch::BranchOp;
+    use crate::app::git::commit::PushIntent;
+    use crate::app::git::form::{Direction, FormKind, PushSource};
+    use crate::app::input::context_menu::MenuCommand;
+    use crate::layout::DialogPart;
+
+    let Some((mut app, root)) = git_app("git-push-other-branch", false) else {
+        return;
+    };
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "base"]);
+    let remote = root.with_extension("remote.git");
+    let _ = std::fs::remove_dir_all(&remote);
+    git_in(
+        root.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    git_in(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_in(&root, &["push", "-u", "-q", "origin", "HEAD:main"]);
+    git_in(&root, &["branch", "fresh"]);
+    git_in(&root, &["switch", "-q", "-c", "feature"]);
+    git_in(&root, &["push", "-u", "-q", "origin", "HEAD:feature"]);
+    git_in(
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "feature tip"],
+    );
+    git_in(&root, &["switch", "-q", "main"]);
+    git_in(&root, &["commit", "-q", "--allow-empty", "-m", "on main"]);
+    let rev = |dir: &Path, name: &str| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--verify", "-q", name])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let push = |app: &mut App, name: &str| {
+        app.git_refresh();
+        let index = (app.git.branches.iter())
+            .position(|b| b.name == name && !b.remote)
+            .unwrap();
+        choose_in_branch_menu(app, MenuCommand::GitBranch(BranchOp::Push, index));
+        paint(app);
+    };
+
+    push(&mut app, "feature");
+    let dialog = app.overlays.form_dialog.as_ref().unwrap();
+    let FormKind::Transfer(form) = &dialog.kind else {
+        panic!("{:?}", dialog.kind);
+    };
+    assert_eq!(form.source, PushSource::Branch("feature".into()));
+    assert_eq!(form.branch, "feature");
+    let target = (form.remote.as_str(), form.target.as_str());
+    assert_eq!(target, ("origin", "feature"));
+    assert_eq!(form.subjects, ["feature tip"]);
+    // 与推送当前分支相同，可以勾选「不再询问」。
+    let options = app.dialog_layout().options;
+    assert!(
+        options
+            .iter()
+            .any(|(part, _)| *part == DialogPart::NewWindow)
+    );
+    press_alert(&mut app, 0);
+    assert_eq!(rev(&remote, "refs/heads/feature"), rev(&root, "feature"));
+
+    push(&mut app, "fresh");
+    let dialog = app.overlays.form_dialog.as_ref().unwrap();
+    let FormKind::Transfer(form) = &dialog.kind else {
+        panic!("{:?}", dialog.kind);
+    };
+    let publish = Direction::Push(PushIntent::Publish("origin".into()));
+    assert_eq!(form.direction, publish);
+    assert_eq!(form.target, "fresh");
+    press_alert(&mut app, 0);
+    assert_eq!(rev(&remote, "refs/heads/fresh"), rev(&root, "fresh"));
+    assert_eq!(rev(&root, "fresh@{upstream}"), rev(&root, "fresh"));
+    let _ = std::fs::remove_dir_all(&remote);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -774,4 +973,83 @@ fn compare_file_with_branch_uses_open_buffer_and_handles_missing_file() {
         "{flash}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 本地与远程分支的删除：只有同名且跟踪它的一对可以勾选一并删除；从远程主分支新建的分支以主
+/// 分支为上游，删它时不提供删除主分支。未完全合并的二次确认沿用第一次的勾选。
+#[test]
+fn deleting_a_branch_can_take_its_same_named_pair() {
+    use crate::app::git::branch::BranchOp;
+    use crate::app::input::context_menu::MenuCommand;
+
+    let Some((mut app, root)) = git_app("git-delete-branch-pair", false) else {
+        return;
+    };
+    let remote = root.with_extension("remote.git");
+    let _ = std::fs::remove_dir_all(&remote);
+    git_in(
+        root.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "second"]);
+    git_in(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_in(&root, &["push", "-q", "-u", "origin", "main"]);
+    git_in(&root, &["branch", "--track", "topic", "origin/main"]);
+    git_in(&root, &["switch", "-q", "-c", "side"]);
+    git_in(&root, &["push", "-q", "-u", "origin", "side"]);
+    git_in(
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "local only"],
+    );
+    git_in(&root, &["switch", "-q", "main"]);
+    app.git_refresh();
+
+    let delete = |app: &mut App, name: &str| {
+        let index = app
+            .git
+            .branches
+            .iter()
+            .position(|b| b.name == name)
+            .unwrap();
+        choose_in_branch_menu(app, MenuCommand::GitBranch(BranchOp::Delete, index));
+    };
+    let offers_pair = |app: &mut App| {
+        let offered = app.overlays.alert.as_ref().unwrap().suppression.is_some();
+        app.overlays.alert = None;
+        offered
+    };
+    delete(&mut app, "topic");
+    assert!(!offers_pair(&mut app));
+    delete(&mut app, "origin/main");
+    assert!(!offers_pair(&mut app));
+
+    // `side` 有只在本地的提交：勾选一并删除后进入二次确认，两边都删掉。
+    delete(&mut app, "side");
+    app.overlays.alert.as_mut().unwrap().checked = true;
+    press_alert(&mut app, 0);
+    press_alert(&mut app, 0);
+    let names: Vec<_> = app.git.branches.iter().map(|b| b.name.as_str()).collect();
+    assert!(
+        !names.contains(&"side") && !names.contains(&"origin/side"),
+        "{names:?}"
+    );
+
+    // 从远程一侧删除，不勾选时本地分支保留。
+    git_in(&root, &["branch", "feat"]);
+    git_in(&root, &["push", "-q", "-u", "origin", "feat"]);
+    app.git_refresh();
+    delete(&mut app, "origin/feat");
+    assert!(app.overlays.alert.as_ref().unwrap().suppression.is_some());
+    press_alert(&mut app, 0);
+    let names: Vec<_> = app.git.branches.iter().map(|b| b.name.as_str()).collect();
+    assert!(
+        names.contains(&"feat") && !names.contains(&"origin/feat"),
+        "{names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&remote);
 }

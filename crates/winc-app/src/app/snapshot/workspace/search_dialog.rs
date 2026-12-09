@@ -658,3 +658,18 @@ fn the_search_dialog_has_a_vim_normal_mode() {
     assert_eq!(app.search_dialog.selected, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 从菜单栏选取「全选」「拷贝」时作用于有焦点的输入框，不作用于编辑区。
+#[test]
+fn edit_commands_go_to_the_focused_input() {
+    let dir = search_folder("search-menu-edit");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    paint(&mut app);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("typed words");
+    use crate::keymap::Action;
+    for action in [Action::SelectAll, Action::Copy] {
+        assert!(app.run_action(action), "{action:?}");
+    }
+    assert_eq!(app.clipboard.copied.as_deref(), Some("typed words"));
+}

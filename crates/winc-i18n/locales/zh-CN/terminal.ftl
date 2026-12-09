@@ -36,6 +36,7 @@ terminal-command-finished = { $name }已完成（{ $duration }）
 terminal-command-copied = 已复制命令
 terminal-output-restored = 以上是上次的输出
 terminal-no-failed-commands = 无失败的命令
+terminal-run-failed-diagnostic = 命令运行失败：{ $command }
 terminal-no-error-location = 最后一条失败命令的输出中未找到文件位置
 terminal-error-position = 错误 { $index }/{ $total }：{ common-key-enter } 打开
 terminal-folded-lines-unit = { $count ->
@@ -47,6 +48,11 @@ terminal-port-forwarded = { $host } 的端口 { $remote } 已转发到本机的 
 terminal-port-forward-failed = 无法转发 { $host } 的端口 { $remote }：{ $error }
 terminal-port-not-listening = { $host } 的端口 { $remote } 上没有程序在监听
 terminal-notification = { $title }：{ $body }
+terminal-status-permission = 需要批准
+terminal-status-question = 需要回答
+terminal-status-auth = 需要登录
+terminal-status-blocked = 需要处理
+terminal-status-error = 出错了
 
 ## 查找
 
@@ -110,10 +116,10 @@ terminal-run-config-problem = 运行配置（.winc/run.json）：{ $problem }
 terminal-run-config-problem-in = 「{ $folder }」中的运行配置（.winc/run.json）：{ $problem }
 terminal-run-create-failed = 无法创建运行配置：{ $error }
 terminal-run-add = 添加运行配置
-terminal-run-remote = 远端主机上的目录没有运行配置
 terminal-run-stopped = 已停止
 terminal-run-finished = 已完成
 terminal-run-failed = 「{ $name }」运行失败（退出码 { $code }）
 terminal-run-file-unsupported = 无法在终端中运行「{ $name }」：不支持此类文件
 terminal-run-menu-running = 运行中 · { $command }
 terminal-split-group = { $count } 个终端
+terminal-git-editor-new-only = 已打开的终端仍使用原来的 git 编辑器

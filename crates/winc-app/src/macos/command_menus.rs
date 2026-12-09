@@ -1,11 +1,10 @@
 //! 菜单栏中的命令菜单（「文件」「编辑」「查找」「视图」「帮助」）：列出常用命令和它们的快捷键。
 //!
-//! 菜单项只显示快捷键，不接管按键：这些菜单的委托在 `menuHasKeyEquivalent:forEvent:target:
-//! action:` 中回答没有，按键照常送到窗口，由 Winc 的键位表处理。同一个键在编辑区、终端、文件树
-//! 中可能是不同的命令，自定、导入的键也随时会变，菜单接管按键就会执行错的命令。`⌃⌘空格`（表情
-//! 与符号）例外：它由系统处理，菜单照常接管。系统的文字控件（保存、打开面板中的文件名等）正在
-//! 编辑时也例外：这些控件靠菜单把 `⌘X` `⌘C` `⌘V` 等送成标准的编辑动作，见 [`text_edit_action`]。
-//! 选中菜单项时以它的编号调用 [`on_command_menus`] 注册的回调。
+//! 菜单项只显示快捷键，按键由键位表处理：同一个键在编辑区、终端、文件树中可能是不同的命令。委托
+//! 在 `menuHasKeyEquivalent:forEvent:target:action:` 中回答没有，系统仍按菜单项匹配到按键时，动作
+//! 不执行命令，把按键交回 Winc 窗口（见 [`return_shortcut`]）。例外是 `⌃⌘空格`（表情与符号）和
+//! 系统面板、系统文字控件中的编辑键（见 [`text_edit_action`]），由系统处理。选中菜单项时以它的
+//! 编号调用 [`on_command_menus`] 注册的回调。
 
 use objc2::Encode;
 use objc2::runtime::Bool;
@@ -47,7 +46,7 @@ type CommandHandler = Box<dyn Fn(isize) + Send + Sync>;
 static COMMAND_HANDLER: OnceLock<CommandHandler> = OnceLock::new();
 
 /// 命令菜单项的动作名，添加在 `winit` 的应用委托上。
-const COMMAND_ACTION: &CStr = c"wincCommandMenu:";
+pub(super) const COMMAND_ACTION: &CStr = c"wincCommandMenu:";
 
 thread_local! {
     /// 已加入菜单栏的命令菜单（菜单栏上的标题项），重建时先移除。只在主线程上使用。
@@ -66,6 +65,9 @@ pub fn on_command_menus(chosen: impl Fn(isize) + Send + Sync + 'static) {
 
     /// 实现 `- (void)wincCommandMenu:(NSMenuItem *)sender`：`tag` 是菜单项的编号。
     extern "C-unwind" fn command(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+        if return_shortcut() {
+            return;
+        }
         // SAFETY: 发送者是本模块创建的 `NSMenuItem`，由 AppKit 在回调期间持有；`tag` 是其公开
         // 属性。指针为空时不读取。
         let tag: Option<isize> = unsafe { sender.as_ref().map(|item| msg_send![item, tag]) };
@@ -155,16 +157,70 @@ impl KeyPress {
         }
     }
 
+    /// 是否是在打开的菜单中确认所选项的按键：不带修饰键的回车或空格。
+    fn picks_item(&self) -> bool {
+        const MODIFIERS: usize =
+            dialogs::MOD_SHIFT | dialogs::MOD_CONTROL | dialogs::MOD_OPTION | dialogs::MOD_COMMAND;
+        self.flags & MODIFIERS == 0 && matches!(self.characters.as_str(), "\r" | "\u{3}" | " ")
+    }
+
     /// 是否是 `⌃⌘空格`（不带其他修饰键）。
     fn opens_palette(&self) -> bool {
         self.flags == dialogs::MOD_CONTROL | dialogs::MOD_COMMAND && self.characters == " "
     }
 }
 
-/// 键盘窗口中正在编辑文字的是系统的文字控件（保存、打开面板中的文件名等）时，按键 `key` 对应
-/// 的标准编辑动作：`⌘X` `⌘C` `⌘V` `⌘A` `⌘Z` `⇧⌘Z`；否则为 `None`。
+/// `window` 是否是 `winit` 创建的 Winc 窗口（而非保存面板、提示框等系统窗口）。
 ///
-/// Winc 自己的窗口里第一响应者是 `winit` 的视图，不是 `NSText`，按键照常交给键位表。
+/// # Safety
+///
+/// `window` 必须是有效的 Objective-C 对象，且在主线程调用。
+unsafe fn is_winit_window(window: &AnyObject) -> bool {
+    /// `winit` 的窗口类名，已对照 `winit` 0.30.13 的源码确认。升级 `winit` 后需要确认类名未变。
+    const WINDOW: &CStr = c"WinitWindow";
+    AnyClass::get(WINDOW).is_some_and(|class| {
+        // SAFETY: 由调用方保证 `window` 有效。`isKindOfClass:` 是 `NSObject` 的公开方法。
+        let kind: Bool = unsafe { msg_send![window, isKindOfClass: class] };
+        kind.as_bool()
+    })
+}
+
+/// 处理由快捷键触发且应用有键盘窗口时的菜单动作，返回 `true`：键盘窗口是 Winc 窗口时把按键交给
+/// 它；是系统的对话框时忽略，对话框之后的命令不应执行。
+///
+/// 用指针或在打开的菜单中选取菜单项，以及应用没有键盘窗口时，返回 `false`，由调用方执行命令。
+fn return_shortcut() -> bool {
+    /// `NSEventTypeKeyDown`。
+    const KEY_DOWN: usize = 10;
+    // SAFETY: 在主线程（菜单动作中）读取 `NSApplication` 的当前事件和键盘窗口，均为公开属性；
+    // 两者判空后使用。当前事件在动作返回前有效，`sendEvent:` 是公开方法。
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let Some(app) = app.as_ref() else {
+            return false;
+        };
+        let event: *mut AnyObject = msg_send![app, currentEvent];
+        let window: *mut AnyObject = msg_send![app, keyWindow];
+        let (Some(current), Some(window)) = (event.as_ref(), window.as_ref()) else {
+            return false;
+        };
+        let kind: usize = msg_send![current, type];
+        if kind != KEY_DOWN || KeyPress::of(event).is_none_or(|key| key.picks_item()) {
+            return false;
+        }
+        if is_winit_window(window) {
+            let () = msg_send![window, sendEvent: current];
+        }
+    }
+    true
+}
+
+/// 键盘窗口是系统的面板或对话框（如保存、打开面板），或 Winc 窗口中正在编辑系统的文字控件时，
+/// 按键 `key` 对应的标准编辑动作：`⌘X` `⌘C` `⌘V` `⌘A` `⌘Z` `⇧⌘Z`。其他情况为 `None`。
+///
+/// 保存、打开面板由 `ViewBridge`（`NSRemoteView`）在另一个进程中承载，第一响应者不是进程内的
+/// `NSText`，因此不是 `WinitWindow` 的键盘窗口一律由系统沿响应链派发标准编辑键。Winc 自己的
+/// 窗口里第一响应者是 `winit` 的视图，不是 `NSText`，按键照常交给键位表。
 fn text_edit_action(key: &KeyPress) -> Option<Sel> {
     let command = dialogs::MOD_COMMAND;
     let action = match (key.flags, key.characters.to_lowercase().as_str()) {
@@ -183,13 +239,16 @@ fn text_edit_action(key: &KeyPress) -> Option<Sel> {
         let window: *mut AnyObject = app
             .as_ref()
             .map_or(std::ptr::null_mut(), |app| msg_send![app, keyWindow]);
-        let responder: *mut AnyObject = window.as_ref().map_or(std::ptr::null_mut(), |window| {
-            msg_send![window, firstResponder]
-        });
-        responder.as_ref().is_some_and(|responder| {
-            let text = class!(NSText);
-            let kind: Bool = msg_send![responder, isKindOfClass: text];
-            kind.as_bool()
+        window.as_ref().is_some_and(|window| {
+            if !is_winit_window(window) {
+                return true;
+            }
+            let responder: *mut AnyObject = msg_send![window, firstResponder];
+            responder.as_ref().is_some_and(|responder| {
+                let text = class!(NSText);
+                let kind: Bool = msg_send![responder, isKindOfClass: text];
+                kind.as_bool()
+            })
         })
     };
     editing.then_some(action)

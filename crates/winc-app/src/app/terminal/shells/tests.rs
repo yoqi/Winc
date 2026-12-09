@@ -93,16 +93,6 @@ fn git_bash_is_found_from_the_path_the_registry_or_the_default_folders() {
 }
 
 #[test]
-fn the_wsl_list_is_utf16_without_docker() {
-    let text = "\u{feff}Ubuntu-22.04\r\ndocker-desktop\r\ndocker-desktop-data\r\nMy Distro\r\n\r\n";
-    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert_eq!(parse_wsl_list(&bytes), ["Ubuntu-22.04", "My Distro"]);
-    assert!(parse_wsl_list(b"").is_empty());
-    let shells = windows_shells(|_: &str| false, None, Vec::new(), &["My Distro".to_owned()]);
-    assert_eq!(shells[0].command, "wsl.exe -d \"My Distro\"");
-}
-
-#[test]
 fn commands_split_on_whitespace_outside_double_quotes() {
     let words = command_words(r#""C:\Program Files\Git\bin\bash.exe" --login  -i"#);
     assert_eq!(
@@ -187,12 +177,13 @@ fn msys2_shells_start_as_login_shells_in_ucrt64() {
         |_: &str| false,
         Some(r"C:\Git\bin\bash.exe"),
         shells,
-        &["Ubuntu".to_owned()],
+        &["My Distro".to_owned()],
     );
     assert_eq!(
         names(&all),
-        ["Git Bash", "MSYS2", "MSYS2 fish", "Ubuntu (WSL)"]
+        ["Git Bash", "MSYS2", "MSYS2 fish", "My Distro (WSL)"]
     );
+    assert_eq!(all[3].command, "wsl.exe -d \"My Distro\"");
     // 路径有空白时加引号。
     let files = [r"C:\Users\me\scoop\apps\msys2\current\usr\bin\env.exe"];
     assert!(msys2_shells(vars, |path: &str| files.contains(&path)).is_empty());

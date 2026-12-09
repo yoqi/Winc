@@ -15,7 +15,7 @@ use winc_core::text::{self, MAX_LINE_CHARS};
 use winc_core::wrap::Breaks;
 use winc_syntax::{Highlighter, Language};
 
-use crate::document::{STICKY_HIGHLIGHT_BUDGET, rope_starts_quoted};
+use crate::document::rope_starts_quoted;
 use crate::editing::folding::line_breaks;
 use crate::editing::scopes::{self, FoldRange, Scope, ScopeMemo};
 
@@ -124,9 +124,7 @@ impl DiffSide {
     ) -> (Vec<Scope>, bool) {
         // 判断块是否在字符串中，需要 `rows` 及其下方 `SCAN_DOWN` 行的高亮状态，先推算到那里。
         let last = rows.last().copied().unwrap_or(0) + scopes::SCAN_DOWN;
-        let settled = (self.highlighter)
-            .state_at(&self.text, last, STICKY_HIGHLIGHT_BUDGET)
-            .is_some();
+        let settled = (self.highlighter).prepare(&self.text, last);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| rope_starts_quoted(highlighter, text, line);
@@ -1005,6 +1003,13 @@ impl DiffView {
     /// 是否折叠长段未改动的内容。
     pub fn collapses(&self) -> bool {
         self.collapse
+    }
+
+    /// 折叠长段未改动的内容、且各段并未全部逐段展开，标题栏上的开关据此显示「展开」。
+    ///
+    /// 可折叠的段已全部展开时为 `false`：此时界面上没有折叠的内容。
+    pub fn shows_folds(&self) -> bool {
+        self.collapse && (!self.fold_rows.is_empty() || self.open_folds.is_empty())
     }
 
     /// 设置是否折叠长段未改动的内容，返回切换前右侧显示行 `row` 的内容

@@ -803,6 +803,16 @@ fn a_folder_opened_for_the_background_fills_in_when_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 重读全部目录时包括还在读取中的：它们可能按变化之前的设置读出。
+#[test]
+fn a_full_rescan_covers_listings_still_in_flight() {
+    let dir = crate::test_util::scratch("tree-rescan-in-flight");
+    let mut ws = Workspace::open_later(&dir).unwrap();
+    let pending = ws.take_missing().unwrap();
+    assert_eq!(ws.scan(None).dirs(), pending.dirs());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 把 `ws` 待读的目录都读好换入，直到没有要读的。
 fn settle(ws: &mut Workspace) {
     while let Some(scan) = ws.take_missing() {

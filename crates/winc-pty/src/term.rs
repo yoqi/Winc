@@ -13,6 +13,7 @@ mod perform;
 mod record;
 mod reflow;
 mod row;
+mod status;
 pub mod width;
 
 use std::collections::HashMap;
@@ -75,6 +76,11 @@ impl Terminal {
             emu: Emulator::new(cols.max(1), rows.max(1), scrollback),
             osc: Osc::Outside,
         }
+    }
+
+    /// 终端里的进程退出了：程序报告的运行中、等用户处理的状态随之结束。
+    pub fn process_exited(&mut self) {
+        self.emu.end_transient_status();
     }
 
     /// 取走上次调用以来重复序列（`CSI b`）写入的格数。
@@ -283,6 +289,22 @@ impl Terminal {
     /// 返回回滚缓冲中绝对行号在 `start..end` 内的行，以及实际第一行的行号。
     pub fn history(&self, start: u64, end: u64) -> (u64, Vec<Line>) {
         self.emu.history.get(start, end)
+    }
+
+    /// 返回绝对行号在 `start..end` 内的行，以及实际第一行的行号：回滚缓冲的和主屏上的。
+    ///
+    pub fn lines_between(&self, start: u64, end: u64) -> (u64, Vec<Line>) {
+        let (first, mut lines) = self.history(start, end);
+        let top = self.emu.history.range().1;
+        let rows = &self.emu.primary.rows;
+        let screen = start.max(top)..end.min(top + rows.len() as u64);
+        let first = if lines.is_empty() {
+            screen.start
+        } else {
+            first
+        };
+        lines.extend(screen.map(|number| rows[(number - top) as usize].to_line()));
+        (first, lines)
     }
 
     /// 返回屏幕上第 `row` 行的内容。
@@ -535,6 +557,8 @@ struct Emulator {
     title: String,
     /// 程序保存的窗口标题（`CSI 22 t`），供退出时恢复（`CSI 23 t`）。
     titles: Vec<String>,
+    /// 程序报告的状态（OSC 7501）。
+    status: status::Records,
 }
 
 impl Emulator {
@@ -581,6 +605,7 @@ impl Emulator {
             verified: false,
             title: String::new(),
             titles: Vec::new(),
+            status: status::Records::default(),
         };
         emu.reset_tabs();
         emu.damage.clear(rows);

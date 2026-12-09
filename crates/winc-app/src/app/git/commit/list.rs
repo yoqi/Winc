@@ -44,6 +44,18 @@ impl App {
         )
     }
 
+    /// 返回改动列表第 `row` 行的目录或文件相对仓库根目录的路径；组标题返回 `None`。
+    pub(crate) fn commit_row_path(&self, row: usize) -> Option<String> {
+        let root = self.git.root.as_deref()?;
+        let path = match self.commit_rows().get(row)? {
+            CommitRow::Dir { dir, .. } => return Some(dir.to_string_lossy().into_owned()),
+            CommitRow::File { index, .. } => &self.git.status.as_ref()?.entries.get(*index)?.path,
+            CommitRow::Group(_) => return None,
+        };
+        winc_backend::relative_lossy(path, root)
+            .or_else(|| Some(path.to_string_lossy().into_owned()))
+    }
+
     /// 返回改动列表缓存所用的仓库状态和布局版本。
     pub(crate) fn commit_rows_version(&self) -> (u64, u64) {
         (self.git.generation, self.git.commit.layout)
@@ -498,15 +510,26 @@ impl App {
         // 动画期间按行数较多的状态画：展开时画展开后的行，收起时画收起前的行（收回的行还在）。
         self.git.commit.fold_motion = None;
         let rows = if expanding { after } else { before };
+        let version = self.commit_rows_version();
         self.git.commit.motion = self
             .clock(crate::app::animation::TREE_ANIMATION)
             .map(|clock| CommitMotion {
                 rows,
+                version,
                 parent,
                 count,
                 expanding,
                 clock,
             });
+    }
+
+    /// 仓库状态或列表排列换过之后丢弃展开、收起的动画：它记录的行不能再按新的状态绘制。
+    pub(crate) fn drop_outdated_commit_motion(&mut self) {
+        let version = self.commit_rows_version();
+        let motion = &mut self.git.commit.motion;
+        if motion.as_ref().is_some_and(|m| m.version != version) {
+            *motion = None;
+        }
     }
 
     /// 最多固定几层：[`STICKY_MAX`]，也不超过列表高度的四成。

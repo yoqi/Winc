@@ -128,7 +128,7 @@ pub fn open_url(url: &str) -> io::Result<()> {
     open_with_default_app(Path::new(url))
 }
 
-/// 已注册的 WSL 发行版名称，按注册表中的顺序排列；未安装 WSL 时为空。
+/// 已注册的 WSL 发行版名称，默认发行版在最前，其余按注册表中的顺序；未安装 WSL 时为空。
 ///
 /// 读取注册表不启动 `wsl.exe`，也不会启动发行版。进程内只读取一次，因此可以在菜单中调用。
 pub fn wsl_distributions() -> &'static [String] {
@@ -136,10 +136,13 @@ pub fn wsl_distributions() -> &'static [String] {
     DISTROS.get_or_init(read_wsl_distributions)
 }
 
-/// 读取当前用户注册的 WSL 发行版，略过 Docker Desktop 的内部发行版：其中没有用户的项目。
+/// 从注册表读取当前用户的 WSL 发行版（排列同 [`wsl_distributions`]），略过 Docker Desktop 的
+/// 内部发行版：其中没有用户的项目。
+///
+/// 不启动 `wsl.exe`：未安装 WSL 的系统上，启动它会弹出安装提示。
 #[cfg(windows)]
 #[allow(unsafe_code)] // 读取注册表只能调用系统接口
-fn read_wsl_distributions() -> Vec<String> {
+pub(crate) fn read_wsl_distributions() -> Vec<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
@@ -150,7 +153,7 @@ fn read_wsl_distributions() -> Vec<String> {
     /// 注册表项名称的缓冲区长度（UTF-16 码元，含结尾的 NUL），由注册表的限制决定：名称最长 255 个
     /// 字符。
     const KEY_NAME: usize = 256;
-    /// 发行版名称的缓冲区长度（UTF-16 码元，含结尾的 NUL），与 `KEY_NAME` 相同；更长的值读取失败后
+    /// 字符串值的缓冲区长度（UTF-16 码元，含结尾的 NUL），与 `KEY_NAME` 相同；更长的值读取失败后
     /// 略过。
     const VALUE_NAME: usize = 256;
 
@@ -169,6 +172,29 @@ fn read_wsl_distributions() -> Vec<String> {
     {
         return Vec::new();
     }
+    // 读取 `subkey`（空指针为 `key` 本身）下名为 `value` 的字符串值。
+    let string = |subkey: *const u16, value: &[u16]| -> Option<String> {
+        let mut text = [0u16; VALUE_NAME];
+        let mut bytes = (VALUE_NAME * 2) as u32;
+        // SAFETY: `key` 已打开；`subkey` 为空或以 NUL 结尾，`value` 以 NUL 结尾；`text` 和
+        // `bytes` 描述同一个缓冲区。
+        let status = unsafe {
+            RegGetValueW(
+                key,
+                subkey,
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                text.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        // `bytes` 含结尾的 NUL。
+        let len = (bytes as usize / 2).saturating_sub(1);
+        (status == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&text[..len]))
+    };
+    // 默认发行版记录的是它的子键名。
+    let default = string(std::ptr::null(), &wide("DefaultDistribution"));
     let mut distros = Vec::new();
     for index in 0.. {
         let mut name = [0u16; KEY_NAME];
@@ -189,27 +215,18 @@ fn read_wsl_distributions() -> Vec<String> {
         if status != ERROR_SUCCESS {
             break;
         }
-        let mut text = [0u16; VALUE_NAME];
-        let mut bytes = (VALUE_NAME * 2) as u32;
-        // SAFETY: `name` 由上面的调用写成以 NUL 结尾；`text` 和 `bytes` 描述同一个缓冲区。
-        let status = unsafe {
-            RegGetValueW(
-                key,
-                name.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                text.as_mut_ptr().cast(),
-                &mut bytes,
-            )
+        // `name` 由上面的调用写成以 NUL 结尾。
+        let Some(distro) = string(name.as_ptr(), &value) else {
+            continue;
         };
-        if status == ERROR_SUCCESS {
-            // `bytes` 含结尾的 NUL。
-            let len = (bytes as usize / 2).saturating_sub(1);
-            let distro = String::from_utf16_lossy(&text[..len]);
-            if !distro.starts_with("docker-desktop") {
-                distros.push(distro);
-            }
+        if distro.starts_with("docker-desktop") {
+            continue;
+        }
+        let id = String::from_utf16_lossy(&name[..name_len as usize]);
+        if default.as_deref() == Some(id.as_str()) {
+            distros.insert(0, distro);
+        } else {
+            distros.push(distro);
         }
     }
     // SAFETY: `key` 已打开，之后不再使用。
@@ -219,7 +236,7 @@ fn read_wsl_distributions() -> Vec<String> {
 
 /// 其他平台没有 WSL。
 #[cfg(not(windows))]
-fn read_wsl_distributions() -> Vec<String> {
+pub(crate) fn read_wsl_distributions() -> Vec<String> {
     Vec::new()
 }
 

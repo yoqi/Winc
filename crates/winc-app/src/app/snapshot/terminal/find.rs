@@ -62,6 +62,12 @@ fn find_walks_up_from_the_newest_match() {
     paint(&mut app);
     app.terminal_find_step(true);
     assert_eq!(app.terminal.find.as_ref().unwrap().current, Some(3));
+    // 菜单和命令面板中的查找命令作用于终端。
+    app.run_action(crate::keymap::Action::FindPrevious);
+    assert_eq!(app.terminal.find.as_ref().unwrap().current, Some(2));
+    app.close_terminal_find();
+    app.run_action(crate::keymap::Action::Find);
+    assert_eq!(app.focus, Focus::TerminalFind);
 
     // 有大写字母时区分大小写。
     app.edit_field(|f| {

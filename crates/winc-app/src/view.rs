@@ -22,7 +22,7 @@ use crate::app::{
 use crate::field::{FieldView, TextField};
 use crate::icons;
 use crate::keymap::{self, Action};
-use crate::layout::{SearchParts, drawn_scroll, drawn_scroll_line, scrollbar_thumb};
+use crate::layout::{drawn_scroll, drawn_scroll_line, scrollbar_thumb};
 use crate::theme::*;
 
 mod alert;
@@ -31,6 +31,7 @@ mod dialog;
 mod diff;
 mod editor;
 mod fields;
+mod find_bar;
 mod git;
 mod overlays;
 mod popover;
@@ -44,15 +45,19 @@ mod terminal;
 mod tooltip;
 mod workspace;
 
-pub(crate) use editor::{LineTokens, MinimapCache, RulerCache};
+pub(crate) use editor::{MinimapCache, RulerCache};
 use fields::*;
-use overlays::{draw_conflict, draw_goto, draw_notice_stack, draw_picker, draw_search};
+use find_bar::draw_search;
+use overlays::{draw_conflict, draw_goto, draw_notice_stack, draw_picker};
 use status::draw_status;
 use workspace::sidebar::{
     draw_sidebar, draw_sidebar_button, draw_tree_overflow, draw_tree_overflow_closing,
     tree_overflow,
 };
 use workspace::top_bar::{draw_top_bar, draw_window_controls};
+
+/// 新的结果还没有到达时，上一次的结果（搜索对话框的各处匹配、重新读取的日志）的不透明度。
+const STALE_ALPHA: f32 = 0.45;
 
 /// 返回本帧的底色矩形：侧栏、顶栏、编辑区的底色，由 [`draw`] 最先绘制。
 ///
@@ -151,6 +156,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     app.panels.tree.overflow = tree_overflow(app, frame);
     app.panels.global.overflow = workspace::panel::result_overflow(app, frame);
     app.git.commit.overflow = git::commit::commit_overflow(app, frame);
+    tooltip::keep_long_names_in_place(app, frame);
 
     // 鼠标停在名称展开的行上并滚动文件树后，该位置对应的行可能不再展开名称；鼠标位于文件树
     // 范围之外时需要清除悬停状态。
@@ -544,7 +550,23 @@ fn marked_label(
     color: Color,
     clip: Rect,
 ) -> f32 {
-    let accent = app.palette.accent;
+    let inks = (color, app.palette.accent);
+    tinted_label(frame, app, size, (x, row), text, marked, inks, clip)
+}
+
+/// 同 [`marked_label`]，匹配与其余文字的颜色（`inks` 的第二、第一项）都由调用方给出，用于正在
+/// 淡入淡出的文字。
+#[allow(clippy::too_many_arguments)]
+fn tinted_label(
+    frame: &mut Frame<'_>,
+    app: &App,
+    size: f32,
+    (x, row): (f32, Rect),
+    text: &str,
+    marked: &[usize],
+    (color, accent): (Color, Color),
+    clip: Rect,
+) -> f32 {
     let (mut x, mut start, mut on) = (x, 0, false);
     for (i, (at, _)) in text.char_indices().enumerate() {
         let hit = marked.binary_search(&i).is_ok();

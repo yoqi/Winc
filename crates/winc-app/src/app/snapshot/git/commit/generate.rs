@@ -106,6 +106,14 @@ fn failures_and_empty_commits_are_reported() {
     assert!(notice.starts_with("无法生成提交信息"), "{notice}");
     assert_eq!(app.git.commit.message.text(), "草稿");
     assert!(!app.git.commit.generating.running());
+
+    // 暂存区视图中没有暂存任何内容：按即将提交的全部更改生成，照常发出请求。
+    app.git.commit.set_staging(true);
+    app.notices.clear();
+    app.run_action(Action::GitGenerateCommitMessage);
+    app.poll_commit();
+    let notice = app.notices.text().map(str::to_owned).unwrap_or_default();
+    assert!(notice.starts_with("无法生成提交信息"), "{notice}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

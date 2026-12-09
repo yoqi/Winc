@@ -59,7 +59,7 @@ impl Fake {
         std::thread::spawn(move || {
             let result = writer::run(
                 client_out,
-                &writer::initialize("file:///work", FOLDER, None, true),
+                &writer::initialize("file:///work", FOLDER, None, true, Some(1)),
                 &input,
                 &shared,
             );
@@ -194,8 +194,11 @@ fn reader_validates_the_whole_frame_and_keeps_first_rpc_fields() {
 /// 初始化请求声明补全说明的两种格式、可延迟获取的字段和文档高亮，并原样带上初始化选项。
 #[test]
 fn initialize_declares_completion_documentation_and_highlights() {
+    let remote = writer::initialize("file:///work", FOLDER, None, false, None);
+    let id = params(&remote).field("processId").map(|value| value.0);
+    assert_eq!(id, Some("null"));
     let options = r#"{"plugins":[{"name":"p","location":"/l"}]}"#;
-    let message = writer::initialize("file:///work", FOLDER, Some(options), true);
+    let message = writer::initialize("file:///work", FOLDER, Some(options), true, Some(1));
     let init = params(&message).field("initializationOptions");
     assert_eq!(init.map(|value| value.0), Some(options));
     let text = params(&message)
@@ -646,6 +649,39 @@ fn an_applied_edit_reply_follows_the_pending_full_sync() {
     assert_eq!(
         Value::parse(&reply).unwrap().field("result").unwrap().0,
         r#"{"applied":true}"#
+    );
+}
+
+/// `window/showDocument`：请求交给应用，应用回复后才应答服务器；缺少 `uri` 的请求不交给应用，
+/// 直接回复没有显示。
+#[test]
+fn show_document_requests_wait_for_the_apps_answer() {
+    let (client, mut server, wakes) = Fake::start();
+    server.initialize("{}");
+    events(&client, &wakes);
+    server.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"window/showDocument","params":{{"uri":"{URI}","takeFocus":true,"selection":{{"start":{{"line":1,"character":2}},"end":{{"line":1,"character":4}}}}}}}}"#
+    ));
+    let Some(Event::ShowDocument { id, request }) = events(&client, &wakes).into_iter().next()
+    else {
+        panic!("expected a show document request");
+    };
+    assert_eq!(request.uri, URI);
+    assert!(request.take_focus && !request.external);
+    let selection = request.selection.unwrap();
+    assert_eq!((selection.start.line, selection.end.character), (1, 4));
+    client.reply_show_document(id, true);
+    let reply = server.response("5");
+    assert_eq!(
+        Value::parse(&reply).unwrap().field("result").unwrap().0,
+        r#"{"success":true}"#
+    );
+
+    server.send(r#"{"jsonrpc":"2.0","id":6,"method":"window/showDocument","params":{}}"#);
+    let reply = server.response("6");
+    assert_eq!(
+        Value::parse(&reply).unwrap().field("result").unwrap().0,
+        r#"{"success":false}"#
     );
 }
 

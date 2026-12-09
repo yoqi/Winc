@@ -14,7 +14,7 @@ mod ignore;
 mod reformat;
 mod strip;
 pub(in crate::app) use actions::COMMITTED_SHOWN;
-pub(crate) use actions::{PUSH_PREVIEW, PushIntent, RollbackTo, SyncState};
+pub(crate) use actions::{PUSH_PREVIEW, PushIntent, PushSource, RollbackTo, SyncState};
 pub(crate) use compose::{AUTHOR_COMMITS, OWN_MESSAGES};
 pub use ignore::IgnoreKind;
 mod history;
@@ -416,6 +416,8 @@ pub(crate) struct CommitShift {
 pub(crate) struct CommitMotion {
     /// 动画期间画的各行：展开时是展开以后的，收起时是收起之前的。
     pub rows: Rc<CommitRows>,
+    /// 开始动画时的 [`App::commit_rows_version`]：`rows` 引用当时仓库状态中的下标。
+    pub version: (u64, u64),
     /// 展开或收起的组、目录在 `rows` 里的下标。
     pub parent: usize,
     /// 露出或收回的行数。
@@ -867,6 +869,8 @@ pub(crate) struct CommitState {
     index_version: u64,
     /// 这次合并（拣选、还原）的提交信息草稿已经填进去过了：用户清空以后不再填。
     pub(super) prefilled: bool,
+    /// 当前仓库的提交信息模板（`commit.template`）。
+    template: compose::Template,
     /// 收起的组（下标是 `CommitGroup as usize`）。
     collapsed: [bool; CommitGroup::COUNT],
     /// 平铺显示（不按目录排成树）：每个文件一行，名字后面淡色写所在目录。默认平铺；用标题行的
@@ -941,6 +945,8 @@ pub(crate) struct CommitState {
     pub(crate) peek_request: u64,
     /// 正在询问新增的 TODO 要不要仍然提交：这次提交在等回答。
     todo_asked: bool,
+    /// 这次提交暂存全部更改的进度。
+    stage_all: StageAll,
     /// 用模型生成提交信息的进度。
     pub(crate) generating: generate::Generating,
     /// 提交成功以后继续推送（「提交并推送」）。
@@ -958,17 +964,19 @@ pub(crate) struct CommitState {
 }
 
 impl CommitState {
-    /// 放弃「提交以后推送」：这次提交没有开始，或没有成功。
+    /// 放弃「提交以后推送」和暂存全部的进度：这次提交没有开始，或没有成功。
     ///
     /// 推送的意图只属于发起它的那一次提交；留到之后，下一次普通的提交会不经确认就推送。
     pub(super) fn drop_push_intent(&mut self) {
         self.push_after = false;
         self.sync_after = false;
+        self.stage_all = StageAll::Unasked;
     }
 
     /// 是否有一次提交在进行或在等待：后台正在提交或检查、在等暂存写完，或在等用户回答。
     pub(super) fn pending(&self) -> bool {
-        self.busy || self.commit_queued || self.todo_asked
+        let asking = self.todo_asked || self.stage_all == StageAll::Asking;
+        self.busy || self.commit_queued || asking
     }
 
     /// 是否这次提交成功以后继续推送；只有在真实仓库里提交的测试用到，这些测试只在 Unix 上编译。
@@ -1053,6 +1061,7 @@ impl Default for CommitState {
             index: HashMap::new(),
             index_version: 0,
             prefilled: false,
+            template: compose::Template::default(),
             collapsed: [false; CommitGroup::COUNT],
             flat: true,
             sort: CommitSort::Path,
@@ -1085,6 +1094,7 @@ impl Default for CommitState {
             peek_preview: None,
             peek_request: 0,
             todo_asked: false,
+            stage_all: StageAll::default(),
             generating: Default::default(),
             push_after: false,
             sync_after: false,

@@ -233,7 +233,7 @@ impl App {
             let t = &mut self.terminal;
             if t.dock_visible(dock) {
                 if selected && let Some(tab) = t.tab_mut() {
-                    tab.unseen = None;
+                    tab.mark_seen();
                 }
                 for (at, group) in t.groups.iter_mut().enumerate() {
                     if at != t.group_at
@@ -241,7 +241,7 @@ impl App {
                         && group.editor.is_none()
                         && let Some(tab) = group.tabs.get_mut(group.active)
                     {
-                        tab.unseen = None;
+                        tab.mark_seen();
                     }
                 }
             }
@@ -350,6 +350,14 @@ impl App {
         }
         self.focus = Focus::Terminal;
         self.terminal_activated();
+    }
+
+    /// 把焦点放回打开着的终端面板，优先默认位置的一个；都没打开时不动。
+    pub(in crate::app) fn focus_shown_terminal(&mut self) {
+        let mut docks = [Dock::Primary, Dock::Other].into_iter();
+        if let Some(dock) = docks.find(|&dock| self.terminal.dock(dock).open) {
+            self.focus_terminal_dock(dock);
+        }
     }
 
     /// 面板露出的比例（0 到 1）和动画中所在的一侧（在右边为真）。

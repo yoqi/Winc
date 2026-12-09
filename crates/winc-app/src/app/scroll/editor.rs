@@ -311,12 +311,14 @@ impl App {
     /// 把当前文档的纵向和横向滚动位置限制在有效范围内；纵向上限见 [`Self::scroll_limit`]。
     pub(in crate::app) fn clamp_scroll(&mut self) {
         let max_scroll = self.scroll_limit();
+        // 合并差异标签的文档本身是空的，横向范围按其中的各段。
+        let combined = self.combined_tab().map(|tab| tab.doc);
 
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
         set_scroll_line(doc, doc.scroll_line.clamp(0.0, max_scroll));
-        if doc.diff.is_some() {
+        if doc.diff.is_some() || combined == Some(doc.id) {
             // 差异的两侧共用一个横向滚动位置。
             let max_x = self.diff_hscroll().map_or(0.0, |h| h.max);
             if let Some(doc) = self.editor.active_mut() {

@@ -94,7 +94,7 @@ pub(super) fn draw_other_rows(
                     let end = strip.map_or(band.right() - 6.0, |s| s.first.x - 4.0);
                     let room = (end - text_x).max(0.0);
                     let parts = dir_parts(app, frame, label, Some(room));
-                    draw_dir_parts(app, frame, (text_x, band), &parts, |_| 1.0, list);
+                    draw_dir_parts(app, frame, (text_x, band), &parts, |_| 1.0, "", list);
                     if let Some(strip) = strip {
                         draw_row_actions(app, frame, (strip, actions), list, hits);
                     }
@@ -669,6 +669,7 @@ fn draw_other_file(
         (text_x, band),
         &parts,
         (file_color(change, p), |_| 1.0),
+        "",
         clip,
     );
     // 和当前仓库使用相同的名称排版与截断渐隐，底色随这一行的悬停状态变化。

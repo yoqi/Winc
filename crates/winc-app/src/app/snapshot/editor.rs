@@ -6,6 +6,7 @@ use super::*;
 mod compare;
 mod control_keys;
 pub(super) mod cursors;
+mod diagnostics;
 pub(super) mod editing;
 pub(super) mod folding;
 mod hex;

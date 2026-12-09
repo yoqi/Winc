@@ -446,20 +446,13 @@ impl Helper {
                 id: request,
                 start,
                 end,
-            } => {
-                if let Some(tab) = self.tabs.get(&id) {
-                    let (start, lines) = tab.term.history(start, end);
-                    for (start, lines, more) in history_chunks(start, lines) {
-                        self.send(&FromHelper::History {
-                            tab: id,
-                            id: request,
-                            start,
-                            lines,
-                            more,
-                        });
-                    }
-                }
-            }
+            } => self.send_lines(id, request, |term| term.history(start, end)),
+            ToHelper::Output {
+                tab: id,
+                id: request,
+                start,
+                end,
+            } => self.send_lines(id, request, |term| term.lines_between(start, end)),
             ToHelper::Clear { tab } => {
                 if let Some(tab) = self.tabs.get_mut(&tab) {
                     tab.term.clear();
@@ -655,6 +648,7 @@ impl Helper {
                 if tab.banner {
                     tab.term.feed(format!("\x1b]133;D;{code}\x07").as_bytes());
                 }
+                tab.term.process_exited();
                 // shell 退出后，留在后台、还占着这个终端的进程一起挂断。
                 if let Some(pty) = tab.pty.take() {
                     pty.hang_up_group();
@@ -718,6 +712,28 @@ impl Helper {
                 }
                 tab.stopping = None;
             }
+        }
+    }
+
+    /// 回答取行的请求 `request`：`read` 从标签 `id` 的终端读出第一行的行号和各行。
+    fn send_lines(
+        &mut self,
+        id: u16,
+        request: u32,
+        read: impl FnOnce(&Terminal) -> (u64, Vec<Line>),
+    ) {
+        let Some(tab) = self.tabs.get(&id) else {
+            return;
+        };
+        let (start, lines) = read(&tab.term);
+        for (start, lines, more) in history_chunks(start, lines) {
+            self.send(&FromHelper::History {
+                tab: id,
+                id: request,
+                start,
+                lines,
+                more,
+            });
         }
     }
 
@@ -910,6 +926,7 @@ fn coalesce(mut events: Vec<Event>) -> Vec<Event> {
                 | Event::Cwd(_)
                 | Event::Clipboard(_)
                 | Event::Notify { .. }
+                | Event::Status(_)
                 | Event::Bell
         )
     };
@@ -1114,6 +1131,8 @@ fn environment(env: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     ];
     // 集成脚本（以及 Windows 原生 shell 的环境加载）读取的设置。
     const SCRIPT_VARS: &[&[u8]] = &[b"WINC_PROMPT", b"WINC_PYTHON", b"WINC_PYTHON_ENV"];
+    // 开出终端的应用的地址，终端中的 `winc --wait` 据此交给它打开。
+    const OWNER: &[u8] = b"WINC_TERMINAL";
     const REPLACED: &[&[u8]] = &[
         b"TERM",
         b"COLORTERM",
@@ -1122,12 +1141,12 @@ fn environment(env: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     ];
     let mut env: Vec<_> = env
         .into_iter()
-        // winc 自己用的变量不给 shell；`SCRIPT_VARS` 留给集成脚本，脚本读完即删除。
+        // winc 自己用的变量不给 shell；`OWNER` 和 `SCRIPT_VARS` 除外，后者由集成脚本读完即删除。
         .filter(|(key, _)| {
             !REPLACED.contains(&&key[..])
                 && !SESSION.contains(&&key[..])
                 && !SESSION_PREFIXES.iter().any(|p| key.starts_with(p))
-                && (!key.starts_with(b"WINC_") || SCRIPT_VARS.contains(&&key[..]))
+                && (!key.starts_with(b"WINC_") || SCRIPT_VARS.contains(&&key[..]) || key == OWNER)
         })
         .collect();
     // 只声明编码的区域名：macOS 上是 `UTF-8`，其他系统上是 `C.UTF-8`。

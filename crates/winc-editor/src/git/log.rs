@@ -11,6 +11,54 @@ use winc_core::graph::{Graph, GraphRow};
 
 use crate::git::{Commit, CommitFile, LogQuery, Ref};
 
+impl Ref {
+    /// 返回分支或标签的名称，远程分支带远程名；分离的 `HEAD` 为 `None`。
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Ref::Head(name) | Ref::Branch(name) | Ref::Remote(name) | Ref::Tag(name) => Some(name),
+            Ref::Detached => None,
+        }
+    }
+
+    /// 返回界面上显示的文字；`remote` 是并入本地分支的远程名（见 [`Commit::labels`]）。
+    pub fn label(&self, remote: Option<&str>) -> String {
+        let name = self.name().unwrap_or("HEAD");
+        match remote {
+            Some(remote) => format!("{name} · {remote}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
+impl Commit {
+    /// 返回界面上逐个显示的引用。与本地分支同名且指向同一提交的远程分支并入本地分支，
+    /// 第二项是并入本地分支的远程名。
+    pub fn labels(&self) -> Vec<(&Ref, Option<&str>)> {
+        let local = |branch: &str| {
+            (self.refs.iter()).any(|r| matches!(r, Ref::Head(n) | Ref::Branch(n) if n == branch))
+        };
+        let remote_of = |branch: &str| {
+            self.refs.iter().find_map(|r| match r {
+                Ref::Remote(name) => name
+                    .split_once('/')
+                    .filter(|(_, b)| *b == branch)
+                    .map(|(remote, _)| remote),
+                _ => None,
+            })
+        };
+        (self.refs.iter())
+            .filter_map(|r| match r {
+                Ref::Head(name) | Ref::Branch(name) => Some((r, remote_of(name))),
+                Ref::Remote(name) => {
+                    let branch = name.split_once('/').map_or(name.as_str(), |(_, b)| b);
+                    (!local(branch)).then_some((r, None))
+                }
+                _ => Some((r, None)),
+            })
+            .collect()
+    }
+}
+
 /// 第一批取回的提交数（个）。
 ///
 /// 之后每批取已经取回的条数（最多 [`MAX_BATCH`] 个），各批从同一个开着的 `git log` 继续读
@@ -67,6 +115,8 @@ pub struct LogView {
     /// `commits`、`graph` 还是重取之前的内容，仍然可以显示和点击，第一批到达时整体替换
     /// （`LogView::append`）。
     pub stale: bool,
+    /// 重取之后先接上了按提交号找到的提交（[`LogView::finish_pinned`]），第一批的其余提交还没到。
+    pinned_first: bool,
     /// 最近看过或预取过的提交详情，新的在后面，最多 [`DETAILS_CACHE`] 个；来回选择、用键盘
     /// 上下移动时不必再等后台。
     cache: Vec<Details>,
@@ -127,6 +177,19 @@ pub enum Arrival {
     Dropped,
 }
 
+/// 分支比较的两方：看的是一方自与另一方分叉以来的改动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSides {
+    /// 当前分支的名称。
+    pub current: String,
+    /// 另一方（分支或标签）的完整引用名。
+    pub other: String,
+    /// 另一方显示的名称。
+    pub label: String,
+    /// 为真时看的是另一方的改动，否则是当前分支的。
+    pub reversed: bool,
+}
+
 /// 比较两个版本：从 `from`（旧的）到 `to`（新的）改了哪些文件。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compare {
@@ -138,6 +201,10 @@ pub struct Compare {
     pub from_name: Option<String>,
     /// `to` 由输入的分支名或标签名解析而来时的那个名称，显示时代替提交号。
     pub to_name: Option<String>,
+    /// 分支比较的两方：`from` 是两者的分叉点，`to` 是改动所属一方的提交。
+    pub branches: Option<BranchSides>,
+    /// 合并查看选中的一段提交时的个数：`from` 是其中最早一个的父提交，`to` 是最新的。
+    pub commits: Option<usize>,
     /// 改了的文件；取回来之前为 `None`。
     pub files: Option<Vec<CommitFile>>,
     /// 取文件列表失败的原因。
@@ -218,7 +285,7 @@ impl LogView {
                 Arrival::Dropped
             };
         }
-        let first = self.stale || self.commits.is_empty();
+        let first = self.stale || self.commits.is_empty() || std::mem::take(&mut self.pinned_first);
         match result {
             Ok(commits) => self.append(commits, max),
             Err(e) => {
@@ -230,14 +297,34 @@ impl LogView {
         Arrival::Applied { first }
     }
 
-    /// 接上取回来的一批提交，算好它们的提交图（按说明、作者或文件筛选时不画图）。
+    /// 后台在第 `generation` 次重取的第一批之前先交回了按提交号找到的提交
+    /// （[`crate::git::LogStream::take_pinned`]）：没有作废时换掉重取之前的提交，把它接成第一行。
+    ///
+    /// 这一批仍在读取，其余的提交之后交给 [`LogView::finish`]，届时同样算作第一批。
+    pub fn finish_pinned(&mut self, generation: u64, commit: Commit) -> Arrival {
+        let running = matches!(self.fetch, Fetch::Running { generation: g, .. } if g == generation);
+        if !running || generation != self.generation || self.next_skip() != 0 {
+            return Arrival::Dropped;
+        }
+        self.pinned_first = true;
+        self.push(vec![commit]);
+        Arrival::Applied { first: true }
+    }
+
+    /// 接上取回来的一批提交，见 [`LogView::push`]。
     ///
     /// 取回的条数不满 `max` 个时说明已经取完了。
     fn append(&mut self, commits: Vec<Commit>, max: usize) {
+        self.complete = commits.len() < max;
+        self.push(commits);
+    }
+
+    /// 接上提交（重取之后的第一批先换掉重取之前的提交），算好它们的提交图（见
+    /// [`crate::git::LogQuery::graphless`]）。
+    fn push(&mut self, commits: Vec<Commit>) {
         if std::mem::take(&mut self.stale) {
             self.drop_stale();
         }
-        self.complete = commits.len() < max;
         let graphless = self.query.graphless();
         for (i, commit) in commits.iter().enumerate() {
             if self.head.is_none()
@@ -248,10 +335,12 @@ impl LogView {
             {
                 self.head = Some(self.commits.len() + i);
             }
-            let row = if graphless {
-                GraphRow::default()
-            } else {
-                self.lanes.push(&commit.oid, &commit.parents)
+            let row = match &commit.links {
+                _ if graphless => GraphRow::default(),
+                Some(links) => self.lanes.push_links(&commit.oid, links),
+                // 有省略而没有连线（历史过长，或按提交号固定了提交）时不画图。
+                None if self.query.skips_commits() => GraphRow::default(),
+                None => self.lanes.push(&commit.oid, &commit.parents),
             };
             self.graph.push(row);
         }
@@ -352,7 +441,8 @@ impl LogView {
     /// 列表按 `--date-order` 排列，子提交都在父提交前面，`HEAD` 到 `oid` 之间的提交已经列出。
     pub fn on_head(&self, oid: &str) -> Option<bool> {
         let query = &self.query;
-        if query.graphless() || query.rewrites_parents() || query.since_days.is_some() {
+        let gaps = query.skips_commits() || query.rewrites_parents() || query.since_days.is_some();
+        if query.graphless() || gaps {
             return None;
         }
         let head = self

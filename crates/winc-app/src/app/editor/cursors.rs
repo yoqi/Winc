@@ -172,24 +172,21 @@ impl App {
     /// 返回窗口坐标 (`x`, `y`)（逻辑像素）处的（行，显示列），用于列选择。
     ///
     /// 列按鼠标横坐标计算，可以超过行尾；位置在最后一行之下时取最后一行。
-    /// 自动换行时按点击位置换算，列选择以整行为单位。
+    /// 自动换行时换算为整行中的显示列，列选择以整行为单位。
     pub(in crate::app) fn line_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let doc = self.editor.active()?;
-        let tab_width = self.editor.active_tab_width();
-        if doc.is_wrapping() {
-            let pos = self.pos_at(x, y)?;
-            let (line, col) = doc.text().pos_to_line_col(pos);
-            return Some((line, doc.col_to_cell(line, col, tab_width)));
-        }
         let t = self.layout.text;
         let row = (f64::from((y - t.y) / self.fonts.line_height) + doc.scroll_line)
             .floor()
             .max(0.0) as usize;
-        let line = doc.line_of_row(row.min(doc.row_count().saturating_sub(1)));
+        let row = row.min(doc.row_count().saturating_sub(1));
         let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
             .round()
             .max(0.0) as usize;
-        Some((line, cell))
+        if doc.is_wrapping() {
+            return Some(doc.column_in_row(row, cell, self.editor.active_tab_width()));
+        }
+        Some((doc.line_of_row(row), cell))
     }
 
     /// 处理列选择的拖动：从按下处 `anchor`（行，显示列）选到鼠标所在处；拖出边缘时自动滚动。

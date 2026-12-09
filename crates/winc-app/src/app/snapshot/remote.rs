@@ -100,6 +100,8 @@ fn local_folders_are_chosen_in_the_folder_panel() {
 fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     let _connections = remote_test();
     let dir = sample_folder("remote-open").canonicalize().unwrap();
+    // 上次运行中途失败时链接仍然存在。
+    let _ = std::fs::remove_file(dir.with_extension("link"));
     std::os::unix::fs::symlink(&dir, dir.with_extension("link")).unwrap();
     let repository = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -286,8 +288,6 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     let new_input = |dir: &Path, name: &str| crate::app::workspace::tree::NameInput {
         dir: dir.to_path_buf(),
         kind: winc_editor::EntryKind::File,
-        index: 0,
-        depth: 0,
         field: {
             let mut field = crate::app::TextField::default();
             field.set_text(name);
@@ -489,7 +489,10 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     assert_eq!(dialog.third.text(), key.to_str().unwrap());
     app.close_form_dialog();
     assert!(app.overlays.picker.open);
-    // 移除主机时一并移除它的最近目录和密钥。
+    // 移除主机时一并移除它的最近目录和密钥。并行的测试可能已登记新的连接，行号需重新查找。
+    let host = (titles(&app).iter())
+        .position(|title| title == "app-remote-open")
+        .unwrap();
     app.overlays.picker.selected = host;
     paint(&mut app);
     let forget = crate::app::PickerPart::ForgetRemote(host);
@@ -1161,18 +1164,18 @@ fn local_only_actions_are_not_offered_on_a_remote_host() {
         Some(winc_i18n::t!("workspace-remote-terminal"))
     );
 
-    // 远端的目录没有运行配置：按钮不显示，命令说明原因，不在本机新建配置文件。
+    // 远端的目录有自己的运行配置：「编辑运行配置」在那台主机上新建配置文件，读出其中的配置。
     app.config.terminal_enabled = Some(true);
-    for action in [Action::RunConfiguration, Action::EditRunConfigurations] {
-        app.run_action(action);
-        let notice = app.notices.take_text();
-        assert_eq!(
-            notice.as_deref(),
-            Some(winc_i18n::t!("terminal-run-remote"))
-        );
-    }
-    assert!(app.run.list.is_empty());
-    assert!(!dir.join(".winc").exists());
+    app.run_action(Action::EditRunConfigurations);
+    assert!(app.notices.is_empty(), "{:?}", app.notices.text());
+    assert!(dir.join(".winc/run.json").is_file());
+    assert!(!app.run.list.is_empty());
+    let list = &app.run.list;
+    assert!(
+        list.iter().all(|e| e.folder == root && !e.detected),
+        "{list:?}"
+    );
+    std::fs::remove_dir_all(dir.join(".winc")).unwrap();
     app.config.terminal_enabled = Some(false);
 
     // 远端的网页文件没有「在浏览器中打开」；本机的有。
@@ -1342,4 +1345,42 @@ fn files_copied_in_a_remote_tree_are_pasted_there() {
     remote::disconnect(&target);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(stale.parent().unwrap());
+}
+
+/// 连上主机后没能恢复的转发留在转发菜单里，可以重试或不再记住；不再记住时从这台主机的设置中
+/// 移除。
+#[test]
+fn a_forward_that_could_not_be_restored_stays_in_the_menu_until_forgotten() {
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry};
+    use winc_config::{ForwardPort, RemoteHost};
+
+    let mut app = blank_app(false);
+    let target = winc_backend::Target::new("me@build").unwrap();
+    let port = ForwardPort::parse("db.internal:5432").unwrap();
+    let host = RemoteHost {
+        forward_ports: vec![port.clone()],
+        ..RemoteHost::default()
+    };
+    app.config.remote_hosts.insert("me@build".into(), host);
+
+    let refused = std::io::Error::other("refused");
+    app.manual_forwarded(target.clone(), port.clone(), false, Err(refused));
+    assert_eq!(app.remote.unrestored, [(target.clone(), port.clone())]);
+    let pending = std::slice::from_ref(&port);
+    let menu = App::ports_menu(&[], pending);
+    let Some(MenuEntry::Submenu(title, items)) = menu.first() else {
+        panic!("the unrestored forward is the first entry");
+    };
+    assert!(title.contains("db.internal:5432"), "{title}");
+    assert!(matches!(
+        items[..],
+        [
+            MenuEntry::Item(MenuCommand::PortRetry(0), _),
+            MenuEntry::Item(MenuCommand::PortForget(0), _)
+        ]
+    ));
+
+    app.run_ports_command(MenuCommand::PortForget(0), &target, (&[], pending));
+    assert!(app.remote.unrestored.is_empty());
+    assert!(app.config.host("me@build").is_none());
 }

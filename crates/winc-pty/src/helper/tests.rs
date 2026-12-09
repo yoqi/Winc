@@ -181,6 +181,7 @@ fn the_shell_environment_drops_the_outer_session_and_declares_utf8() {
         pair("TERM", "screen"),
         pair("WINC_NONCE", "x"),
         pair("WINC_PROMPT", "0"),
+        pair("WINC_TERMINAL", "/tmp/winc-app.sock"),
         pair("SSH_AUTH_SOCK", "/tmp/agent"),
     ]);
     let get = |key: &str| lookup(&env, key.as_bytes());
@@ -197,6 +198,7 @@ fn the_shell_environment_drops_the_outer_session_and_declares_utf8() {
     assert_eq!(get("PATH"), Some(&b"/bin"[..]));
     assert_eq!(get("SSH_AUTH_SOCK"), Some(&b"/tmp/agent"[..]));
     assert_eq!(get("WINC_PROMPT"), Some(&b"0"[..]));
+    assert_eq!(get("WINC_TERMINAL"), Some(&b"/tmp/winc-app.sock"[..]));
     assert_eq!(get("TERM"), Some(&b"xterm-256color"[..]));
     // Windows 上也补。
     let utf8: &[u8] = if cfg!(target_os = "macos") {

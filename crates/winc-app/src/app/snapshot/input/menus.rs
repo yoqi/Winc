@@ -203,8 +203,8 @@ fn rename_in_the_tree_moves_open_documents() {
     let at = tree_row_center(&app, main);
     right_click(&mut app, at);
     app.run_menu_command(MenuCommand::Rename);
+    assert_eq!(app.name_input_row().map(|(index, _)| index), Some(main));
     let entry = app.panels.name_input.as_ref().unwrap();
-    assert_eq!(entry.index, main);
     assert_eq!(entry.field.selected_text(), "main");
     assert_eq!(app.focus, Focus::Prompt);
     assert_eq!(
@@ -337,6 +337,9 @@ fn background_diff_tab_menu_uses_its_own_file() {
     for cmd in [MenuCommand::OpenWithDefaultApp, MenuCommand::RevealInTree] {
         assert!(commands.contains(&(cmd, false)), "{cmd:?}");
     }
+    for cmd in [MenuCommand::Save, MenuCommand::SaveAs] {
+        assert!(commands.contains(&(cmd, false)), "{cmd:?}");
+    }
     app.run_menu_command(MenuCommand::CopyPath);
     assert_eq!(
         app.clipboard.copied.as_deref().map(Path::new),
@@ -359,6 +362,39 @@ fn background_diff_tab_menu_uses_its_own_file() {
     assert_eq!(app.clipboard.copied.as_deref(), Some("main.rs"));
     assert_eq!(app.editor.active().unwrap().id, active);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 标签菜单的「保存」写右键点击的标签，不切换活动标签；点在多选的标签上时保存选中的各个。
+#[test]
+fn the_tab_menu_saves_the_clicked_tab_or_the_selection() {
+    let dir = search_folder("ctx-tab-save");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    let target = app.editor.active().unwrap().id;
+    app.open_path(&dir.join("Cargo.toml"));
+    let active = app.editor.active().unwrap().id;
+    let edit_both = |app: &mut App| {
+        for id in [target, active] {
+            app.activate_tab(app.editor.index_of(id).unwrap());
+            app.run(Command::Insert("// edit\n".into()));
+        }
+    };
+    let dirty = |app: &App| [target, active].map(|id| app.editor.document(id).unwrap().is_dirty());
+    let save = |app: &mut App| {
+        app.open_context_menu(MenuTarget::Tab(target), (20.0, 20.0));
+        shoot_if_asked(app, "tab-context-save");
+        app.run_menu_command(MenuCommand::Save);
+    };
+
+    edit_both(&mut app);
+    save(&mut app);
+    assert_eq!(dirty(&app), [false, true]);
+    assert_eq!(app.editor.active().unwrap().id, active);
+
+    edit_both(&mut app);
+    app.tabs.marked = vec![target, active];
+    save(&mut app);
+    assert_eq!(dirty(&app), [false, false]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -562,6 +598,45 @@ fn menus_and_alerts_drawn_in_the_window_cover_what_is_below() {
     assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
     assert!(app.overlays.alert.is_none());
     assert_eq!(app.pointer.cursor_icon, CursorIcon::Text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 提示框的按钮一行比卡片的常规宽度宽一点时，卡片加宽到放下这一行，按钮仍排成一行；再宽就纵向
+/// 排列，按钮占满内容区的宽度，默认按钮在最上面，都不超出卡片。
+#[test]
+fn alert_widens_for_a_slightly_wide_button_row_and_stacks_beyond() {
+    use crate::app::AlertButton;
+    use winit::keyboard::{Key, NamedKey};
+
+    let dir = sample_folder("alert-buttons");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    paint(&mut app);
+    let window = app.layout.window;
+    let centre = window.x + window.w / 2.0;
+    let mut show = |titles: &[&str]| {
+        let buttons = titles.iter().map(|title| AlertButton::new(title)).collect();
+        assert!(app.show_alert("在哪里打开？", "", buttons, None, |_, _| None));
+        paint(&mut app);
+        let rects = app.overlays.alert.as_ref().unwrap().parts.buttons.clone();
+        assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
+        rects
+    };
+
+    let row = show(&["This Window", "New Window", "Add to This Project", "Cancel"]);
+    let (left, right) = (row[3].x, row[0].right());
+    assert!(row.iter().all(|r| r.y == row[0].y));
+    // 按钮都在卡片里：左右对称地看，最左边的按钮没有越过卡片的左边。
+    assert!(left >= 2.0 * centre - right);
+
+    let stack = show(&[
+        "在当前窗口中打开此目录并保留标签",
+        "在新窗口中打开此目录并关闭当前窗口",
+        "添加到当前工作区并同步设置",
+        "取消",
+    ]);
+    assert!(stack.windows(2).all(|w| w[0].bottom() < w[1].y));
+    assert!(stack.iter().all(|r| (r.x, r.w) == (stack[0].x, stack[0].w)));
+    assert!(stack[0].w <= crate::theme::DIALOG_W);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

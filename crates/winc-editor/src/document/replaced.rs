@@ -58,6 +58,8 @@ impl Document {
             marks: &mut self.marks,
             parked: &mut self.parked,
             lsp: &mut self.lsp,
+            inlays: &mut self.inlays,
+            run: &mut self.run,
         };
         for &(from, to) in ranges.iter().rev() {
             text.replace(from, to - from, &inserted);
@@ -99,6 +101,7 @@ impl Document {
             return;
         };
         std::mem::swap(&mut self.text, saved);
+        self.run = None;
         self.reset_lsp_text();
         self.whole.forget();
         self.clear_folds();

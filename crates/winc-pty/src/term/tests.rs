@@ -4,6 +4,7 @@ use super::*;
 use crate::protocol::{Attrs, CommandMark, Underline};
 
 mod blocks;
+mod status;
 
 /// shell 集成上报命令行时附带的随机数（16 个十六进制字符）。
 const NONCE: &str = "0123456789abcdef";
@@ -115,6 +116,14 @@ fn lines_scrolled_off_the_top_go_to_the_history() {
     assert_eq!(t.screen_text(), "3\n4\n5");
     assert_eq!(history_text(&t), ["1", "2"]);
     assert_eq!(t.take_frame().unwrap().history, (0, 2));
+    // 按行号取时跨过回滚缓冲和屏幕；开着备用屏时取的仍是主屏。
+    feed(&mut t, "\x1b[?1049hfull screen");
+    for (from, expected) in [(1, vec!["2", "3", "4"]), (3, vec!["4"])] {
+        let (first, lines) = t.lines_between(from, from + 3);
+        assert_eq!(first, from);
+        let text: Vec<_> = lines.iter().map(|l| l.trimmed()).collect();
+        assert_eq!(text[..expected.len()], expected);
+    }
 
     // 上限之外的旧行丢弃，行号仍然往上数。
     let mut t = Terminal::new(10, 2, 3);

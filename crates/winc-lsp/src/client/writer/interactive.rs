@@ -20,6 +20,7 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::SemanticFull(None) => "textDocument/semanticTokens/full",
         Q::SemanticRange(_) => "textDocument/semanticTokens/range",
         Q::InlayHints(_) => "textDocument/inlayHint",
+        Q::Diagnostics(_) => "textDocument/diagnostic",
         Q::ResolveInlay(hint) => {
             if let Some(original) = &hint.original {
                 let _ = write!(
@@ -160,6 +161,16 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::SemanticFull(Some(previous)) => {
             out.push_str(r#","previousResultId":"#);
             json::string(out, previous);
+        }
+        Q::Diagnostics(query) => {
+            if let Some(identifier) = &query.identifier {
+                out.push_str(r#","identifier":"#);
+                json::string(out, identifier);
+            }
+            if let Some(previous) = &query.previous {
+                out.push_str(r#","previousResultId":"#);
+                json::string(out, previous);
+            }
         }
         Q::SemanticRange(span) | Q::InlayHints(span) => {
             out.push_str(r#","range":"#);

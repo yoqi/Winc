@@ -137,3 +137,44 @@ fn a_request_is_sent_with_curl() {
     assert!(head.contains(&"X-Test: yes".to_owned()));
     assert_eq!(body, "{\"name\": \"a\"}");
 }
+
+/// 代理对 `CONNECT` 回 `200 OK`（而非 `Connection established`）时，响应仍取隧道内的那一段。
+#[test]
+fn a_proxy_connect_reply_is_not_taken_as_the_response() {
+    use std::io::{BufRead, BufReader, Write};
+
+    if Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        // 依次应答 `CONNECT` 和隧道内的请求，各读到请求头末尾的空行。
+        for reply in [
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+        ] {
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let mut curl = Command::new("curl");
+    curl.args(["--proxy", &proxy, "--proxytunnel"])
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY");
+    let request = Request {
+        line: 0,
+        method: "GET".to_owned(),
+        url: "http://example.invalid/".to_owned(),
+        headers: Vec::new(),
+        body: String::new(),
+    };
+    let response = send(&request, curl, &Cancel::default()).unwrap();
+    assert_eq!(response.body, b"hi");
+    server.join().unwrap();
+}

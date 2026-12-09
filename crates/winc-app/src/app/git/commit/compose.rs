@@ -2,10 +2,13 @@
 //!
 //! 提交过的信息记在状态文件里，提交信息框里按 `↑` 翻阅，提交按钮的菜单里列出最近的几条。
 //! 首行的格式提示不阻止提交，写在提交按钮一行的右侧。共同作者从仓库最近的提交中读出，选中后在
-//! 信息末尾加一行 `Co-authored-by`。
+//! 信息末尾加一行 `Co-authored-by`。提交信息模板见 [`template`]。
+
+mod template;
 
 use super::*;
 use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuLabel};
+pub(super) use template::Template;
 
 /// 首行的建议长度（显示列）：`git` 的惯例，也是常见编辑器提交信息检查的默认值。按终端里占的
 /// 列数计，汉字等全角字符占两列：这条惯例是为了在终端里一行写得下。
@@ -292,10 +295,16 @@ impl App {
     /// 内容时返回 `None`。
     pub(super) fn commit_scopes(&self) -> Option<Vec<PendingScope>> {
         let status = self.git.status.as_ref()?;
-        let staged = self.git.commit.staging();
+        // 暂存区视图中没有暂存任何内容时，提交的是全部更改。
+        let everything = matches!(self.commit_scope(), Some(CommitScope::All(_)));
+        let staged = self.git.commit.staging() && !everything;
         let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
         if !staged {
-            for entry in self.git.commit.picked_entries(status) {
+            let entries: Vec<&Entry> = match everything {
+                true => status.entries.iter().filter(|e| !e.conflicted()).collect(),
+                false => self.git.commit.picked_entries(status).collect(),
+            };
+            for entry in entries {
                 match entry.untracked() {
                     true => untracked.push(entry.path.clone()),
                     false => tracked.push(entry.path.clone()),

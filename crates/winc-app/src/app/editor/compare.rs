@@ -125,7 +125,8 @@ impl App {
         self.open_compare_branch_picker(path);
     }
 
-    /// 打开分支选择器，选择要与文件 `path` 比较的本地分支、远程分支或标签。
+    /// 打开分支选择器，选择要与 `path` 比较的本地分支、远程分支或标签；`path` 是文件时比较该
+    /// 文件，是仓库根目录时比较当前分支。
     pub(in crate::app) fn open_compare_branch_picker(&mut self, path: PathBuf) {
         let Some((root, path)) = self.repo_of(&path) else {
             self.flash(match self.git.root {

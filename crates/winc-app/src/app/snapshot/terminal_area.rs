@@ -133,6 +133,33 @@ fn terminal_editor_move_keeps_output_scrollback_and_split_layout() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 新窗口里打开目录时标签在后台读取，窗口建好时不抢先恢复终端：编辑区里的终端只有一个标签。
+#[test]
+fn reopening_a_project_restores_one_editor_terminal_tab() {
+    let (mut previous, dir, _) = terminal_app("terminal-editor-project-restore");
+    let root = previous.editor.root().unwrap().to_path_buf();
+    previous.move_terminal_to_editor();
+    previous.remember_session();
+    let session = previous.state.session_for(&root).unwrap();
+
+    let mut next = blank_app(false);
+    next.config.terminal_enabled = Some(true);
+    next.state = previous.state.clone();
+    next.editor.open_folder(&root).unwrap();
+    next.disk.restoring = Some(root.clone());
+    next.restore_terminal_for_window();
+    let prepared = crate::app::prepare_restore(Some(&root), Some(session), None);
+    *next.disk.prepared.lock().unwrap() = vec![(root, Some(session.clone()), prepared)];
+    next.poll_prepared_tabs();
+
+    let terminals: Vec<_> = (next.editor.tabs().iter())
+        .filter(|doc| doc.terminal)
+        .map(|doc| doc.id)
+        .collect();
+    assert_eq!(terminals, [next.terminal.editor_document().unwrap()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn terminal_editor_drag_reorders_splits_and_returns_to_the_dock() {
     let (mut app, dir, file) = terminal_app("terminal-editor-drag");
@@ -415,4 +442,34 @@ fn the_new_editor_terminal_command_works_without_a_panel() {
         .any(|m| matches!(m, winc_pty::protocol::ToHelper::Resize { .. }));
     assert!(!resized, "{sent:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 编辑区中的终端与面板中的一样：滚轮每格 3 个终端行高，不做过渡（#1348）。
+#[test]
+fn the_wheel_scrolls_an_editor_terminal_like_a_docked_one() {
+    use winit::event::MouseScrollDelta;
+
+    let (mut app, _, _) = terminal_app("terminal-editor-wheel");
+    // 编辑区的行高大于终端，两种步长不同。
+    app.config.editor_size = Some(18.0);
+    app.apply_font_sizes();
+    app.move_terminal_to_editor();
+    paint(&mut app);
+    let area = app.layout.editor;
+    app.on_mouse_move(area.x + area.w / 2.0, area.y + area.h / 2.0);
+    assert_eq!(app.wheel_step().1, app.fonts.terminal_line_height * 3.0);
+    assert!(!app.wheel_glides(MouseScrollDelta::LineDelta(0.0, 1.0)));
+}
+
+/// 终端铺满编辑区时，背后的正文保持原来的换行宽度，露出时不会先按极窄的宽度显示（#1347）。
+#[test]
+fn a_covered_editor_keeps_its_wrap_width() {
+    let (mut app, _, _) = terminal_app("terminal-covers-wrap");
+    app.config.word_wrap = Some(true);
+    paint(&mut app);
+    let width = app.editor.active().unwrap().wrap_width();
+    app.run_action(crate::keymap::Action::MaximizeTerminal);
+    paint(&mut app);
+    assert_eq!(app.layout.editor.w, 0.0);
+    assert_eq!(app.editor.active().unwrap().wrap_width(), width);
 }

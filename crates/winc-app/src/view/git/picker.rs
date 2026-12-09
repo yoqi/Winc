@@ -270,7 +270,9 @@ impl Line {
         // 展开、收起的动画期间各行的位置在变化，悬停记录的行号与绘制位置不对应，因此不画悬停。
         let hovered = app.overlays.picker.fold.is_none()
             && matches!(app.pointer.hover,
-                Hover::PickerRow(r) | Hover::PickerPart(PickerPart::More(r)) if r == i);
+                Hover::PickerRow(r)
+                    | Hover::PickerPart(PickerPart::More(r) | PickerPart::PullRow(r))
+                    if r == i);
         let band = row.inset(GUTTER, 1.0);
         let (text, dim) = if selected {
             frame.rect_clipped(band, RADIUS_ROW, p.accent_fill, clip);
@@ -454,6 +456,23 @@ impl Line {
         icons::more(frame, center(button), self.text, self.clip);
         hits.push((button, part));
         Some(button.x - ROW_BUTTON_GAP)
+    }
+
+    /// 在 `right` 左侧绘制第 `i` 行的拉取按钮，返回按钮左边可以写名字的右边。
+    fn draw_pull(
+        &self,
+        app: &App,
+        frame: &mut Frame<'_>,
+        (i, right): (usize, f32),
+        hits: &mut Vec<(Rect, PickerPart)>,
+    ) -> f32 {
+        let part = PickerPart::PullRow(i);
+        let (y, h) = (self.row.y + 2.0, self.row.h - 4.0);
+        let button = Rect::new(right - BUTTON_SMALL, y, BUTTON_SMALL, h);
+        self.draw_row_button(app, frame, button, part);
+        icons::pull_small(frame, center(button), self.text, self.clip);
+        hits.push((button, part));
+        button.x - ROW_BUTTON_GAP
     }
 
     /// 绘制行内按钮悬停时的底色。
@@ -783,7 +802,11 @@ fn draw_branch_row(
     let more = app
         .picker_has_branch_menus()
         .then(|| line.draw_more(app, frame, i, hits))
-        .flatten();
+        .flatten()
+        .map(|right| match app.listed_branch_pullable(row.index) {
+            true => line.draw_pull(app, frame, (i, right), hits),
+            false => right,
+        });
     let held = branch
         .filter(|b| !b.remote)
         .and_then(|b| app.git.worktree_holding(local_name(b)))

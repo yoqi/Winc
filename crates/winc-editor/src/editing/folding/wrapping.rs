@@ -305,7 +305,7 @@ impl Document {
             let limits = Limits {
                 base: self.wrap_limit(),
                 whole: Some(&self.whole),
-                inlays: self.lsp.as_deref().map(|lsp| &lsp.inlays),
+                inlays: Some(&self.inlays),
             };
             self.folds
                 .set_wrap(&self.text, width.map(|w| (w, tab_width)), limits, revision);
@@ -642,6 +642,24 @@ impl Document {
         }
         let pos = self.text.line_col_to_pos(line, window.col + col);
         winc_core::movement::snap_to_grapheme(&self.text, pos)
+    }
+
+    /// 返回第 `row` 个显示行中距行首 `cell` 个显示列处的（行号，整行中的显示列），用于列选择。
+    ///
+    /// 与 [`Self::pos_in_row`] 不同，行的最后一段中超出行尾的列予以保留。
+    pub fn column_in_row(&self, row: usize, cell: usize, tab_width: usize) -> (usize, usize) {
+        let (line, col) = self
+            .text
+            .pos_to_line_col(self.pos_in_row(row, cell, tab_width));
+        let at = self.col_to_cell(line, col, tab_width);
+        let (_, part) = self.line_and_part(row);
+        let window = self.window_at(line, part);
+        if !window.is_last(part) {
+            return (line, at);
+        }
+        let (range, indent) = window.row(part);
+        let end = self.row_cells(line, &window, range, indent, tab_width);
+        (line, at + cell.saturating_sub(end))
     }
 
     /// 自动换行时上下移动 `delta` 个显示行，返回（新位置（字符偏移），目标显示列 `goal`），

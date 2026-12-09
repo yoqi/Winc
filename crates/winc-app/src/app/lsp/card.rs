@@ -15,6 +15,7 @@ use super::tip::{TextMap, TipCard};
 use super::*;
 use crate::app::Hover;
 use cpui_render::Rect;
+use winc_i18n::t;
 
 /// 一张卡片最多列出的诊断数（条，4）。
 ///
@@ -33,7 +34,7 @@ const MESSAGE_CHARS: usize = 1_200;
 pub(crate) struct CardEntry {
     /// 诊断级别，服务器未标明时为 `None`。
     pub(crate) severity: Option<Severity>,
-    /// 诊断说明，最多 [`MESSAGE_CHARS`] 个字符。
+    /// 诊断说明全文；卡片中显示 [`CardEntry::shown`]。
     pub(crate) message: String,
     /// 来源与编号，写作 `rustc(E0425)`；两者都没有时为 `None`。
     pub(crate) detail: Option<String>,
@@ -50,9 +51,15 @@ impl CardEntry {
         };
         Self {
             severity: diagnostic.severity,
-            message: message.chars().take(MESSAGE_CHARS).collect(),
+            message: message.to_owned(),
             detail,
         }
+    }
+
+    /// 返回卡片中显示的说明：全文的前 [`MESSAGE_CHARS`] 个字符。
+    pub(crate) fn shown(&self) -> &str {
+        let end = self.message.char_indices().nth(MESSAGE_CHARS);
+        end.map_or(&self.message, |(end, _)| &self.message[..end])
     }
 }
 
@@ -69,6 +76,8 @@ pub(crate) struct DiagnosticCard {
     pub(crate) entries: Vec<CardEntry>,
     /// 超出上限而未列出的条数。
     pub(crate) hidden: usize,
+    /// 其中是否有语言服务器发布的诊断。只有运行命令得到的诊断时不查询代码操作。
+    pub(crate) server: bool,
 }
 
 impl DiagnosticCard {
@@ -77,12 +86,10 @@ impl DiagnosticCard {
     ///
     /// 级别相同的诊断保持起点顺序。未标明级别的诊断按警告排列，与行号栏的圆点一致。
     pub(crate) fn collect(doc: &Document, line: usize, span: Option<Range<usize>>) -> Option<Self> {
-        let mut found: Vec<_> = doc
-            .lsp_diagnostics(line..line + 1)
-            .filter(|(range, _)| {
-                (span.as_ref()).is_none_or(|s| range.start <= s.end && range.end >= s.start)
-            })
-            .collect();
+        let inside = |(range, _): &(Range<usize>, &Diagnostic)| {
+            (span.as_ref()).is_none_or(|s| range.start <= s.end && range.end >= s.start)
+        };
+        let mut found: Vec<_> = doc.diagnostics(line..line + 1).filter(inside).collect();
         found.sort_by_key(|(_, item)| order(item.severity));
         let first = found.first()?;
         Some(Self {
@@ -93,6 +100,9 @@ impl DiagnosticCard {
                 .map(|(_, item)| CardEntry::new(item))
                 .collect(),
             hidden: found.len().saturating_sub(CARD_ENTRIES),
+            server: doc
+                .lsp_diagnostics(line..line + 1)
+                .any(|item| inside(&item)),
         })
     }
 
@@ -206,7 +216,7 @@ impl App {
         let doc = self.editor.active().filter(|doc| doc.id == hit.doc)?;
         let span = match hit.gutter {
             true => None,
-            false => Some(doc.lsp_diagnostics(hit.line..hit.line + 1).nth(hit.nth)?.0),
+            false => Some(doc.diagnostics(hit.line..hit.line + 1).nth(hit.nth)?.0),
         };
         let key = CardKey {
             doc: doc.id,
@@ -233,6 +243,20 @@ impl App {
     pub(super) fn lsp_in_pointer_card(&self) -> bool {
         let (x, y) = self.mouse();
         (self.lsp.card.zone.get()).is_some_and(|zone| zone.contains(x, y))
+    }
+
+    /// 复制第 `slot` 张诊断卡片中各条诊断的说明、来源与编号。
+    pub(in crate::app) fn copy_lsp_diagnostics(&mut self, slot: usize) {
+        let text = (self.lsp_entry_layout(slot).borrow().key.as_ref()).map(|(card, _)| {
+            let lines = card.entries.iter().flat_map(|entry| {
+                std::iter::once(entry.message.as_str()).chain(entry.detail.as_deref())
+            });
+            lines.collect::<Vec<_>>().join("\n")
+        });
+        if let Some(text) = text {
+            self.set_clipboard(text, false);
+            self.flash(t!("lsp-diagnostic-copied"));
+        }
     }
 
     /// 返回诊断的排版缓存：`slot` 为 0 时是指针所指的卡片，为 1 时是跳转后的卡片。
@@ -277,20 +301,20 @@ impl App {
     }
 
     /// 返回当前显示的诊断卡片所在的文档、版本和位置：跳转后的提示气泡优先，其次是指针所指的
-    /// 诊断。
+    /// 诊断。卡片中没有服务器诊断时返回 `None`。
     fn shown_card(&self) -> Option<(DocumentId, u64, usize)> {
         let doc = self.editor.active()?;
         let hint = (self.jumps.name_hint.as_ref())
             .filter(|hint| hint.fade_out.is_none())
             .and_then(|hint| hint.card.as_ref());
         if let Some(card) = hint.filter(|card| card.doc == doc.id) {
-            return Some((card.doc, card.revision, card.at));
+            return card.server.then_some((card.doc, card.revision, card.at));
         }
         let Hover::LspDiagnostic(index) = self.pointer.hover else {
             return None;
         };
         let card = self.lsp_pointer_card(index)?;
-        Some((card.doc, card.revision, card.at))
+        card.server.then_some((card.doc, card.revision, card.at))
     }
 
     /// 卡片显示期间查询其位置上的代码操作。光标正好在卡片位置时由光标处的查询负责，不另行查询。
@@ -337,7 +361,7 @@ impl App {
             return;
         };
         let found = self.card_actions(doc, revision, at).cloned();
-        self.dismiss_lsp_tooltip();
+        self.dismiss_hover_card();
         self.dismiss_lsp_hover();
         self.dismiss_hint();
         self.focus = crate::app::Focus::Editor;

@@ -409,6 +409,19 @@ fn history_comes_back_on_request() {
     assert_eq!((id, start), (42, 0));
     let text: Vec<&str> = lines.iter().map(Line::trimmed).collect();
     assert_eq!(text, ["line1", "line2", "line3", "line4", "line5"]);
+    // 取输出时连屏幕上的行一起回来。
+    c.send(ToHelper::Output {
+        tab: 1,
+        id: 43,
+        start: 0,
+        end: 10,
+    });
+    let message = c.until(|_, m| matches!(m, FromHelper::History { id: 43, .. }));
+    let FromHelper::History { lines, .. } = message else {
+        unreachable!()
+    };
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[9].trimmed(), "line10");
 }
 
 fn alive(pid: i32) -> bool {

@@ -181,6 +181,8 @@ pub struct Workspace {
     rows: Vec<Entry>,
     /// 按名字过滤文件树的文字（已转为小写）；为空时不过滤。见 [`Workspace::set_filter`]。
     filter: String,
+    /// 过滤时为展示匹配项临时展开的目录，不计入 `expanded`；不过滤时为空。
+    revealed: HashSet<PathBuf>,
 }
 
 /// 尚未读取的目录：拍平时遇到的记入 `wanted`，交给后台读取后移入 `requested`，读好后移除。
@@ -289,6 +291,7 @@ impl Workspace {
             },
             rows: Vec::new(),
             filter: String::new(),
+            revealed: HashSet::new(),
         };
         workspace.rebuild();
         Ok(workspace)
@@ -302,11 +305,35 @@ impl Workspace {
     /// 按名字过滤文件树：只留下名字中含有 `text`（不区分大小写）的行和它们的上级目录；`text`
     /// 为空时不过滤。
     ///
-    /// 只在已展开的部分中查找，收起的目录不读取内容；展开、收起目录后照常按同一文字过滤。
+    /// 在已展开的部分和 [`Self::reveal_matches`] 展开的目录中查找；展开、收起目录后照常按同一
+    /// 文字过滤。
     pub fn set_filter(&mut self, text: &str) {
         let text = text.to_lowercase();
         if self.filter != text {
+            if text.is_empty() {
+                self.revealed.clear();
+            }
             self.filter = text;
+            self.rebuild();
+        }
+    }
+
+    /// 过滤时临时展开各匹配项 `files` 的上级目录，使收起部分中的匹配可见；展开状态不记入现场。
+    pub fn reveal_matches(&mut self, files: &[PathBuf]) {
+        let mut revealed = HashSet::new();
+        for file in files {
+            let Some(folder) = self.folder_of(file) else {
+                continue;
+            };
+            let above = file.ancestors().skip(1);
+            for dir in above.take_while(|dir| dir.starts_with(folder)) {
+                if !revealed.insert(dir.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        if !self.filter.is_empty() && revealed != self.revealed {
+            self.revealed = revealed;
             self.rebuild();
         }
     }
@@ -401,7 +428,10 @@ impl Workspace {
 
         let path = entry.path.clone();
 
-        if !self.expanded.remove(&path) {
+        // 过滤时临时展开的目录收起即可，原有的展开状态一并去掉。
+        if self.revealed.remove(&path) {
+            self.expanded.remove(&path);
+        } else if !self.expanded.remove(&path) {
             self.expand_chain(path);
         }
 
@@ -521,6 +551,7 @@ impl Workspace {
     pub fn collapse_all(&mut self) {
         let (root, extra) = (&self.root, &self.extra);
         self.expanded.retain(|p| p == root || extra.contains(p));
+        self.revealed.retain(|p| p == root || extra.contains(p));
         self.rebuild();
     }
 
@@ -831,10 +862,12 @@ impl Workspace {
                 (children, self.compact)
             }
         };
+        let revealed = (!self.revealed.is_empty())
+            .then(|| self.expanded.union(&self.revealed).cloned().collect());
         flatten(
             &mut self.children,
             &mut self.missing,
-            &self.expanded,
+            revealed.as_ref().unwrap_or(&self.expanded),
             self.listing,
             (self.compact, top.1),
             top.0,

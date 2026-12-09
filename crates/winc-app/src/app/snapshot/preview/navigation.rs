@@ -46,6 +46,26 @@ fn preview_text_can_be_selected_and_copied() {
     }
     super::click(&mut app, (x, y));
     assert_eq!(app.markdown_selected_text().as_deref(), Some("Rust"));
+    // 第三次选中整段。
+    app.pointer.last_click.as_mut().unwrap().at = std::time::Instant::now();
+    super::click(&mut app, (x, y));
+    let line = app.markdown_selected_text().unwrap();
+    assert!(
+        line.starts_with("一个用 Rust 写的") && !line.contains('\n'),
+        "{line}"
+    );
+    // 双击后按住拖动按词扩展：起点所在的词保持完整。
+    app.pointer.last_click = None;
+    super::click(&mut app, (x, y));
+    app.pointer.last_click.as_mut().unwrap().at = std::time::Instant::now();
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(end_x, end_y);
+    app.on_mouse_up(MouseButton::Left);
+    let words = app.markdown_selected_text().unwrap();
+    assert!(
+        words.starts_with("Rust 写的") && words.contains("混排时按字换行"),
+        "{words}"
+    );
 
     // 点击预览外部（文件树）：清除选区。
     let tree = app.layout.tree;
@@ -212,5 +232,21 @@ fn the_preview_font_setting_changes_only_the_preview_body() {
     app.config.markdown_font = None;
     app.apply_fonts().unwrap();
     assert_eq!(widths(&app), (body, ui));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：只看预览时跳转到尚未排版的文档，预览停在开头。
+#[test]
+fn a_jump_scrolls_a_preview_that_is_not_laid_out_yet() {
+    let dir = sample_folder("preview-jump");
+    let file = dir.join("long.md");
+    let text: String = (0..200).map(|i| format!("paragraph {i}\n\n")).collect();
+    std::fs::write(&file, text).unwrap();
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.editor.preview_defaults = [PreviewMode::Preview; winc_editor::PreviewKind::ALL.len()];
+    app.open_path_then(&file, |app| app.jump_to(300, 0, 0));
+    settle(&mut app);
+    paint(&mut app);
+    assert!(app.preview.markdown.scroll() > 0.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

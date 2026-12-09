@@ -57,6 +57,7 @@ impl App {
             editor,
             terminal: terminal::TerminalPanel::default(),
             run: terminal::run::RunConfigs::default(),
+            remote_projects: Default::default(),
             store: crate::app::settings::Store {
                 saved_config: config.clone(),
                 config_path: None,
@@ -109,7 +110,6 @@ impl App {
                 sticky_cache: None,
                 wraps: Arc::default(),
                 compares: Default::default(),
-                line_tokens: Default::default(),
                 minimap: Default::default(),
                 max_scroll_x: None,
                 line_widths: ((winc_editor::DocumentId(0), 0, 0, 0), Default::default()),
@@ -264,6 +264,7 @@ impl App {
             opening: crate::app::lifecycle::Opening {
                 cascade: None,
                 fullscreen: false,
+                terminal: false,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 activation: None,
                 #[cfg(all(unix, not(target_os = "macos")))]

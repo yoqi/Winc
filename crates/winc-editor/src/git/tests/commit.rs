@@ -35,7 +35,7 @@ fn undoing_the_boundary_commit_of_a_shallow_clone_keeps_the_branch() {
     for text in ["one\n", "two\n"] {
         std::fs::write(&a, text).unwrap();
         git.stage(&origin, std::slice::from_ref(&a)).unwrap();
-        git.commit(&origin, text.trim(), false, false).unwrap();
+        git.commit(&origin, text.trim(), false).unwrap();
     }
     let url = format!("file://{}", origin.display());
     sh(&dir, &["clone", "-q", "--depth", "1", &url, "shallow"]);
@@ -60,7 +60,7 @@ fn added_lines_run_no_textconv_program() {
     std::fs::write(&file, "one\n").unwrap();
     git.stage(&root, &[file.clone(), root.join(".gitattributes")])
         .unwrap();
-    git.commit(&root, "first", false, false).unwrap();
+    git.commit(&root, "first", false).unwrap();
     let marker = root.join("ran");
     let script = root.join("run.sh");
     let body = format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display());

@@ -29,14 +29,14 @@ use crate::app::{App, Hover, NoticeKind, UserEvent};
 
 /// 逐行追溯一栏的宽度（逻辑像素）。
 ///
-/// 取自调参：可容纳 7 位提交号以及常见长度的作者名和日期。
+/// 取自调参：可容纳日期和常见长度的作者名。
 pub(crate) const BLAME_W: f32 = 176.0;
 
 /// 三栏审阅里追溯一栏的宽度（逻辑像素），三栏相同。
 ///
 /// 每栏只有编辑区的三分之一宽，用编辑区平时的 [`BLAME_W`] 会把正文挤没；取固定值，排布时
 /// 不依赖上一帧的栏宽。
-pub(crate) const REVIEW_BLAME_W: f32 = 120.0;
+pub(crate) const REVIEW_BLAME_W: f32 = 150.0;
 
 /// 停止输入后重新运行 `git blame` 的等待时长。
 ///
@@ -107,6 +107,7 @@ pub(crate) struct BlameState {
     /// 按完整提交号缓存的完整提交说明，供当前行追溯的悬停提示使用。
     messages: HashMap<String, BlameMessage>,
     message_results: (Sender<BlameMessageLoaded>, Receiver<BlameMessageLoaded>),
+    previews: PreviewCache,
 }
 
 impl Default for BlameState {
@@ -119,6 +120,7 @@ impl Default for BlameState {
             results: channel(),
             messages: HashMap::new(),
             message_results: channel(),
+            previews: PreviewCache::default(),
         }
     }
 }
@@ -158,6 +160,7 @@ impl BlameState {
         self.computing.clear();
         self.due.clear();
         self.messages.clear();
+        self.previews.clear();
     }
 }
 
@@ -579,9 +582,11 @@ impl App {
             };
             self.git.blame.messages.insert(loaded.oid, state);
         }
-        // 悬停期间追溯结果更新或缓存被清空时，补读悬停中的提交的完整说明。
+        self.git.blame.previews.poll();
+        // 悬停期间追溯结果更新时，补读悬停中的提交说明和差异。
         if let Hover::InlineBlame(line) = self.pointer.hover {
             self.request_inline_blame_message(line);
+            self.request_inline_blame_preview(Instant::now());
         }
         self.request_redraw();
     }
@@ -783,17 +788,33 @@ fn shifted(blame: &Blame, old: &Rope, new: &Rope) -> Blame {
             commits.len() - 1
         }
     } as u32;
-    let row = |line: usize| blame.lines.get(line).copied().unwrap_or(uncommitted);
-    let lines = (0..head)
+    let row = |line: usize| {
+        let commit = blame.lines.get(line).copied().unwrap_or(uncommitted);
+        let origin = blame.origins.get(line).copied().unwrap_or_default();
+        (commit, origin)
+    };
+    let (lines, origins) = (0..head)
         .map(row)
-        .chain(std::iter::repeat_n(uncommitted, new_n - head - tail))
+        .chain(std::iter::repeat_n(
+            (uncommitted, Default::default()),
+            new_n - head - tail,
+        ))
         .chain((old_n - tail..old_n).map(row))
         .take((blame.lines.len() + new_n).saturating_sub(old_n))
-        .collect();
-    Blame { commits, lines }
+        .unzip();
+    Blame {
+        commits,
+        lines,
+        origins,
+        files: blame.files.clone(),
+    }
 }
 
 mod diff;
+mod preview;
+
+pub(crate) use preview::BlameCardHit;
+use preview::PreviewCache;
 
 #[cfg(test)]
 mod tests;

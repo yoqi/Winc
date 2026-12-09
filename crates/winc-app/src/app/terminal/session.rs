@@ -112,6 +112,7 @@ impl App {
             other_open: t.other.open && groups.iter().any(|g| g.other_dock),
             height: t.height,
             width: t.width,
+            list_width: t.list_width,
             maximized: t.primary.maximized,
             other_maximized: t.other.maximized && groups.iter().any(|g| g.other_dock),
             right: groups
@@ -243,6 +244,8 @@ impl App {
         if session.width > 0.0 {
             t.width = session.width;
         }
+        // 竖向列表的宽度按目录记：没有拖过的目录回到默认宽度。
+        t.list_width = session.list_width;
         let other = session
             .groups
             .iter()
@@ -276,9 +279,10 @@ impl App {
 
     /// 窗口建好时按现场恢复终端：启动时恢复的目录在窗口创建之前打开，当时还不能启动辅助进程。
     ///
-    /// 面板直接到位，没有打开动画；测量启动时间时不恢复。
+    /// 后台还在读取目录的标签时不在这里恢复：终端随标签一起恢复（见 `App::poll_prepared_tabs`），
+    /// 否则编辑区里的终端标签会建两次。面板直接到位，没有打开动画；测量启动时间时不恢复。
     pub(in crate::app) fn restore_terminal_for_window(&mut self) {
-        if self.frame.bench.silent() {
+        if self.frame.bench.silent() || self.restoring_tabs() {
             return;
         }
         let session = self.current_session();

@@ -400,3 +400,66 @@ fn servers_sync_and_publish_diagnostics_independently() {
     doc.detach_lsp(SERVER);
     assert!(!doc.lsp_attached());
 }
+
+/// 验证运行命令的诊断不创建语言服务器的状态，随编辑移动，与服务器诊断按起点合并，服务器报告了
+/// 同一行时让位，该行被改动时移除。
+#[test]
+fn run_diagnostics_stay_apart_from_language_servers() {
+    let mut doc = document("ab\ncd\nef");
+    assert!(doc.set_run_diagnostics(7, vec![item(1, 1, 1, 2, "run")]));
+    assert!(!doc.lsp_attached() && doc.has_diagnostics());
+    let messages = |doc: &Document| {
+        let items = (doc.diagnostics(0..9)).map(|(range, item)| (range, item.message.clone()));
+        items.collect::<Vec<_>>()
+    };
+    assert_eq!(messages(&doc), [(4..5, "run".into())]);
+
+    doc.attach_lsp(SERVER, PositionEncoding::Utf32, SyncKind::Full)
+        .unwrap();
+    assert!(doc.set_lsp_diagnostics(SERVER, doc.revision, vec![item(2, 0, 2, 1, "lsp")]));
+    // 在行首插入整行不改变各行的内容。
+    doc.selection = Selection::point(0);
+    doc.execute(Command::Insert("x\n".into()), 10, 4);
+    assert_eq!(messages(&doc), [(6..7, "run".into()), (8..9, "lsp".into())]);
+
+    assert!(doc.set_lsp_diagnostics(SERVER, doc.revision, vec![item(2, 0, 2, 1, "same")]));
+    assert_eq!(messages(&doc), [(5..6, "same".into())]);
+    let marks = |doc: &Document| {
+        let lines = doc
+            .problem_lines()
+            .map(|p| p.errors.len() + p.warnings.len());
+        lines.sum::<usize>()
+    };
+    assert_eq!(marks(&doc), 1);
+    doc.detach_all_lsp();
+    assert_eq!(messages(&doc), [(6..7, "run".into())]);
+
+    // 在行尾换行不改变该行；改动该行才移除。
+    doc.selection = Selection::point(7);
+    doc.execute(Command::Insert("\n".into()), 10, 4);
+    assert_eq!(messages(&doc).len(), 1);
+    doc.selection = Selection::point(5);
+    doc.execute(Command::Insert("y".into()), 10, 4);
+    assert!(messages(&doc).is_empty());
+}
+
+/// 验证同一服务器发布的和拉取的诊断分开替换，结果标识与拉取的诊断一同清除。
+#[test]
+fn published_and_pulled_diagnostics_replace_only_their_own() {
+    let mut doc = document("ab\ncd");
+    doc.attach_lsp(SERVER, PositionEncoding::Utf32, SyncKind::Full)
+        .unwrap();
+    let rev = doc.revision;
+    let id = Some("r1".to_owned());
+    assert!(doc.set_lsp_diagnostics(SERVER, rev, vec![item(0, 0, 0, 1, "published")]));
+    assert!(doc.set_pulled_diagnostics(SERVER, rev, id, vec![item(1, 0, 1, 1, "pulled")]));
+    assert_eq!(doc.lsp_diagnostics(0..2).count(), 2);
+    assert!(doc.set_pulled_diagnostics(SERVER, rev, Some("r2".into()), Vec::new()));
+    let left: Vec<_> = (doc.lsp_diagnostics(0..2))
+        .map(|(_, item)| item.message.as_str())
+        .collect();
+    assert_eq!(left, ["published"]);
+    assert_eq!(doc.pulled_result_id(SERVER), Some("r2"));
+    doc.reset_lsp_text();
+    assert_eq!(doc.pulled_result_id(SERVER), None);
+}

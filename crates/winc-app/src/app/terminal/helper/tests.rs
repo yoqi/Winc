@@ -384,6 +384,20 @@ fn a_virtual_path_in_terminal_output_is_not_adopted() {
     );
 }
 
+/// 输出中指向其他主机的路径不访问；打开的目录本身在网络共享上时，其中的路径照常（#1343）。
+#[test]
+fn a_network_path_outside_the_open_folder_is_not_adopted() {
+    let share = Path::new("//host/share/project");
+    for forged in ["//192.0.2.1/app/a.rs", r"\\192.0.2.1\share\log.txt"] {
+        for root in [None, Some(Path::new("/tmp/project")), Some(share)] {
+            assert_eq!(local_cwd(root, forged.into()), None, "{forged}");
+            assert_eq!(reported_path(root, forged.into()), None, "{forged}");
+        }
+    }
+    let inside = share.join("src/a.rs");
+    assert_eq!(reported_path(Some(share), inside.clone()), Some(inside));
+}
+
 #[test]
 fn a_path_already_on_the_host_is_not_mapped_again() {
     let target = winc_backend::Target::new("me@again-host").unwrap();

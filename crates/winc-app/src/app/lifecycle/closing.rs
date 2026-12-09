@@ -219,7 +219,8 @@ impl App {
 
     /// 处理关闭请求 `request`：没有修改的标签直接关闭，有未保存修改的先询问。
     ///
-    /// 退出、关闭目录窗口或切换目录时先备份未保存的内容，已备份的文档不再询问。
+    /// 退出、关闭目录窗口或切换目录时先备份未保存的内容，已备份的文档不再询问。只关闭标签且
+    /// 开了 `editor.closeWithoutSaving` 时不询问，与在提示框中选择「不保存」相同。
     pub(in crate::app) fn request_close(&mut self, request: CloseRequest) {
         // 正在为关闭而保存或格式化时，等待其完成，不重复处理。
         if self.format.then_close.is_some() {
@@ -252,11 +253,13 @@ impl App {
                 Default::default()
             }
         };
+        let discards = matches!(request, CloseRequest::Tabs(_))
+            && self.config.close_without_saving == Some(true);
         let dirty: Vec<DocumentId> = self
             .editor
             .documents
             .iter()
-            .filter(|d| d.is_dirty() && !backed_up.contains(&d.id))
+            .filter(|d| !discards && d.is_dirty() && !backed_up.contains(&d.id))
             .filter(|d| match &request {
                 // 其他窗格里还开着的文档只是去掉这里的标签，不用询问。
                 CloseRequest::Tabs(ids) => {
@@ -342,12 +345,13 @@ impl App {
             return;
         }
         let buttons = vec![
-            AlertButton::new(save),
+            AlertButton::new(save).mnemonic('s'),
             AlertButton::cancel(t!("common-cancel")),
             AlertButton {
                 key: Some(AlertKey::Command('d')),
                 ..AlertButton::new(t!("workspace-close-dont-save"))
-            },
+            }
+            .mnemonic('n'),
         ];
         let shown = self.show_alert(&message, &detail, buttons, None, move |index, _| {
             Some(UserEvent::SaveChoice(SaveChoice::from_index(index)))
@@ -383,12 +387,19 @@ impl App {
     /// 与直接保存相同，开启了保存时格式化的文档先格式化；磁盘上已被其他程序修改的文档由冲突卡片
     /// 决定。某个文档保存失败或取消选择路径时停止，之后的文档保持未保存。
     pub(in crate::app) fn save_all(&mut self) {
+        let ids: Vec<DocumentId> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        self.save_documents(&ids);
+    }
+
+    /// 依次保存 `ids` 中有未保存修改的文档，不切换活动标签：有路径的在前，未命名的随后逐个
+    /// 弹出「另存为」面板。
+    pub(in crate::app) fn save_documents(&mut self, ids: &[DocumentId]) {
         // 关闭流程正在依次保存时不再开始一轮，两轮会争用同一个另存为面板。
         if self.closing_pending() {
             return;
         }
         let (named, untitled): (Vec<&Document>, Vec<&Document>) = (self.editor.documents.iter())
-            .filter(|doc| doc.is_dirty() && doc.title.is_none())
+            .filter(|doc| ids.contains(&doc.id) && doc.is_dirty() && doc.title.is_none())
             .partition(|doc| doc.path.is_some());
         let dirty: Vec<DocumentId> = named
             .into_iter()

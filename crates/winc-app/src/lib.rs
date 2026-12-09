@@ -19,6 +19,9 @@ mod credentials;
 mod elevated;
 mod field;
 mod frame_log;
+// 桌面的窗口按钮排布只在 Linux 上读取；解析部分在测试中也编译，各平台都能测。
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+mod gnome;
 mod icons;
 mod instance;
 mod keymap;
@@ -123,12 +126,16 @@ pub fn run() {
         winc_config::files::import_into_portable();
     }
 
+    // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
+    winc_config::set_settings_sections(winc_lsp::settings_section);
+
     // 配置必须在加载字体之前读出，第一帧即使用用户指定的字体和字号。读入配置时的问题按系统语言
     // 描述（语言已在处理参数之前设定），界面语言随后按配置设定。
     let (config, mut problems) = Config::load();
     set_locale(config.language.unwrap_or_default().resolve());
     problems.extend(keymap::install_from(&config));
     app::install_extension_languages(&config);
+    app::remote::hosts::install(&config);
     for problem in &problems {
         eprintln!("winc: {problem}");
     }
@@ -158,8 +165,9 @@ pub fn run() {
         .map(|dir| dir.join("backups"));
 
     // 已经有 winc 在运行：交给它打开并切到前台，本进程不再启动。临时打开（`--wait`、`-`）要等标签关
-    // 闭或读标准输入，总是自己打开；测量时、指定了 `--new-instance` 时也不交出去。读不了的目标现在
-    // 就报告：之后可能交给其他进程，错误不再回到这个终端。
+    // 闭或读标准输入，自己打开；只有内置终端中的 `--wait` 交出去，在该应用里打开并等它的标签关闭。
+    // 测量时、指定了 `--new-instance` 时也不交出去。读不了的目标现在就报告：之后可能交给其他进程，
+    // 错误不再回到这个终端。
     let mut args = args;
     if let Err(message) = cli::check_inputs(&args) {
         eprintln!("winc: {message}");
@@ -169,13 +177,33 @@ pub fn run() {
     if failed && args.targets.is_empty() {
         std::process::exit(1);
     }
-    if !args.one_off() && !args.new_instance && !bench.silent() && hand_over(&args, &tokens) {
+    let owner = std::env::var_os(app::terminal::TERMINAL_ENV).filter(|_| {
+        args.wait
+            && !args.stdin
+            && args.diffs.is_empty()
+            && !args.targets.is_empty()
+            && !(args.targets.iter()).any(|t| winc_backend::fs::is_dir(&t.path))
+    });
+    let shares = (!args.one_off() || owner.is_some()) && !args.new_instance && !bench.silent();
+    let handoff = shares.then(|| hand_over(&args, &tokens, owner.as_deref().map(Path::new)));
+    if handoff == Some(instance::Handoff::Accepted) {
         std::process::exit(i32::from(failed));
     }
     // 从终端启动时窗口进程转到后台，命令立即返回。
     if !bench.silent() && shell_command::detach(&args, &tokens) {
         std::process::exit(i32::from(failed));
     }
+    // 没有连上任何 winc：几乎同时启动的几个进程中只有一个成为整个应用，其余的等它开始等待后把
+    // 目标交给它（见 `instance::claim`）。
+    let app_lock = match handoff {
+        Some(instance::Handoff::Unreachable) if owner.is_none() => {
+            match instance::claim(|| hand_over(&args, &tokens, None)) {
+                instance::Claim::Forwarded => std::process::exit(i32::from(failed)),
+                instance::Claim::Own(lock) => lock,
+            }
+        }
+        _ => None,
+    };
 
     // 现场不再记着的终端输出在后台删掉；设置中关闭了保存时全部删掉。
     if let Some(dir) = state_path
@@ -287,6 +315,21 @@ pub fn run() {
         });
     }
 
+    // Linux 上经门户读取桌面的窗口按钮排布（GNOME 的 `button-layout`），同样在建窗口之前开始。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let proxy = event_loop.create_proxy();
+        gnome::watch(move |controls| {
+            let _ = proxy.send_event(Envelope {
+                to: winc::Recipient::Active,
+                event: app::UserEvent::WindowControlsChanged(controls),
+            });
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    macos::keep_key_equivalents();
+
     // 拖到程序坞图标上、由系统转交给 winc 打开的文件和目录。winc 因此被启动时，系统在启动
     // 完成之前就交来这些路径，因此必须在事件循环开始运行之前注册回调；这些事件在窗口建好以后
     // 才处理。测量时不注册，样本文件只能由命令行指定。
@@ -384,7 +427,7 @@ pub fn run() {
             None if args.targets.is_empty() => {
                 let reconnecting = !restored_standalone && app.restore_remote_folder();
                 if !reconnecting && args.diffs.is_empty() {
-                    app.start_with_new_file();
+                    app.show_startup_view();
                 }
             }
             None => {}
@@ -397,9 +440,7 @@ pub fn run() {
     winc.restore_windows(&others);
     // 指定了 `--new-instance` 的进程不接收之后启动的 winc 交来的目录和文件，这些仍交给原来
     // 运行着的 winc。
-    if !args.new_instance {
-        winc.listen_for_launches();
-    }
+    winc.listen_for_launches(!args.new_instance, app_lock);
     if let Err(e) = event_loop.run_app(&mut winc) {
         eprintln!("winc: {e}");
         std::process::exit(1);
@@ -422,7 +463,7 @@ pub fn run() {
 pub(crate) struct Opened {
     /// 需要提示用户的问题。
     pub problems: Vec<String>,
-    /// 还没有读取的文档读好以后要跳到的位置。
+    /// 显示文档时要跳到的位置；等文件读取和窗口布局完成后执行。
     pub jumps: Vec<(winc_editor::DocumentId, winc_editor::goto::TargetPos)>,
     /// 要打开的项目文件，在窗口建好后打开（见 [`App::open_folder_now`]）。
     pub project: Option<PathBuf>,
@@ -501,6 +542,8 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
             let doc = &mut editor.documents[index];
             let (start, end) = pos.resolve(doc.text());
             doc.selection = winc_core::Selection::new(end, start);
+            // 窗口布局完成后再显示目标；普通打开和恢复现场不强制滚动到光标。
+            jumps.push((doc.id, pos));
         }
         first_file.get_or_insert(index);
     }
@@ -515,9 +558,13 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
     }
 }
 
-/// 是否已将要打开的目录和文件交给正在运行的 winc，由该进程切到打开该目录的窗口、新建窗口或
-/// 切到前台。
-fn hand_over(args: &cli::Args, tokens: &instance::LaunchTokens) -> bool {
+/// 把要打开的目录和文件交给正在运行的 winc（`owner` 为内置终端所属进程的地址，没有时交给整个
+/// 应用），由该进程切到打开该目录的窗口、新建窗口或切到前台，返回转交的结果。
+fn hand_over(
+    args: &cli::Args,
+    tokens: &instance::LaunchTokens,
+    owner: Option<&Path>,
+) -> instance::Handoff {
     let targets = args.targets.iter().map(|t| cli::Target {
         path: instance::absolute(&t.path),
         ..t.clone()
@@ -540,13 +587,18 @@ fn hand_over(args: &cli::Args, tokens: &instance::LaunchTokens) -> bool {
             ..Default::default()
         });
     }
-    instance::forward_to_app(&instance::Launch {
+    let launch = instance::Launch {
         targets: targets.collect(),
         folders: Vec::new(),
         diffs: diffs.collect(),
         merges: merges.collect(),
         token,
-    })
+        wait: args.wait,
+    };
+    match owner {
+        Some(address) => instance::forward_to(address, &launch),
+        None => instance::forward_to_app(&launch),
+    }
 }
 
 /// 事件循环是否使用 Wayland。

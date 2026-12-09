@@ -37,15 +37,12 @@ impl App {
             && self.git.commit.other_folds.is_empty()
             && self.git.commit.other_collapsed_dirs.is_empty();
         let busy = self.git.branch.running.is_some();
-        // 拉取自…、推送到…在远程仓库子菜单里，在分支上、有远程时可用。
-        let transfer = self.picker_action_enabled(PickerPart::Push);
         let mut entries = branch_menu(
             &self.git.remote_list,
             self.git.status.as_ref().and_then(|s| s.operation),
             busy,
-            transfer,
         );
-        // 与远程交换提交的三项排在最前（进行中的操作之后）：不用先展开分支选择面板。
+        // 与远程交换提交的各项排在最前（进行中的操作之后）：不用先展开分支选择面板。
         let sync = [
             MenuCommand::GitPull,
             MenuCommand::GitPush,
@@ -68,7 +65,18 @@ impl App {
             1,
             MenuEntry::Alternate(other, enabled(MenuCommand::GitPull)),
         );
-        entries.splice(at..at, quick.into_iter().chain([MenuEntry::Separator]));
+        quick.push(MenuEntry::Separator);
+        // 拉取自…、推送到…单独一组，在分支上、有远程时可用；不插在带说明的三项之间。
+        if !self.git.remote_list.is_empty() {
+            let transfer = self.picker_action_enabled(PickerPart::Push);
+            let item = |action| MenuEntry::Item(MenuCommand::GitAction(action), transfer);
+            quick.extend([
+                item(Action::GitPullFrom),
+                item(Action::GitPushTo),
+                MenuEntry::Separator,
+            ]);
+        }
+        entries.splice(at..at, quick);
         // 分支、工作树、仓库各一个子菜单，里面是命令面板中已有的命令。
         let item = |action: Action| MenuEntry::Item(MenuCommand::GitAction(action), true);
         let branches = vec![

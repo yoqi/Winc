@@ -80,6 +80,12 @@ fn to_helper() -> Vec<ToHelper> {
             start: 1 << 40,
             end: (1 << 40) + 50,
         },
+        ToHelper::Output {
+            tab: 2,
+            id: 10,
+            start: 3,
+            end: 1 << 40,
+        },
         ToHelper::Clear { tab: 3 },
         ToHelper::Record { tab: 4, save: true },
         ToHelper::Record {
@@ -182,6 +188,21 @@ fn from_helper() -> Vec<FromHelper> {
         FromHelper::Event {
             tab: 1,
             event: Event::Clipboard("复制".into()),
+        },
+        FromHelper::Event {
+            tab: 1,
+            event: Event::Status(Some(crate::protocol::ProgramStatus {
+                state: crate::protocol::StatusState::Blocked,
+                kind: Some(crate::protocol::StatusKind::Question),
+                progress: Some(40),
+                app: Some("agent".into()),
+                title: None,
+                msg: Some("继续吗？".into()),
+            })),
+        },
+        FromHelper::Event {
+            tab: 1,
+            event: Event::Status(None),
         },
         FromHelper::Event {
             tab: 1,

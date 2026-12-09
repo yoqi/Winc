@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 
 /// 环境名最多几个字（`flalign*` 是 8 个）。
 const MAX_NAME: usize = 16;
@@ -212,7 +212,7 @@ fn paragraph_end(text: &str, from: usize) -> usize {
 /// 返回不换定界符的范围（代码、HTML、链接、`$` 公式），按起点排列、互不重叠。
 fn verbatim(text: &str) -> Vec<Range<usize>> {
     let mut skip: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(text, super::options()).into_offset_iter() {
+    for (event, range) in super::syntax::parse(text) {
         let whole = matches!(
             event,
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Link { .. } | Tag::Image { .. })

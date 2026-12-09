@@ -576,6 +576,19 @@ pub fn compare(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Re
     draw(frame, Icon::Compare, center, 12.0, STROKE, color, clip);
 }
 
+/// 绘制「交换两方」图标，约 12×12：方向相反的两个横箭头。
+pub fn swap(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(
+        frame,
+        Icon::ArrowLeftRight,
+        center,
+        12.0,
+        STROKE,
+        color,
+        clip,
+    );
+}
+
 /// 绘制小号分支图标，约 10×10：图形与 `git` 相同，用于状态栏与侧栏分支名旁的小号文字。
 pub fn branch_small(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(frame, Icon::GitBranch, center, 10.08, 1.25, color, clip);
@@ -838,4 +851,9 @@ pub fn shrink(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rec
 /// 绘制「复制」图标，约 12×12：两张错开叠放的圆角方块，前面一张完整，后面一张只露出左上角。
 pub fn copy(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(frame, Icon::Copy, center, 11.5, STROKE, color, clip);
+}
+
+/// 绘制图标集里的一个图标：外形约 12 逻辑像素见方，中心在 `center`。
+pub fn stroke(frame: &mut Frame<'_>, icon: Icon, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, icon, center, 12.0, STROKE, color, clip);
 }

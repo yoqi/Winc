@@ -141,6 +141,16 @@ pub fn log_placement_label(choice: winc_config::LogPlacement) -> &'static str {
     }
 }
 
+/// 返回启动页面 `choice` 在设置中显示的名称。
+pub fn startup_view_label(choice: winc_config::StartupView) -> &'static str {
+    use winc_config::StartupView::{NewFile, StartPage, Terminal};
+    match choice {
+        StartPage => t!("settings-startup-view-start-page"),
+        NewFile => t!("settings-startup-view-new-file"),
+        Terminal => t!("settings-startup-view-terminal"),
+    }
+}
+
 /// 返回拉取方式 `choice` 在设置中显示的名称。
 pub fn pull_mode_label(choice: winc_config::PullMode) -> &'static str {
     use winc_config::PullMode::{Config, Merge, Rebase};
@@ -163,9 +173,10 @@ pub fn vim_clipboard_label(choice: winc_config::VimClipboard) -> &'static str {
 
 /// 返回「空白符」设置中选项 `choice` 的名字。
 pub fn whitespace_label(choice: winc_config::RenderWhitespace) -> &'static str {
-    use winc_config::RenderWhitespace::{All, Leading, None, Selection, Trailing};
+    use winc_config::RenderWhitespace::{All, Boundary, Leading, None, Selection, Trailing};
     match choice {
         None => t!("settings-render-whitespace-none"),
+        Boundary => t!("settings-render-whitespace-boundary"),
         Selection => t!("settings-render-whitespace-selection"),
         Leading => t!("settings-render-whitespace-leading"),
         Trailing => t!("settings-render-whitespace-trailing"),

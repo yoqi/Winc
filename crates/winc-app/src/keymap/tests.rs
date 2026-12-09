@@ -206,9 +206,10 @@ fn terminal_paste_binding_keeps_the_default_editor_paste() {
     );
 }
 
-/// 全局命令改用终端专用的键时，终端专用的命令让出该键，终端里也执行新命令。
+/// 全局命令改用终端专用的键时，终端专用的命令保留该键：终端里执行终端专用的命令，终端以外
+/// 执行新命令。
 #[test]
-fn a_global_binding_takes_the_terminal_key() {
+fn a_global_binding_keeps_the_terminal_key_in_the_terminal() {
     let os = Os::CURRENT;
     let base = Preset::VsCode.bindings(os);
     let terminal = base.iter().find(|b| b.action == Action::NewTerminal);
@@ -217,31 +218,13 @@ fn a_global_binding_takes_the_terminal_key() {
     custom.set(Action::Settings, vec![key]);
     let table = custom.apply(Preset::VsCode, os);
 
-    assert!(!table.iter().any(|b| b.action == Action::NewTerminal));
-    for context in [Context::Editor, Context::Terminal] {
-        assert_eq!(
-            lookup(&table, key.0, None, context),
-            Lookup::Run(vec![Action::Settings]),
-            "{context:?}"
-        );
-    }
-}
-
-/// 全局命令改用的键在终端里交给程序时，终端专用的命令保留该键。
-#[test]
-fn a_global_binding_left_to_terminal_programs_keeps_the_terminal_key() {
-    let key = parse_spec("shift+insert").unwrap();
-    let mut custom = Custom::default();
-    custom.set(Action::Settings, vec![key]);
-    let table = custom.apply(Preset::VsCode, Os::Linux);
-
     assert_eq!(
         lookup(&table, key.0, None, Context::Editor),
         Lookup::Run(vec![Action::Settings])
     );
     assert_eq!(
         lookup(&table, key.0, None, Context::Terminal),
-        Lookup::Run(vec![Action::TerminalPaste])
+        Lookup::Run(vec![Action::NewTerminal])
     );
 }
 
@@ -508,10 +491,18 @@ fn vscode_key_labels_per_system() {
             runs(Os::Mac, Mods::META, KeyCode::Char('j'), context),
             Some(Action::ToggleTerminalPanel)
         );
+        assert_eq!(
+            runs(Os::Mac, Mods::ALT | Mods::META, KeyCode::Char('b'), context),
+            Some(Action::ToggleOtherTerminalPanel)
+        );
         for os in [Os::Windows, Os::Linux] {
             assert_eq!(
                 runs(os, Mods::CTRL, KeyCode::Char('j'), context),
                 Some(Action::ToggleTerminalPanel)
+            );
+            assert_eq!(
+                runs(os, Mods::CTRL | Mods::ALT, KeyCode::Char('b'), context),
+                Some(Action::ToggleOtherTerminalPanel)
             );
         }
     }
@@ -655,6 +646,7 @@ fn edits_in_diff_matches_the_diff_command_list() {
     use Action::*;
     let expected = [
         Save,
+        SaveWithoutFormatting,
         Undo,
         Redo,
         Cut,
@@ -662,10 +654,15 @@ fn edits_in_diff_matches_the_diff_command_list() {
         Paste,
         SelectAll,
         ToggleComment,
+        ToggleBlockComment,
         DeleteLine,
         DeleteAllLeft,
         CursorLineStart,
         CursorLineEnd,
+        CursorParagraphUp,
+        CursorParagraphDown,
+        SelectParagraphUp,
+        SelectParagraphDown,
         DeleteAllRight,
         CutToLineEnd,
         TransposeLetters,

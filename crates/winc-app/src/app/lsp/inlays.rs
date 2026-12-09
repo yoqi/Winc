@@ -18,7 +18,7 @@ use crate::app::hits::InlaySpot;
 /// 编辑后等待请求的时长（毫秒，300）。
 ///
 /// 提示由服务器分析整个文件得出，比补全耗时；连续键入时不逐键请求，停顿后再更新。
-const EDIT_DELAY: Duration = Duration::from_millis(300);
+pub(super) const EDIT_DELAY: Duration = Duration::from_millis(300);
 
 /// 滚动出已请求的范围后等待请求的时长（毫秒，70）。
 ///

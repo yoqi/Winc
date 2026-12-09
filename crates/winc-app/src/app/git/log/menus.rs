@@ -64,7 +64,7 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let (LogTarget::Row(row) | LogTarget::Avatar(row)) =
+        let (LogTarget::Row(row) | LogTarget::Avatar(row) | LogTarget::Refs(row)) =
             crate::layout::hit(&self.hits.log, x, y)?
         else {
             return None;
@@ -85,7 +85,7 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let (LogTarget::Row(row) | LogTarget::Avatar(row)) =
+        let (LogTarget::Row(row) | LogTarget::Avatar(row) | LogTarget::Refs(row)) =
             crate::layout::hit(&self.hits.log, x, y)?
         else {
             return None;
@@ -166,6 +166,8 @@ impl App {
                 .any(|c| c.oid == oid && !c.parents.is_empty()),
             changes: same && status.is_some_and(|s| !s.entries.is_empty()),
             in_log,
+            // 网页按提交视图所在仓库的远程拼出：日志属于别的仓库时没有。
+            web: same && self.web_repo(None).is_some(),
         }
     }
 
@@ -202,6 +204,8 @@ impl App {
                 | MenuCommand::LogCopyShortOid
                 | MenuCommand::LogCopyMessage
                 | MenuCommand::LogCopyPatch
+                | MenuCommand::LogOpenInBrowser
+                | MenuCommand::LogCopyWebLink
                 | MenuCommand::LogGoTo
                 | MenuCommand::LogGoToChild
                 | MenuCommand::LogGoToParent
@@ -288,6 +292,12 @@ impl App {
                 self.flash(t!("git-log-copied-short-oid", commit = tag.as_str()));
                 self.set_clipboard(tag, false);
             }
+            MenuCommand::LogOpenInBrowser | MenuCommand::LogCopyWebLink => {
+                if let Some(repo) = self.web_repo(None) {
+                    let copy = command == MenuCommand::LogCopyWebLink;
+                    self.open_web_link(repo.commit(&oid), copy);
+                }
+            }
             MenuCommand::LogGoTo => self.open_go_to_revision(),
             MenuCommand::LogGoToChild | MenuCommand::LogGoToParent => {
                 let row =
@@ -371,7 +381,8 @@ impl App {
             // 删除储藏、分支的确认在分支菜单中进行，不经过这里。
             LogConfirmed::DropStash(_)
             | LogConfirmed::DropStashes(_)
-            | LogConfirmed::DeleteBranch(..) => {
+            | LogConfirmed::DeleteBranch(..)
+            | LogConfirmed::DeleteRemoteBranch(..) => {
                 return self.run_log_confirmed(op);
             }
         };
@@ -435,7 +446,12 @@ impl App {
                     });
                 }
             }
-            LogConfirmed::DeleteBranch(name, force) => self.run_delete_branch(name, force),
+            LogConfirmed::DeleteBranch(name, force, also_remote) => {
+                self.run_delete_branch(name, force, also_remote)
+            }
+            LogConfirmed::DeleteRemoteBranch(name, local) => {
+                self.run_delete_remote_branch(name, local)
+            }
             LogConfirmed::DeleteTag(name, target) => self.delete_tag(name, target),
             LogConfirmed::RemoveRemote(name) => self.remove_remote(name),
             LogConfirmed::DropCommit(plan) => self.drop_commit(*plan),

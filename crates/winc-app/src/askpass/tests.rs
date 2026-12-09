@@ -171,6 +171,42 @@ fn ask(listener: &Listener, prompt: &str) -> Option<String> {
     read_answer(&mut stream).unwrap()
 }
 
+/// 私钥口令在操作成功后才保存，之后直接答复；用过它的操作因公钥认证被拒时删除，私钥文件内容
+/// 变了也重新询问。
+#[test]
+fn a_key_passphrase_is_remembered_until_the_key_changes_or_rejects_it() {
+    let key = std::env::temp_dir().join(format!("winc-askpass-key-{}", std::process::id()));
+    std::fs::write(&key, "encrypted").unwrap();
+    let asked = Arc::new(AtomicU64::new(0));
+    let listen = || {
+        let asked = asked.clone();
+        Listener::bind(true, move |question: Question| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let remember = question.remember.expect("私钥口令提供记住");
+            remember.store(true, Ordering::Relaxed);
+            let _ = question.reply.send("open sesame".to_owned());
+        })
+        .unwrap()
+    };
+    let prompt = format!("Enter passphrase for key '{}': ", key.display());
+    let run = |error: Option<&str>| {
+        let listener = listen();
+        assert_eq!(ask(&listener, &prompt).as_deref(), Some("open sesame"));
+        listener.finish(error);
+        asked.load(Ordering::Relaxed)
+    };
+    // 失败的操作不保存；成功后下一次不再询问。
+    assert_eq!(run(Some("connection reset")), 1);
+    assert_eq!(run(None), 2);
+    assert_eq!(run(None), 2);
+    assert_eq!(run(Some("git@host: Permission denied (publickey).")), 2);
+    assert_eq!(run(None), 3);
+    std::fs::write(&key, "encrypted with a new passphrase").unwrap();
+    assert_eq!(run(None), 4);
+    assert_eq!(run(None), 4);
+    let _ = std::fs::remove_file(&key);
+}
+
 /// 只有用户选择记住的地址才保存：`git` 也会把其他助手提供的凭据交来保存。
 #[test]
 fn a_credential_is_stored_only_when_the_user_chose_to_remember() {

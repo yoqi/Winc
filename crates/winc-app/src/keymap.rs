@@ -595,11 +595,15 @@ impl Group {
     }
 }
 
-/// 当前的键位表及按分组列出的「快捷键」页的行。
+/// 「快捷键」页按分组列出的行。
+pub type PageRows = std::sync::Arc<[(Group, Vec<Row>)]>;
+
+/// 当前的键位表及「快捷键」页的行。
 struct Active {
     preset: Preset,
     table: std::sync::Arc<[Binding]>,
-    rows: std::sync::Arc<[(Group, Vec<Row>)]>,
+    /// 各界面语言的行，首次读取时生成：鼠标键的名称随语言不同。
+    rows: [std::sync::OnceLock<PageRows>; winc_i18n::Locale::COUNT],
 }
 
 /// 当前的键位表；尚未调用 [`install`] 时为默认方案。
@@ -616,11 +620,10 @@ thread_local! {
 /// 改用方案 `preset` 和用户改过的键 `custom` 合成的键位表；同一进程中的各窗口共用。
 pub fn install(preset: Preset, custom: &Custom) {
     let table: std::sync::Arc<[Binding]> = custom.apply(preset, Os::CURRENT).into();
-    let rows = rows(&table, Os::CURRENT).into();
     let active = std::sync::Arc::new(Active {
         preset,
         table,
-        rows,
+        rows: Default::default(),
     });
     #[cfg(not(test))]
     {
@@ -659,8 +662,11 @@ pub fn current_preset() -> Preset {
 }
 
 /// 返回当前的绑定表按分组列出的全部命令的快捷键（见 [`rows`]）。
-pub fn current_rows() -> std::sync::Arc<[(Group, Vec<Row>)]> {
-    active().rows.clone()
+pub fn current_rows() -> PageRows {
+    let active = active();
+    let slot = &active.rows[winc_i18n::locale().index()];
+    slot.get_or_init(|| rows(&active.table, Os::CURRENT).into())
+        .clone()
 }
 
 /// 一次按键查找的结果。

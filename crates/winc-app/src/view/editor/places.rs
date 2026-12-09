@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use winc_i18n::t;
-use winc_syntax::{LineState, TokenKind, highlight_text};
+use winc_syntax::{Token, TokenKind};
 
 use super::*;
 use crate::app::editor::definition::{Place, Places, PlacesKind};
@@ -262,6 +262,10 @@ pub(in crate::view) fn draw_title(
     let (title, kind) = match places.kind {
         PlacesKind::Usages => (places.name.as_str(), t!("editor-places-usages-suffix")),
         PlacesKind::Definitions => (places.name.as_str(), t!("editor-places-definitions-suffix")),
+        PlacesKind::Implementations => {
+            let kind = t!("editor-places-implementations-suffix");
+            (places.name.as_str(), kind)
+        }
         PlacesKind::Bookmarks => (t!("editor-places-bookmarks"), ""),
         PlacesKind::Search => (places.name.as_str(), ""),
     };
@@ -288,10 +292,9 @@ pub(in crate::view) fn draw_rows(
         .filter_map(|i| Some((i, view.places.items.get(*view.hits.get(i)?)?)))
         .collect();
 
-    // 书签都在同一个文件里，只显示行号；其余显示文件名和行号。各行的代码从同一列开始，
-    // 这一列按全部条目中最宽的「文件名 + 行号」定（如果只看可见行，滚动时这一列会左右跳），
-    // 最多占整行的 `LABEL_SHARE`。条目和字号不变时只量一次（`Places::widest_label`）。
-    let bookmarks = view.places.kind == PlacesKind::Bookmarks;
+    // 各行显示文件名和行号。各行的代码从同一列开始，这一列按全部条目中最宽的「文件名 + 行号」
+    // 定（如果只看可见行，滚动时这一列会左右跳），最多占整行的 `LABEL_SHARE`。条目和字号不变时
+    // 只量一次（`Places::widest_label`）。
     // 行号写进同一个缓冲区，不必每条分配一个字符串。
     let mut number = String::new();
     let line_of = |number: &mut String, place: &Place| {
@@ -301,7 +304,7 @@ pub(in crate::view) fn draw_rows(
     let sizes = (app.fonts.ui, app.fonts.ui_small);
     let widest = view.places.widest_label(sizes, |items| {
         items.iter().fold(0.0, |widest: f32, place| {
-            let name = if bookmarks { "" } else { file_name(place) };
+            let name = file_name(place);
             let name_w = frame.measure(Font::ui(app.fonts.ui), name);
             let gap = if name.is_empty() { 0.0 } else { 6.0 };
             line_of(&mut number, place);
@@ -326,7 +329,7 @@ pub(in crate::view) fn draw_rows(
         draw_file_icon(frame, p, icon, file_name(place), clip);
 
         // 文件名平时用次要色，选中的那一行用正文色。
-        let name = if bookmarks { "" } else { file_name(place) };
+        let name = file_name(place);
         line_of(&mut number, place);
         let line = number.as_str();
         let label_clip =
@@ -372,28 +375,25 @@ pub(in crate::view) fn draw_code_with(
     area: Rect,
     alpha: f32,
 ) {
-    let highlight = app.place_highlight(&place.path, place.line);
-    draw_code_from(app, frame, place, (area, None), alpha, highlight);
+    let highlight = app.place_highlight(place);
+    draw_code_from(app, frame, place, (area, None), alpha, &highlight);
 }
 
-/// 与 [`draw_code_with`] 相同，按语言 `language` 从行首状态 `state` 开始着色，返回下一行行首的
-/// 状态：连续绘制几行时依次传下去，跨行的结构（块注释、Vue 的 `<script>`）中的行也能着色。
+/// 使用原文的词法范围绘制预览行。
 ///
-/// `scroll` 为横向滚动量（逻辑像素）：给出时整行左移这么多，不再为露出匹配而省略行首。
+/// 指定横向滚动量时，按该位置裁剪整行。
 pub(in crate::view) fn draw_code_from(
     app: &App,
     frame: &mut Frame<'_>,
     place: &Place,
     (area, scroll): (Rect, Option<f32>),
     alpha: f32,
-    (language, state): (&'static winc_syntax::Language, LineState),
-) -> LineState {
-    let chars: Vec<char> = place.preview.chars().collect();
-    let mut tokens = Vec::new();
-    let next = highlight_text(language, &place.preview, state, &mut tokens);
+    tokens: &[Token],
+) {
     if area.w <= 0.0 {
-        return next;
+        return;
     }
+    let chars: Vec<char> = place.preview.chars().collect();
     let p = &*app.palette;
 
     let cell = app.metrics.cell;
@@ -478,7 +478,6 @@ pub(in crate::view) fn draw_code_from(
         let font = (token_font(kind, size, italic_comments), cell);
         joined = col + draw_grid_char(frame, font, at, (&chars, col), color, area);
     }
-    next
 }
 
 fn file_name(place: &Place) -> &str {

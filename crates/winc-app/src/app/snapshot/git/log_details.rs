@@ -91,7 +91,7 @@ fn refreshing_the_log_keeps_the_selection_and_its_details() {
 }
 
 #[test]
-fn the_log_shows_who_wrote_each_commit_and_copies_its_hash() {
+fn the_log_shows_who_wrote_each_commit_and_copies_its_hash_and_refs() {
     let Some((mut app, root)) = history_app("git-log-avatar", 40, false) else {
         return;
     };
@@ -118,6 +118,23 @@ fn the_log_shows_who_wrote_each_commit_and_copies_its_hash() {
     // ⌘C 复制选中提交的完整提交号。
     app.run_action(Action::Copy);
     assert_eq!(app.clipboard.copied.as_deref(), Some(oid.as_str()));
+    // 详情中点击分支名复制名称；已同步的远程分支并入本地分支，只有一个。
+    let view = app.editor.active_mut().unwrap().log.as_deref_mut().unwrap();
+    view.commits[0].refs = vec![
+        winc_editor::git::Ref::Branch("topic".into()),
+        winc_editor::git::Ref::Remote("origin/topic".into()),
+    ];
+    paint(&mut app);
+    let copies: Vec<_> = (app.hits.log.iter())
+        .filter(|(_, t)| matches!(t, LogTarget::CopyRef(_)))
+        .map(|&(rect, _)| rect)
+        .collect();
+    assert_eq!(copies.len(), 1);
+    click(
+        &mut app,
+        (copies[0].x + 4.0, copies[0].y + copies[0].h / 2.0),
+    );
+    assert_eq!(app.clipboard.copied.as_deref(), Some("topic"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -461,5 +478,70 @@ fn the_log_file_trees_fold_and_unfold_all_dirs() {
     app.run_action(Action::GitShowLog);
     paint(&mut app);
     assert_eq!(dirs_open(&app.log_file_layout()), Some(false));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 详情栏改变宽度使文字重新折行后，选中的仍是同一段文字，绘制不越界（#1341）。
+#[test]
+fn selection_in_the_log_details_survives_rewrapping() {
+    let Some((mut app, root)) = history_app("git-log-rewrap", 3, false) else {
+        return;
+    };
+    let body = "重试间隔按指数增长，超过上限后固定不变。".repeat(6);
+    let commit = [
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "调整重试",
+        "-m",
+        &body,
+    ];
+    git_in(&root, &commit);
+    app.git_refresh();
+    app.run_action(Action::GitShowLog);
+    paint(&mut app);
+    app.select_log_row(0);
+    // 详情栏先拖到最宽，之后拖到最窄。
+    app.git.log.details_w = Some(f32::MAX);
+    paint(&mut app);
+    // 双击正文的第一行（长段落折成几行）的末尾：选中这一行，而不是原文位置相同的下一行开头。
+    let line = app.git.log.runs[1].clone();
+    let end = line.edges.last().unwrap() - 1.0;
+    double_click(&mut app, (end, line.row.y + line.row.h / 2.0));
+    assert_eq!(app.log_selected_text().as_deref(), Some(line.text.as_str()));
+    paint(&mut app);
+
+    app.git.log.details_w = Some(0.0);
+    paint(&mut app);
+    assert!(
+        app.git.log.runs[1].text.len() < line.text.len(),
+        "已重新折行"
+    );
+    assert_eq!(app.log_selected_text().as_deref(), Some(line.text.as_str()));
+
+    // 正文尚未取回时选中作者名：取回后选区仍是作者名，不跳到正文里。
+    let message = |app: &mut App, text: Option<String>| {
+        let view = app.editor.active_mut().unwrap().log.as_deref_mut().unwrap();
+        std::mem::replace(&mut view.details.as_mut().unwrap().message, text)
+    };
+    let full = message(&mut app, None);
+    paint(&mut app);
+    let author = app.git.log.runs[1].clone();
+    app.pointer.last_click = None;
+    double_click(
+        &mut app,
+        (author.x + 2.0, author.row.y + author.row.h / 2.0),
+    );
+    assert_eq!(
+        app.log_selected_text().as_deref(),
+        Some(author.text.as_str())
+    );
+    message(&mut app, full);
+    paint(&mut app);
+    assert_eq!(
+        app.log_selected_text().as_deref(),
+        Some(author.text.as_str())
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -32,7 +32,12 @@ fn cwd(dir: &std::path::Path) -> String {
 fn sync_blocks(app: &mut App, term: &mut winc_pty::Terminal) {
     let id = app.terminal.tab().unwrap().id;
     if let Some(blocks) = term.take_blocks() {
+        let last = blocks.iter().rev().find(|b| b.end.is_some()).cloned();
         app.terminal_blocks(id, blocks, false);
+        // 代替辅助进程回答认报错要的输出。
+        if let Some(block) = last {
+            app.answer_run_output(term, &block);
+        }
     }
 }
 
@@ -282,6 +287,89 @@ fn f8_walks_the_errors_of_the_last_failed_command() {
     app.focus = Focus::Terminal;
     assert!(!app.terminal_error_key(false));
     assert!(app.terminal.errors.is_none());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 失败的 `cargo build` 指向打开的文件：语言服务器关闭时该处成为诊断（行、说明、级别、来源）并
+/// 显示在编辑区，文档不因此带有语言服务器的状态。同一标签中下一条命令成功后诊断清除。
+#[test]
+fn a_failed_command_marks_its_errors_in_the_open_file() {
+    /// 送入输出，把这一帧和命令块交给标签。
+    fn step(app: &mut App, term: &mut winc_pty::Terminal, bytes: &str) {
+        term.feed(bytes.as_bytes());
+        let frame = term.take_frame().unwrap();
+        app.terminal.tab_mut().unwrap().apply(frame);
+        sync_blocks(app, term);
+    }
+    let start = |cmd: &str| {
+        let full = command(cmd, &[], 0);
+        full.strip_suffix("\x1b]133;D;0\x07").unwrap().to_owned()
+    };
+    let dir = sample_folder("terminal-run-diagnostics");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    app.config.terminal_mark_errors = Some(true);
+    assert!(!app.lsp_enabled());
+    let mut term = show_terminal(&mut app, &format!("{}{}", cwd(&dir), start("cargo build")));
+    sync_blocks(&mut app, &mut term);
+    let failed = "error[E0425]: cannot find value `x` in this scope\r\n  --> src/main.rs:2:5\r\n";
+    step(&mut app, &mut term, &format!("{failed}\x1b]133;D;101\x07"));
+
+    let doc = app.editor.active().unwrap();
+    let found: Vec<_> = (doc.diagnostics(0..3))
+        .map(|(range, item)| (range, item.clone()))
+        .collect();
+    assert_eq!(found.len(), 1);
+    let (range, item) = &found[0];
+    let line = doc.text().line_start(1);
+    assert_eq!(*range, line + 4..line + 11);
+    assert_eq!(item.message, "cannot find value `x` in this scope");
+    assert_eq!(item.severity, Some(winc_lsp::Severity::Error));
+    assert_eq!(item.source.as_deref(), Some("cargo"));
+    assert!(!doc.lsp_attached());
+    paint(&mut app);
+    assert!(app.hits.lsp_diagnostics.iter().any(|hit| hit.line == 1));
+
+    // 其他命令成功不影响，同一条命令成功才清除。
+    step(&mut app, &mut term, &start("git diff"));
+    step(&mut app, &mut term, "ok\r\n\x1b]133;D;0\x07");
+    assert!(app.editor.active().unwrap().has_diagnostics());
+    step(&mut app, &mut term, &start("cargo build"));
+    step(&mut app, &mut term, "Finished\r\n\x1b]133;D;0\x07");
+    assert!(!app.editor.active().unwrap().has_diagnostics());
+
+    // 之后打开的文件同样标出；命令结束后改过的文件不再标。
+    app.close_tab(app.editor.active.unwrap());
+    step(&mut app, &mut term, &start("cargo build"));
+    step(&mut app, &mut term, &format!("{failed}\x1b]133;D;101\x07"));
+    let file = dir.join("src/main.rs");
+    app.open_path(&file);
+    assert!(app.editor.active().unwrap().has_diagnostics());
+    app.close_tab(app.editor.active.unwrap());
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{text}\n")).unwrap();
+    app.open_path(&file);
+    assert!(!app.editor.active().unwrap().has_diagnostics());
+
+    // 命令改写了打开的文件、编辑器还没重读时，重读后补标。
+    std::fs::write(&file, format!("\n{text}")).unwrap();
+    step(&mut app, &mut term, &start("cargo build"));
+    step(&mut app, &mut term, &format!("{failed}\x1b]133;D;101\x07"));
+    assert!(!app.editor.active().unwrap().has_diagnostics());
+    app.sync_documents(|_| true);
+    assert!(app.editor.active().unwrap().has_diagnostics());
+
+    // 中断不算结果；另一个标签报出同样的错误时不重复标出；关闭终端时清除。
+    step(&mut app, &mut term, &start("cargo build"));
+    step(&mut app, &mut term, "^C\r\n\x1b]133;D;130\x07");
+    assert!(app.editor.active().unwrap().has_diagnostics());
+    let screen = format!("{}{}", cwd(&dir), start("cargo test"));
+    let mut other = add_tab(&mut app, "zsh", &screen);
+    sync_blocks(&mut app, &mut other);
+    step(&mut app, &mut other, &format!("{failed}\x1b]133;D;101\x07"));
+    assert_eq!(app.editor.active().unwrap().diagnostics(0..9).count(), 1);
+    app.stop_terminal();
+    assert!(!app.editor.active().unwrap().has_diagnostics());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -14,10 +14,11 @@ use super::*;
 /// 给正在索引的服务器留出应答时间，同时限制等待回退操作的时长。
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 重命名与执行命令的时限（秒，30）。
+/// 重命名、执行命令与拉取诊断的时限（秒，30）。
 ///
-/// 两者要遍历整个工作区，耗时随项目规模增长，大型项目常需数秒；等待期间文档只读，用户可按
-/// `Esc` 随时取消，因此取较长的上限，只防止服务器无应答时一直等待。
+/// 重命名与执行命令要遍历整个工作区，拉取诊断要检查文件及其依赖，耗时随项目规模增长，大型
+/// 项目常需数秒。重命名等待期间文档只读，用户可按 `Esc` 随时取消，因此取较长的上限，只防止
+/// 服务器无应答时一直等待。
 pub(super) const WORKSPACE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 待处理请求的键。同一类别的新查询替换旧查询。
@@ -106,7 +107,9 @@ pub(super) enum Feature {
     InlayHints(std::ops::Range<usize>),
     /// 补充一条内联提示的说明和位置。
     ResolveInlay(crate::app::hits::InlaySpot),
-    /// 查找定义或引用，失败时执行文本查找。
+    /// 以服务器拉取的诊断替换它在文档中的诊断。各服务器、各文档的请求互不替换。
+    PullDiagnostics,
+    /// 查找定义、实现或引用，定义和引用失败时执行文本查找。
     Navigate {
         /// 查询的目的。
         goal: super::navigation::Goal,
@@ -124,7 +127,7 @@ impl Feature {
             Self::Hover => Lane::Hover,
             Self::Signature => Lane::Signature,
             Self::Completion => Lane::Completion,
-            Self::ResolveCompletion(_) => return None,
+            Self::ResolveCompletion(_) | Self::PullDiagnostics => return None,
             Self::CompletionDoc { .. } => Lane::CompletionDoc,
             Self::Actions => Lane::Actions,
             Self::CardActions(_) => Lane::CardActions,
@@ -138,6 +141,15 @@ impl Feature {
             Self::ResolveInlay(_) => Lane::ResolveInlay,
         };
         Some(lane)
+    }
+
+    /// 被服务器以 `ContentModified` 拒绝时是否重新发出：出错会让结果落到文本查找或空白的查询。
+    /// 语义标记和拉取诊断有各自的重试。
+    fn retries_content_modified(&self) -> bool {
+        matches!(
+            self,
+            Self::Hover | Self::Signature | Self::Navigate { .. } | Self::Symbols
+        )
     }
 
     /// 返回未指定服务器时请求的分派方式。
@@ -191,6 +203,11 @@ pub(super) struct Group {
     order: Vec<ServerKey>,
 }
 
+/// 服务器因文本刚修改（`ContentModified`）拒绝了请求时，同一个请求最多再发的次数。
+///
+/// 服务器加载项目或分析刚结束时，头几个请求常被拒绝；重新发出的请求通常立即得到结果。
+const CONTENT_RETRIES: u8 = 2;
+
 /// 一次待处理的查询及其对应的编辑器状态。
 pub(super) struct Pending {
     /// 服务器分配空间内的请求编号。
@@ -209,6 +226,10 @@ pub(super) struct Pending {
     pub(super) group: Option<u64>,
     /// 结果为空或出错时改问的服务器（按顺序）及构造请求的方式；不改问时为 `None`。
     retry: Option<(Vec<ServerKey>, Make)>,
+    /// 构造请求的方式，被服务器以 `ContentModified` 拒绝时据此重新发出。
+    make: Make,
+    /// 这是同一个请求第几次发出，首次为 0。
+    attempt: u8,
 }
 
 impl App {
@@ -230,6 +251,7 @@ impl App {
     pub(super) fn forget_lsp_features(&mut self, id: DocumentId) {
         self.forget_semantic(id);
         self.forget_lsp_inlays(id);
+        self.forget_lsp_pulls(id);
         self.forget_symbols(id);
         if self.editor.active().is_some_and(|doc| doc.id == id) || self.lsp.active == Some(id) {
             self.lsp.hover = Default::default();
@@ -278,6 +300,7 @@ impl App {
         let h = (inlays && self.lsp_inlays_enabled())
             .then(|| self.lsp_inlay_tick(now))
             .flatten();
+        let i = self.lsp_pull_tick(now);
         a.into_iter()
             .chain(b)
             .chain(c)
@@ -286,6 +309,7 @@ impl App {
             .chain(f)
             .chain(g)
             .chain(h)
+            .chain(i)
             .min()
     }
 
@@ -345,7 +369,7 @@ impl App {
     ) -> bool {
         let keys = self.lsp.keys(id).cloned().collect();
         let mode = feature.mode();
-        self.send_lsp(id, keys, mode, feature, Rc::new(make))
+        self.send_lsp(id, keys, mode, feature, Rc::new(make), 0)
     }
 
     /// 只向服务器 `key` 发出文档 `id` 的请求，例如补充该服务器给出的候选或操作。
@@ -357,10 +381,11 @@ impl App {
         make: impl Fn(&Document, &Capabilities) -> Option<Request> + 'static,
     ) -> bool {
         let mode = Mode::One { retry: false };
-        self.send_lsp(id, vec![key], mode, feature, Rc::new(make))
+        self.send_lsp(id, vec![key], mode, feature, Rc::new(make), 0)
     }
 
-    /// 按 `mode` 把请求交给 `keys` 中的服务器，返回是否至少发出一个。
+    /// 按 `mode` 把请求交给 `keys` 中的服务器，返回是否至少发出一个。`attempt` 是这个请求第几次
+    /// 发出（见 [`CONTENT_RETRIES`]）。
     ///
     /// 临时修改不发给服务器：处于临时编辑中的文档只发出确认重命名的请求，且不同步修改，服务器的
     /// 文本仍是开始重命名之前的内容。
@@ -371,6 +396,7 @@ impl App {
         mode: Mode,
         feature: Feature,
         make: Make,
+        attempt: u8,
     ) -> bool {
         let owner = self.lsp_owner();
         let hub = self.lsp_hub();
@@ -452,6 +478,8 @@ impl App {
                 feature: feature.clone(),
                 group,
                 retry,
+                make: Rc::clone(&make),
+                attempt,
             };
             if let Some(session) = self.lsp.sessions.get_mut(&keys[index]) {
                 session
@@ -492,6 +520,9 @@ impl App {
             }
             return;
         }
+        if self.resend_content_modified(&key, &pending, &result) {
+            return;
+        }
         if let Some((rest, make)) = &pending.retry
             && unanswered(&result)
             && (self.editor.document(pending.doc))
@@ -499,7 +530,7 @@ impl App {
         {
             let mode = Mode::One { retry: true };
             let feature = pending.feature.clone();
-            if self.send_lsp(pending.doc, rest.clone(), mode, feature, Rc::clone(make)) {
+            if self.send_lsp(pending.doc, rest.clone(), mode, feature, Rc::clone(make), 0) {
                 return;
             }
         }
@@ -510,6 +541,42 @@ impl App {
             result,
         };
         self.lsp_response(pending, part);
+    }
+
+    /// 服务器 `key` 因文本刚修改拒绝了 `pending` 时，在文档和光标都没有变化的前提下向它重新发出
+    /// 同一个请求，返回是否已重发。按当前文档重新构造请求，不沿用旧位置；用尽 [`CONTENT_RETRIES`]
+    /// 次后按失败处理（改问其他服务器或文本查找）。
+    fn resend_content_modified(
+        &mut self,
+        key: &ServerKey,
+        pending: &Pending,
+        result: &Result<Response, RequestError>,
+    ) -> bool {
+        let Err(RequestError::Server(error)) = result else {
+            return false;
+        };
+        let unchanged = (self.editor.document(pending.doc)).is_some_and(|doc| {
+            (doc.revision, doc.selection) == (pending.revision, pending.selection)
+        });
+        if error.code != winc_lsp::CONTENT_MODIFIED
+            || pending.attempt >= CONTENT_RETRIES
+            || !pending.feature.retries_content_modified()
+            || !unchanged
+        {
+            return false;
+        }
+        // 之后还要改问的服务器仍排在后面。
+        let mut keys = vec![key.clone()];
+        let mode = match &pending.retry {
+            Some((rest, _)) => {
+                keys.extend(rest.iter().cloned());
+                Mode::One { retry: true }
+            }
+            None => Mode::One { retry: false },
+        };
+        let feature = pending.feature.clone();
+        let make = Rc::clone(&pending.make);
+        self.send_lsp(pending.doc, keys, mode, feature, make, pending.attempt + 1)
     }
 
     /// 处理合并组的全部应答：`parts` 按服务器在文档中的顺序排列，`pending` 是最后一份的请求。
@@ -564,6 +631,10 @@ impl App {
                 {
                     self.lsp_inlay_resolved(spot, *hint);
                 }
+                return;
+            }
+            Feature::PullDiagnostics => {
+                self.lsp_pulled(&key, wake, &pending, result);
                 return;
             }
             Feature::Symbols => {
@@ -678,6 +749,7 @@ impl App {
             | Feature::Highlights { .. }
             | Feature::InlayHints(_)
             | Feature::ResolveInlay(_)
+            | Feature::PullDiagnostics
             | Feature::Rename => unreachable!(),
             Feature::PrepareRename => {
                 let target = match result {
@@ -755,7 +827,11 @@ fn unanswered(result: &Result<Response, RequestError>) -> bool {
         Err(RequestError::Timeout) => false,
         Err(_) => true,
         Ok(Response::Hover(hover)) => hover.is_none(),
-        Ok(Response::Definition(places) | Response::References(places)) => places.is_empty(),
+        Ok(
+            Response::Definition(places)
+            | Response::Implementation(places)
+            | Response::References(places),
+        ) => places.is_empty(),
         Ok(Response::Interactive(InteractiveResponse::Signature(signature))) => signature.is_none(),
         Ok(Response::Interactive(InteractiveResponse::Symbols(symbols))) => symbols.is_empty(),
         Ok(_) => false,

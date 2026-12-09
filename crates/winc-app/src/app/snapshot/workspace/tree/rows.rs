@@ -12,8 +12,7 @@ fn new_entry_row_follows_the_selection_and_reports_errors() {
     let src = row_of(&app, "src");
     app.editor.workspace.as_mut().unwrap().selected = Some(src);
     app.run_tree_tool(TreeTool::NewFile);
-    let entry = app.panels.name_input.as_ref().unwrap();
-    assert_eq!((entry.index, entry.depth), (src + 1, 1));
+    assert_eq!(app.name_input_row(), Some((src + 1, 1)));
     assert_eq!(
         app.name_input_rect().unwrap().y,
         app.layout.tree.y + (src as f32 + 1.0) * TREE_ROW
@@ -45,7 +44,10 @@ fn new_entry_row_follows_the_selection_and_reports_errors() {
     assert!(!app.editor.workspace.as_ref().unwrap().rows()[target].expanded);
     app.run_tree_tool(TreeTool::NewFolder);
     assert!(app.editor.workspace.as_ref().unwrap().rows()[target].expanded);
-    assert_eq!(app.panels.name_input.as_ref().unwrap().index, target + 1);
+    assert_eq!(
+        app.name_input_row().map(|(index, _)| index),
+        Some(target + 1)
+    );
 
     // 名称已存在：输入行保留，原因显示在右侧，磁盘上不做修改。
     app.edit_field(|f| f.insert("main.rs"));
@@ -387,6 +389,8 @@ fn the_file_details_setting_shows_size_and_time_on_hover() {
 
     app.settings_toggle(Setting::TreeDetails);
     assert_eq!(app.config.tree_show_details, Some(true));
+    // 文件树的行要计时，提示才会弹出。
+    assert!(crate::app::Hover::TreeRow(file).has_tooltip());
     let tip = app.tree_details_of(file).unwrap();
     assert!(
         tip.starts_with("3 B · ") && tip.ends_with(char::is_numeric),

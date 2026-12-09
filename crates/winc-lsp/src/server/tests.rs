@@ -24,7 +24,12 @@ fn defaults_preserve_python_priority_and_share_language_servers() {
     assert_eq!(auto, &names("python")[..4]);
     assert_eq!(names("c"), ["clangd"]);
     assert_eq!(names("cpp"), names("c"));
-    assert_eq!(names("javascript"), ["typescript-language-server"]);
+    assert_eq!(
+        names("javascript"),
+        ["typescript-language-server", "tsc", "oxlint"]
+    );
+    let auto: Vec<_> = auto_servers("javascript").map(|s| s.name).collect();
+    assert_eq!(auto, ["typescript-language-server"]);
     assert_eq!(names("typescript"), names("javascript"));
     assert_eq!(names("tsx"), names("typescript"));
     assert_eq!(language_id("tsx", Path::new("a.tsx")), "typescriptreact");

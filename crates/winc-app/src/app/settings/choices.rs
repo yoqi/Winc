@@ -140,6 +140,13 @@ impl App {
         self.request_redraw();
     }
 
+    /// 设置启动且无可恢复的内容时打开的页面。
+    pub(in crate::app) fn set_startup_view(&mut self, choice: winc_config::StartupView) {
+        self.config.startup_view = Some(choice);
+        self.save_config();
+        self.request_redraw();
+    }
+
     /// 设置拉取、同步时合并还是变基。
     pub(in crate::app) fn set_pull_mode(&mut self, choice: winc_config::PullMode) {
         self.config.git_pull = Some(choice);

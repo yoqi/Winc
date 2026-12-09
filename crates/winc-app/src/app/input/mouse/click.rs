@@ -25,7 +25,10 @@ impl App {
         if self.lsp_renaming() {
             self.lsp_rename_mouse_down(button, (x, y));
             if self.lsp_renaming()
-                && matches!(self.target_at(x, y), Target::LspFix | Target::LspTip(_))
+                && matches!(
+                    self.target_at(x, y),
+                    Target::LspCopy | Target::LspFix | Target::LspTip(_)
+                )
             {
                 return;
             }
@@ -40,14 +43,26 @@ impl App {
                 }
                 return;
             }
-            Target::LspFix => return,
+            Target::LspCopy if button == MouseButton::Left => {
+                if let Some(card) = self.hits.lsp_diagnostic_card {
+                    self.copy_lsp_diagnostics(card.slot);
+                }
+                return;
+            }
+            Target::LspFix | Target::LspCopy => return,
             Target::LspTip(index) => {
                 self.lsp_tip_mouse_down(index, button);
                 return;
             }
+            Target::BlameOpen(line) if button == MouseButton::Left => {
+                self.dismiss_hover_card();
+                self.click_blame(line);
+                return;
+            }
+            Target::BlameCard | Target::BlameOpen(_) => return,
             _ => self.clear_lsp_tip_selection(),
         }
-        self.dismiss_lsp_tooltip();
+        self.dismiss_hover_card();
         self.dismiss_lsp_hover();
         self.scroll.keyed = false;
         // 选择面板的动画期间高度还在变，而点击按最终的布局：先取消动画，使显示直接到位。
@@ -95,9 +110,19 @@ impl App {
             return;
         }
 
-        // 「未提交的更改」中点在某一段的差异上：交给那一段，按差异标签处理。
-        if self.combined_takes_pointer(x, y) && self.combined_mouse_down(button) {
-            return;
+        // 「未提交的更改」中点在某一段的差异上：中键、侧键先按快捷键查找，命令作用于整个标签
+        // （如跨文件跳到上一处、下一处更改），同按键。侧键没有别的用途，其余交给那一段，按差异
+        // 标签处理。
+        if self.combined_takes_pointer(x, y) {
+            if self.combined_active()
+                && (self.mouse_shortcut(button, x, y)
+                    || matches!(button, MouseButton::Back | MouseButton::Forward))
+            {
+                return;
+            }
+            if self.combined_mouse_down(button) {
+                return;
+            }
         }
 
         // 点在前台以外的窗格里：先把它换到前台，这次按下按它的位置处理。
@@ -285,7 +310,10 @@ impl App {
             Target::Blocked
             | Target::Notice(_)
             | Target::LspFix
+            | Target::LspCopy
             | Target::LspTip(_)
+            | Target::BlameCard
+            | Target::BlameOpen(_)
             | Target::None => {}
             Target::NoticeButton(id) => self.run_notice_action(id),
             Target::NoticeClose(id) => self.close_notice(id),
@@ -330,10 +358,11 @@ impl App {
             }
             // 从看到的宽度开始拖：记下的宽度可能比这个窗口放得下的大，否则开头一段拖了没有反应。
             Target::Splitter => {
-                let most = (self.layout.window.w - 320.0).max(crate::theme::MIN_PANEL_WIDTH);
+                let least = self.min_panel_width();
+                let most = (self.layout.window.w - 320.0).max(least);
                 self.pointer.drag = Drag::Splitter {
                     start_x: x,
-                    start_width: self.panels.sidebar.width.min(most),
+                    start_width: self.panels.sidebar.width.clamp(least, most),
                 };
             }
             Target::TreeTool(tool) => self.run_tree_tool(tool),
@@ -448,6 +477,16 @@ impl App {
                     };
                 }
             }
+            // 拉取之后列表重新排序，同一处可能换成别的分支行或按钮：连击只执行第一下，其后的按下
+            // 算第三击，不签出也不拉取指针下的分支。
+            Target::Log(target @ crate::app::git::log::LogTarget::PullBranch(_)) => {
+                if self.click_count(x, y) == 1 {
+                    self.press_log(target);
+                }
+                if let Some(click) = &mut self.pointer.last_click {
+                    click.count = 2;
+                }
+            }
             // 分支面板里的分支：单击筛选，双击签出（第一次点击已经按它筛选了），
             // 再连续点击不做别的。
             Target::Log(target @ crate::app::git::log::LogTarget::BranchRow(i)) => {
@@ -464,7 +503,8 @@ impl App {
                 if let (
                     2,
                     crate::app::git::log::LogTarget::Row(row)
-                    | crate::app::git::log::LogTarget::Avatar(row),
+                    | crate::app::git::log::LogTarget::Avatar(row)
+                    | crate::app::git::log::LogTarget::Refs(row),
                 ) = (count, target)
                 {
                     self.open_log_row_first_file(row);
@@ -486,7 +526,9 @@ impl App {
                 self.focus = Focus::Editor;
                 self.show_whole_line(line);
             }
-            Target::Blame(line) | Target::InlineBlame(line) => self.click_blame(line),
+            Target::Blame(line) => self.click_blame(line),
+            // 行尾标注只在按住主修饰键时查看提交，普通点击与点行尾空白相同。
+            Target::InlineBlame(line) if self.command_held() => self.click_blame(line),
             Target::ChangeMark(_) => {
                 self.click_change_mark(x, y);
             }
@@ -502,7 +544,7 @@ impl App {
                     self.pointer.drag = Drag::LogText;
                 }
             }
-            Target::Editor => self.click_editor(x, y),
+            Target::Editor | Target::InlineBlame(_) => self.click_editor(x, y),
             Target::Picture => self.click_picture(x, y),
             Target::Table => {
                 self.focus = Focus::Editor;
@@ -597,6 +639,11 @@ impl App {
             Target::TerminalGroupSplit(index) => {
                 self.pointer.drag = Drag::TerminalGroupSplit { index };
             }
+            // 双击竖向终端列表的左边缘恢复默认宽度，单击按住开始拖动。
+            Target::TerminalListEdge(_) if self.click_count(x, y) >= 2 => {
+                self.reset_terminal_list_width();
+            }
+            Target::TerminalListEdge(group) => self.press_terminal_list_edge(group, x),
             Target::TerminalSplit(index) if self.click_count(x, y) >= 2 => {
                 self.reset_terminal_split(index);
             }
@@ -666,8 +713,8 @@ impl App {
 
     /// 点在查找条上：点按钮时焦点留在原来的输入框里；点在第二行时编辑替换文字。
     fn click_search(&mut self, x: f32, y: f32) {
-        let search = self.layout.search;
-        match SearchParts::new(search).button_at(x, y) {
+        let parts = self.layout.search_parts();
+        match parts.button_at(x, y) {
             Some(button) => {
                 if !matches!(self.focus, Focus::Search | Focus::Replace) {
                     self.focus = Focus::Search;
@@ -675,7 +722,7 @@ impl App {
                 self.press_search_button(button);
             }
             None => {
-                self.focus = if y >= search.y + BAR_HEIGHT {
+                self.focus = if parts.replace_field.h > 0.0 && y >= parts.replace_field.y {
                     Focus::Replace
                 } else {
                     Focus::Search

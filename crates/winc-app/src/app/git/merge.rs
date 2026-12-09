@@ -414,6 +414,9 @@ impl App {
     /// 按编辑区的宽度在三栏审阅与两栏差异之间切换：放得下三栏时从标签上取下两栏差异，放不下
     /// 时交还，不会只剩下合并结果。
     pub(in crate::app) fn fit_merge_review(&mut self) {
+        if self.editor_covered() {
+            return;
+        }
         let fits = self.layout.editor.w >= PANES_WIDTH;
         let active = self.editor.active().map(|d| d.id);
         let Some(panes) = (self.git.merge.panes.as_mut())
@@ -534,6 +537,10 @@ impl App {
     /// 修改不可见的冲突标记，因此光标进入时立即展开。不再显示两侧时展开已折叠的冲突。
     pub(crate) fn sync_merge_panes(&mut self) {
         self.drop_finished_merge_panes();
+        // 被遮住时放不下三栏是暂时的，不因此展开折叠的冲突。
+        if self.editor_covered() {
+            return;
+        }
         if !self.merge_panes_placed() {
             self.unfold_merge_conflicts();
             return;

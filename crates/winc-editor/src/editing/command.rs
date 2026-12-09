@@ -10,9 +10,10 @@ use winc_core::edit::{self, EditKind, EditOptions, Transaction};
 use winc_core::text::Aligned;
 use winc_core::transform::{self, Case, JsonLayout};
 use winc_core::{Lines, Restored, Selection, movement};
-use winc_syntax::{Highlighter, Language, LineState};
+use winc_syntax::{Highlighter, Language};
 
 use crate::Document;
+use crate::document::Measured;
 use crate::editing::folding::Tracked;
 
 /// 编辑命令推算行首状态时最多推算的行数：超出时，查找内嵌代码的语言按整个文件的语言，判断
@@ -78,6 +79,16 @@ pub enum Command {
         /// 是否扩展选区（按住 Shift）。
         extend: bool,
     },
+    /// 光标移到上一个段落边界：空行或只含空白的行的行首，没有时移到文档开头。
+    ParagraphUp {
+        /// 是否扩展选区（按住 Shift）。
+        extend: bool,
+    },
+    /// 光标移到下一个段落边界：空行或只含空白的行的行首，没有时移到文档末尾。
+    ParagraphDown {
+        /// 是否扩展选区（按住 Shift）。
+        extend: bool,
+    },
     /// 光标移到文档开头。
     DocStart {
         /// 是否扩展选区（按住 Shift）。
@@ -120,6 +131,8 @@ pub enum Command {
     Outdent,
     /// 切换行注释：全部已注释时取消注释，否则加上注释前缀。
     ToggleComment,
+    /// 切换块注释：选区已包在块注释中时去掉注释符，否则用块注释包住选区。
+    ToggleBlockComment,
     /// 删除当前行（或选区覆盖的行），包括换行符。
     DeleteLine,
     /// 选中的行与上一行（`down` 为真时为下一行）交换位置（`⌥↑`、`⌥↓`）。
@@ -204,6 +217,8 @@ impl Command {
                 | Command::LineEnd { .. }
                 | Command::WholeLineStart { .. }
                 | Command::WholeLineEnd { .. }
+                | Command::ParagraphUp { .. }
+                | Command::ParagraphDown { .. }
                 | Command::DocStart { .. }
                 | Command::DocEnd { .. }
                 | Command::SelectAll
@@ -297,6 +312,10 @@ impl Document {
 
         match command {
             Command::Undo | Command::Redo => {
+                let undo = command == Command::Undo;
+                let (back, forward) = self.history.upcoming();
+                let next = if undo { back } else { forward };
+                let measured = next.and_then(|t| self.measure_change(&t.changes, undo));
                 let mut text = Tracked {
                     text: &mut self.text,
                     folds: &mut self.folds,
@@ -305,8 +324,10 @@ impl Document {
                     marks: &mut self.marks,
                     parked: &mut self.parked,
                     lsp: &mut self.lsp,
+                    inlays: &mut self.inlays,
+                    run: &mut self.run,
                 };
-                let result = if command == Command::Undo {
+                let result = if undo {
                     self.history.undo(&mut text)
                 } else {
                     self.history.redo(&mut text)
@@ -315,7 +336,7 @@ impl Document {
                 if let Some(version) = result.as_ref().and_then(|r| r.replaced) {
                     self.swap_replaced(version);
                 }
-                self.restore(result);
+                self.restore(result, measured);
             }
             command if command.is_edit() => {
                 if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs) {
@@ -324,12 +345,14 @@ impl Document {
             }
             command => {
                 let before = self.selection.head;
-                // 左右移动、移到文件末尾时跳过折叠隐藏的行；跳到配对括号、全选不跳过，
-                // 目标在哪里就展开到哪里。
+                // 左右移动、按段落移动、移到文件末尾时跳过折叠隐藏的行。跳到配对括号、全选
+                // 不跳过，目标在哪里就展开到哪里。
                 let steps = matches!(
                     command,
                     Command::MoveLeft { .. }
                         | Command::MoveRight { .. }
+                        | Command::ParagraphUp { .. }
+                        | Command::ParagraphDown { .. }
                         | Command::DocEnd { extend: false }
                 );
                 self.selection = self.moved(command);
@@ -364,10 +387,8 @@ impl Document {
                     tab_width,
                 },
             ),
-            // 内联提示的宽度因行而异，按各行自己的显示列换算。
-            None if self.lsp.as_ref().is_some_and(|lsp| !lsp.inlays.is_empty()) => {
-                self.inlay_vertical(delta, tab_width)
-            }
+            // 内联提示和色块的宽度因行而异，按各行自己的显示列换算。
+            None if !self.inlays.is_empty() => self.inlay_vertical(delta, tab_width),
             None => movement::vertical(
                 &self.text,
                 self.selection.head,
@@ -398,7 +419,7 @@ impl Document {
     }
 
     /// 应用撤销或重做的结果：刷新受影响的缓存，把选区夹取到文档范围内，并恢复多光标。
-    fn restore(&mut self, result: Option<Restored>) {
+    fn restore(&mut self, result: Option<Restored>, measured: Option<Measured>) {
         if let Some(Restored {
             selection,
             extra,
@@ -406,7 +427,7 @@ impl Document {
             ..
         }) = result
         {
-            self.after_change(first);
+            self.changed(first, measured);
             self.redetect_line_ending();
             self.selection = selection.clamped(self.text.end_pos());
             self.restore_extra(extra);
@@ -462,6 +483,14 @@ impl Document {
             Command::WholeLineEnd { extend } => {
                 sel.moved_to(text.line_end(text.line_of(sel.head)), extend)
             }
+            Command::ParagraphUp { extend } | Command::ParagraphDown { extend } => {
+                let forward = matches!(command, Command::ParagraphDown { .. });
+                let hidden = |line| self.folds.hidden_span(line);
+                sel.moved_to(
+                    movement::paragraph_edge(text, sel.head, forward, hidden),
+                    extend,
+                )
+            }
             Command::DocStart { extend } => sel.moved_to(0, extend),
             Command::DocEnd { extend } => sel.moved_to(text.end_pos(), extend),
             Command::SelectAll => Selection::new(0, text.end_pos()),
@@ -470,43 +499,6 @@ impl Document {
             }
             _ => sel,
         }
-    }
-
-    /// 返回切换注释时处理的选区和注释所用的语言（选区第一行所在那段代码的语言）。
-    ///
-    /// Astro frontmatter 两端的 `---` 分隔行不参与：选区从开头的分隔行开始时从下一行算起，从
-    /// frontmatter 中开始时到结束的分隔行之前为止。分隔行注释后 frontmatter 不再闭合，之后的
-    /// 模板会被当作 TypeScript。选区只含分隔行时选区为 `None`。
-    fn comment_scope(&self, sel: Selection) -> (Option<Selection>, &'static Language) {
-        let text = &self.text;
-        let language = self.highlighter.language();
-        let state = |line| self.highlighter.peek_state(text, line, STATE_SCAN);
-        let (mut first, mut last) = edit::selected_lines(text, sel);
-        let mut start = state(first);
-        if start == Some(LineState::Start) && is_fence(text, first) {
-            first += 1;
-            start = state(first);
-        }
-        let code = start
-            .and_then(LineState::embedded_language)
-            .unwrap_or(language);
-        if start.is_some_and(LineState::in_frontmatter) {
-            let closes = |line| {
-                is_fence(text, line)
-                    && state(line).is_some_and(|s| s.in_frontmatter() && !s.is_quoted())
-            };
-            if let Some(close) = (first..=last).find(|&line| closes(line)) {
-                last = close.saturating_sub(1);
-            }
-        }
-        let target = if first > last || first >= text.line_count() {
-            None
-        } else if (first, last) == edit::selected_lines(text, sel) {
-            Some(sel)
-        } else {
-            Some(Selection::new(text.line_start(first), text.line_end(last)))
-        };
-        (target, code)
     }
 
     /// 把编辑类命令转换为事务；命令没有产生修改时返回 `None`。
@@ -529,7 +521,14 @@ impl Document {
                 auto_pairs,
             ));
         }
-        let (comment_target, code) = self.comment_scope(sel);
+        let (comment_target, code) = match command {
+            Command::ToggleComment
+            | Command::ToggleBlockComment
+            | Command::Newline
+            | Command::LineBreakInsert
+            | Command::OpenLine { .. } => self.highlighter.comment_scope(text, sel, STATE_SCAN),
+            _ => (Some(sel), language),
+        };
         let options = EditOptions {
             tab_width,
             indent_unit: self.indent().unit(),
@@ -571,6 +570,9 @@ impl Document {
                 }
                 Some(transaction)
             }
+            Command::ToggleBlockComment => {
+                edit::toggle_selection_block_comment(text, sel, options.block_comment)
+            }
             Command::DeleteLine => edit::delete_lines(text, sel),
             &Command::MoveLines { down } => edit::move_lines(text, sel, down),
             &Command::CopyLines { down } => Some(edit::copy_lines(text, sel, down, &options)),
@@ -602,13 +604,6 @@ impl Document {
             _ => None,
         }
     }
-}
-
-/// 第 `line` 行是否是 frontmatter 的分隔行：只含 `---`，后面可以有空白。
-fn is_fence(text: &impl Lines, line: usize) -> bool {
-    text.substring(text.line_start(line), text.line_end(line))
-        .trim_end()
-        == "---"
 }
 
 /// 把外部文本中的换行统一为 `line_ending`；一致时直接借用原文。

@@ -1,4 +1,4 @@
-//! 从文件树打开仓库日志的跨平台测试。
+//! 从文件树打开仓库日志、与分支比较的跨平台测试。
 
 use std::process::Command as GitCommand;
 
@@ -98,6 +98,36 @@ fn repository_log_uses_the_selected_tree_root() {
         assert_eq!(log.query.branches, ["main"]);
         assert_eq!(log.commits[0].subject, "backend");
     }
+
+    // 另一个仓库的根目录上「与分支比较」：选择器列出该仓库的分支，比较显示在它的日志中。
+    let compare = MenuCommand::CompareWithBranch;
+    let branch = GitCommand::new("git")
+        .arg("-C")
+        .arg(&frontend)
+        .args(["branch", "base"])
+        .output()
+        .unwrap();
+    assert!(branch.status.success(), "{branch:?}");
+    let mut app = app_with(&dir, false);
+    app.settings_toggle(Setting::GitModule);
+    app.git_set_root(Some(backend.clone()));
+    app.git_show_log();
+    paint(&mut app);
+    let row = app.editor.workspace.as_ref().unwrap().row_of(&frontend);
+    let position = tree_row_center(&app, row.unwrap());
+    right_click(&mut app, position);
+    assert!(menu_commands(&app).contains(&(compare, true)));
+    app.run_menu_command(compare);
+    app.edit_field(|f| f.insert("base"));
+    app.picker_accept();
+    app.poll_log();
+    assert_eq!(app.active_log_root(), Some(frontend.as_path()));
+    let sides = app.log_view().unwrap().compare.as_ref();
+    let sides = sides.and_then(|c| c.branches.as_ref()).unwrap();
+    assert_eq!(
+        (sides.current.as_str(), sides.label.as_str()),
+        ("main", "base")
+    );
 
     // 分支尚在首次读取时，对当前仓库打开日志要等待分支，首次重绘不会提前加载全部分支。
     let mut app = app_with(&dir, false);

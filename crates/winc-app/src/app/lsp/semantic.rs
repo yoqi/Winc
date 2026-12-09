@@ -86,7 +86,8 @@ impl DocumentTokens {
             })
     }
 
-    /// 返回 `cache` 的版本之后文档经过的修改。无法换算为一处连续修改时返回 `None`。
+    /// 返回 `cache` 的版本之后文档经过的修改，多处修改取覆盖各处的范围；改动日志不足以换算时
+    /// 返回 `None`。
     fn shift(&self, cache: &Cache, doc: &Document) -> Option<Shift> {
         let key = (cache.revision, doc.revision);
         if let Some((seen, shift)) = self.shift.get()
@@ -95,7 +96,7 @@ impl DocumentTokens {
             return shift;
         }
         let shift = doc
-            .byte_edit_since(cache.revision)
+            .byte_span_since(cache.revision)
             .and_then(|edit| Shift::new(doc.text().rope()?, &edit, cache.lines));
         self.shift.set(Some((key, shift)));
         shift
@@ -599,13 +600,15 @@ fn decode(
     })
 }
 
-/// 将服务器的标准标记类别映射到现有主题槽位。
+/// 将服务器的标记类别映射到现有主题槽位，包括标准类别和常用扩展类别中含义明确的几种。
+///
+/// 类型别名、联合、概念和内置类型按类型着色。其余扩展类别没有对应的槽位，保留词法着色：
+/// `bracket` 与词法着色中的其他括号一致，`label`、`unknown` 没有固定的含义。
 fn token_kind(name: &str) -> Option<TokenKind> {
     use TokenKind as K;
     Some(match name {
-        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
-            K::Type
-        }
+        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter"
+        | "typeAlias" | "typedef" | "union" | "concept" | "builtinType" => K::Type,
         "parameter" | "variable" => K::Variable,
         "property" | "event" => K::Property,
         "enumMember" => K::Builtin,

@@ -166,14 +166,23 @@ fn alt_click_adds_cursors_and_shift_alt_drag_selects_a_column() {
     app.pointer.modifiers = ModifiersState::empty();
     assert_eq!(carets(&app), [caret((4, 30)), caret((6, 0))]);
 
-    // 中键拖动同样框选一列；框超出行尾时，选区止于行尾。
-    let (x, y) = point(&app, 1, 4);
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(MouseButton::Middle);
-    let (x, y) = point(&app, 2, 40);
-    app.on_mouse_move(x, y);
-    app.on_mouse_up(MouseButton::Middle);
-    assert_eq!(carets(&app), [((1, 4), (1, 15)), ((2, 4), (2, 14))]);
+    // 中键拖动同样框选一列；框超出行尾时，选区止于各行行尾。指针停在较短的行右侧时，框的宽度
+    // 仍按指针计算，自动换行时相同。
+    for wrap in [false, true] {
+        if wrap {
+            app.run_action(Action::ToggleWordWrap);
+            paint(&mut app);
+        }
+        click_at(&mut app, 0, 0);
+        let (x, y) = point(&app, 1, 4);
+        app.on_mouse_move(x, y);
+        app.on_mouse_down(MouseButton::Middle);
+        let (x, y) = point(&app, 2, 40);
+        app.on_mouse_move(x, y);
+        app.on_mouse_up(MouseButton::Middle);
+        let expected = [((1, 4), (1, 15)), ((2, 4), (2, 14))];
+        assert_eq!(carets(&app), expected, "自动换行：{wrap}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

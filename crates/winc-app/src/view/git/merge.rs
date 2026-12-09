@@ -81,21 +81,21 @@ pub(in crate::view) fn draw_marker(
     };
     let (color, title) = if line == conflict.start {
         (
-            p.diff_modified.word,
+            p.diff_modified.head,
             side(t!("git-merge-side-current"), &conflict.ours_label),
         )
     } else if Some(line) == conflict.base {
-        (p.diff_deleted.word, t!("git-merge-side-base").to_owned())
+        (p.diff_deleted.head, t!("git-merge-side-base").to_owned())
     } else if line == conflict.middle {
         (
-            p.diff_added.word,
+            p.diff_added.head,
             side(t!("git-merge-side-incoming"), &conflict.theirs_label),
         )
     } else {
         // `>>>>>>>`：覆盖标记文字，只绘制一道收尾的细线。
         frame.surface_clipped(band, 0.0, p.editor_bg, band);
         let rule = Rect::new(band.x, (band.y + band.h / 2.0 - 1.0).round(), band.w, 2.0);
-        frame.rect_clipped(rule, 0.0, p.diff_added.word, band);
+        frame.rect_clipped(rule, 0.0, p.diff_added.head, band);
         return;
     };
     frame.rect_clipped(band, 0.0, color, band);
@@ -278,6 +278,7 @@ pub(in crate::view) fn conflict_shade(p: &Palette) -> DiffShade {
     DiffShade {
         line: p.error.alpha(0.12),
         word: p.error.alpha(0.24),
+        head: p.error.alpha(0.24),
         edge: p.error.alpha(0.45),
         mark: p.error,
     }
@@ -531,7 +532,11 @@ fn draw_side_pane(
     let visible = (body.h / lh).ceil() as usize + 1;
     let (mut chars, mut tokens) = (Vec::with_capacity(128), Vec::with_capacity(16));
     let tab_width = app.editor.tab_width;
-    for line in first..(first + visible).min(total) {
+    let end = (first + visible).min(total);
+    if first < end {
+        app.caches.highlight_pending |= !source.highlighter.prepare(&source.text, end - 1);
+    }
+    for line in first..end {
         let band = Rect::new(rect.x, row_y(line), rect.w, lh);
         let baseline = baseline_in(band, ascent, descent);
         let number = (line + 1).to_string();
@@ -544,18 +549,7 @@ fn draw_side_pane(
             gutter,
         );
         crate::view::diff::line_chars(source, line, &mut chars);
-        let state =
-            source
-                .highlighter
-                .state_at(&source.text, line, crate::view::editor::HIGHLIGHT_BUDGET);
-        app.caches.highlight_pending |= state.is_none();
-        tokens.clear();
-        let _ = winc_syntax::highlight_line(
-            source.highlighter.language(),
-            &chars,
-            state.unwrap_or_default(),
-            &mut tokens,
-        );
+        source.highlighter.tokens(&source.text, line, &mut tokens);
         crate::view::editor::draw_glyphs(
             app,
             frame,
@@ -568,12 +562,9 @@ fn draw_side_pane(
         );
     }
 
-    // 逐行追溯一栏：色条按提交新旧深浅，同一次提交只在第一行写作者和时间，画法与编辑区相同。
+    // 逐行追溯一栏：色条按提交新旧深浅，每行写日期和作者，画法与编辑区相同。
     if let Some(blame) = &blame {
         let ages = blame_ages(blame);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
         let hover = match app.pointer.hover {
             Hover::Merge(MergeTarget::BlameCell(at, line)) if at == part => {
                 blame.lines.get(line).copied()
@@ -586,7 +577,7 @@ fn draw_side_pane(
             draw_blame_cell(
                 app,
                 frame,
-                (blame, ages, hover, now),
+                (blame, ages, hover),
                 line,
                 blame_col,
                 (y, lh, label),

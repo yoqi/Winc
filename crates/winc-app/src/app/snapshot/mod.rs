@@ -22,6 +22,7 @@ use crate::layout::{
 mod editor;
 #[cfg(unix)]
 mod git;
+mod git_blame_preview;
 mod git_layout;
 mod git_repository_log;
 mod input;
@@ -413,6 +414,9 @@ fn menu_commands(app: &App) -> Vec<(MenuCommand, bool)> {
                 }
                 crate::app::input::context_menu::MenuEntry::Submenu(_, items) => {
                     flatten(items, out)
+                }
+                crate::app::input::context_menu::MenuEntry::Grid(commands) => {
+                    out.extend(commands.iter().map(|c| (*c, true)));
                 }
                 crate::app::input::context_menu::MenuEntry::Separator => {}
             }

@@ -90,7 +90,7 @@ fn settings_keyboard_walks_every_item_and_adjusts() {
     assert_eq!(app.settings_layout().page, SettingsPage::Keys);
     assert_eq!(app.focus, Focus::KeySearch);
     // 向回走一步，回到模块页最后的语言服务器开关，焦点回到浮层。再往回是远程、终端和 Git 开关，
-    // 再走一步是 AI 页最后的「添加请求头…」，走过该页的八项后是终端页的最后一项（macOS 上是
+    // 再走一步是 AI 页最后的「添加请求头…」，走过该页的十项后是终端页的最后一项（macOS 上是
     // 「Meta 键」，其他平台是「终端应用优先」）。
     app.settings_move(false);
     assert_eq!(app.settings.selected, Setting::LspModule);
@@ -103,7 +103,7 @@ fn settings_keyboard_walks_every_item_and_adjusts() {
     assert_eq!(app.settings.selected, Setting::GitModule);
     app.settings_move(false);
     assert_eq!(app.settings.selected, Setting::AddAiHeader);
-    for _ in 0..8 {
+    for _ in 0..10 {
         app.settings_move(false);
     }
     let last = if cfg!(target_os = "macos") {

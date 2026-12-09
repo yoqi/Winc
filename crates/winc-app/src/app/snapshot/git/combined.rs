@@ -4,7 +4,7 @@
 use super::*;
 use crate::app::git::DiffKind;
 use crate::app::git::combined::{Body, CombinedHit};
-use winc_editor::diff_view::RIGHT;
+use winc_editor::diff_view::{RIGHT, ReadSelection};
 
 /// 第 `i` 段上一帧画出的差异部件。
 fn section_hits(app: &App, i: usize) -> Vec<(Rect, DiffTarget)> {
@@ -189,7 +189,8 @@ fn diff_commands_act_on_the_combined_tab() {
     assert!(text.contains("let value_50 = 50;\n"));
     assert!(text.contains("let value_5 = 500;\n"));
 
-    // 点进右侧放下光标，在右侧的文档里选中第一处那一整行：终点在下一行行首，不算那一行。
+    // 点进右侧放下光标：文件未打开时是只读光标，不为此打开文件。在右侧选中第一处那一整行：
+    // 终点在下一行行首，不算那一行。回滚直接写回磁盘上的文件。
     app.set_active_scroll(0.0);
     paint(&mut app);
     let (area, _) = app.combined_section_area(main).unwrap();
@@ -202,19 +203,64 @@ fn diff_commands_act_on_the_combined_tab() {
     let pane = parts.panes[RIGHT].text;
     let at = (pane.x + 8.0, pane.y + app.fonts.line_height / 2.0);
     click(&mut app, at);
-    assert!(view(&app, main).editing);
+    assert!(!view(&app, main).editing);
     let path = winc_editor::canonical_path(&root.join("src/main.rs"));
-    let source = (app.editor.documents.iter_mut())
-        .find(|d| d.path.as_deref() == Some(path.as_path()))
-        .unwrap();
-    let (from, to) = (source.text().line_start(5), source.text().line_start(6));
-    source.selection = winc_core::Selection::new(from, to);
+    let opened = |app: &App| {
+        (app.editor.documents.iter()).any(|d| d.path.as_deref() == Some(path.as_path()))
+    };
+    assert!(!opened(&app));
+    let tab = app.git.combined.as_mut().unwrap();
+    if let Body::Ready(view) = &mut tab.sections[main].body {
+        let text = &view.new.text;
+        let range = (text.line_to_char(5), text.line_to_char(6));
+        view.read_selection = Some(ReadSelection { side: RIGHT, range });
+    }
     assert!(app.run_action(Action::GitRevertChange));
-    let source = (app.editor.documents.iter())
-        .find(|d| d.path.as_deref() == Some(path.as_path()))
-        .unwrap();
-    let line = source.text_range(source.text().line_start(5), source.text().line_start(6));
-    assert_eq!(line.as_deref(), Some("let value_5 = 5;\n"));
+    assert!(!opened(&app));
+    let text = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+    assert_eq!(text.lines().nth(5), Some("let value_5 = 5;"));
+}
+
+/// 绑定了命令的中键、侧键在差异上也运行，与键盘相同：「未提交的更改」中作用于整个标签，按下处的
+/// 那一段先成为当前段，如跨文件跳到下一个文件。
+#[test]
+fn bound_mouse_buttons_run_over_the_diffs() {
+    use crate::keymap::{self, Custom, KeyCode, Mods, Preset, Stroke};
+    let Some((mut app, root)) = git_app("git-combined-mouse", true) else {
+        return;
+    };
+    add_big_files(&root);
+    app.git_refresh();
+    let stroke = |key| Stroke {
+        key,
+        mods: Mods::NONE,
+    };
+    let mut custom = Custom::default();
+    let step = vec![(stroke(KeyCode::MouseForward), None)];
+    custom.set(Action::NextDiffFile, step);
+    let layout = vec![(stroke(KeyCode::MouseMiddle), None)];
+    custom.set(Action::ToggleDiffLayout, layout);
+    keymap::install(Preset::Idea, &custom);
+    let press = |app: &mut App, button, (x, y): (f32, f32)| {
+        app.on_mouse_move(x, y);
+        app.on_mouse_down(button);
+        app.on_mouse_up(button);
+        paint(app);
+    };
+
+    assert!(app.run_action(Action::GitShowAllChanges));
+    paint(&mut app);
+    let i = section_of(&app, "src/big_0.rs");
+    app.set_active_scroll(app.combined_starts()[i] + 10.0);
+    paint(&mut app);
+    let body = app.combined_parts().body;
+    let at = (body.x + body.w * 0.75, body.y + body.h / 2.0);
+    press(&mut app, MouseButton::Forward, at);
+    assert_eq!(app.combined_tab().unwrap().current, Some(i + 1));
+    let unified = view(&app, i).is_unified();
+    press(&mut app, MouseButton::Middle, at);
+    assert_eq!(view(&app, i).is_unified(), !unified);
+    keymap::install(Preset::Idea, &Custom::default());
 }
 
 /// 第 `i` 段的差异（借用 `app` 的另一份写法，方便在可变借用之后再取）。
@@ -337,7 +383,7 @@ fn sections_stage_and_edit_like_the_diff_tab() {
         .unwrap();
     assert_eq!(app.git.commit.file_state(entry), Some(false));
 
-    // 点在第一行的文字上，键入一个字：写进编辑器里的 `src/main.rs`。
+    // 点在第一行的文字上放下只读光标，键入一个字时才打开 `src/main.rs`，字写进它的文档。
     paint(&mut app);
     let (area, _) = app.combined_section_area(main).unwrap();
     let view = view(&app, main);
@@ -345,7 +391,7 @@ fn sections_stage_and_edit_like_the_diff_tab() {
     let text = parts.panes[RIGHT].text;
     let at = (text.x + 8.0, text.y + app.fonts.line_height / 2.0);
     click(&mut app, at);
-    assert!(view_of(&app, main).editing);
+    assert!(!view_of(&app, main).editing);
     assert!(app.diff_edit_text("x"));
     let path = winc_editor::canonical_path(&root.join("src/main.rs"));
     let doc = app
@@ -881,4 +927,31 @@ fn copy_path_follows_the_current_section() {
     assert!(app.run_action(Action::CopyPath));
     assert_eq!(app.clipboard.copied.as_deref(), Some("second.txt"));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// 长行可以横向滚动，各段共用一个位置；在较窄的段上操作不使位置缩回。
+#[test]
+fn long_lines_scroll_sideways_across_sections() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
+
+    let Some((mut app, root)) = git_app("git-combined-sideways", false) else {
+        return;
+    };
+    let long = format!("let long = \"{}\";\n", "abcdefghij".repeat(40));
+    std::fs::write(root.join("src/new.rs"), long).unwrap();
+    app.git_refresh();
+    assert!(app.run_action(Action::GitShowAllChanges));
+    paint(&mut app);
+    let body = app.combined_parts().body;
+    app.on_mouse_move(body.x + body.w * 0.75, body.y + 60.0);
+    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        -400.0, 0.0,
+    )));
+    paint(&mut app);
+    let scrolled = app.editor.active().unwrap().scroll_x;
+    assert!(scrolled > 0.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert_eq!(app.editor.active().unwrap().scroll_x, scrolled);
 }

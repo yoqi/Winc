@@ -191,7 +191,7 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
     app.log_key(&Key::Named(NamedKey::Escape));
     assert!(compare(&app).is_none());
 
-    // 分支菜单「与当前分支比较」：从 `main` 到 `feature/login`。
+    // 分支菜单「与当前分支比较」：打开分支比较，另一方是 `feature/login`。
     let feature = app
         .git
         .branches
@@ -202,8 +202,7 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
         MenuCommand::GitBranch(crate::app::git::branch::BranchOp::Compare, feature);
     choose_in_branch_menu(&mut app, compare_feature);
     let c = compare(&app).expect("在比较分支");
-    assert_eq!((c.from.as_str(), c.to.as_str()), ("main", "feature/login"));
-    assert!(!c.files.unwrap().is_empty());
+    assert_eq!(c.branches.unwrap().label, "feature/login");
 
     // 储藏：修改一个文件、新增一个文件后储藏（附说明），工作区恢复干净；菜单中列出该储藏。
     std::fs::write(root.join("src/main.rs"), "fn main() { changed(); }\n").unwrap();

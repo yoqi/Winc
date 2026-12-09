@@ -140,7 +140,7 @@ impl Workspace {
     /// 受影响的目录（路径所在的目录，以及路径本身是目录时的该目录）；按修改时间排序时还会包含
     /// 所在目录的父目录（子项变动会更新所在目录自身的修改时间，其排序位置记录在父目录缓存中）。
     ///
-    /// `paths` 为 `None`（整个重新扫描）时是全部已缓存的目录。
+    /// `paths` 为 `None`（整个重新扫描）时是全部已缓存和正在读取的目录。
     pub fn scan(&self, paths: Option<&[PathBuf]>) -> DirScan {
         let mut dirs: Vec<PathBuf> = match paths {
             Some(paths) => {
@@ -159,7 +159,11 @@ impl Workspace {
                     .map(Path::to_path_buf)
                     .collect()
             }
-            None => self.children.keys().cloned().collect(),
+            // 读取中的目录一并重读：它们可能按变化之前的设置读出，随后换入的旧结果由调用方丢弃。
+            None => {
+                let all = self.children.keys().chain(&self.missing.requested);
+                all.cloned().collect::<HashSet<_>>().into_iter().collect()
+            }
         };
         dirs.sort();
         DirScan {

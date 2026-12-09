@@ -35,7 +35,7 @@ pub(crate) struct DiagnosticHit {
     pub(crate) doc: DocumentId,
     /// 诊断所在的行（从 0 起）。
     pub(crate) line: usize,
-    /// 诊断在 `Document::lsp_diagnostics` 给出的该行诊断中的序号（从 0 起）。
+    /// 诊断在 `Document::diagnostics` 给出的该行诊断中的序号（从 0 起）。
     pub(crate) nth: usize,
     /// 是否为行号栏的问题圆点：圆点代表整行的诊断，下划线只代表它所标的一条及与之重叠的诊断。
     pub(crate) gutter: bool,
@@ -51,6 +51,10 @@ pub(crate) struct DiagnosticCardHit {
     pub(crate) card: Rect,
     /// 「快速修复」的点击区域；该处没有快速修复时为 `None`。
     pub(crate) fix: Option<Rect>,
+    /// 右上角复制按钮的点击区域；指针不在卡片上时不显示，为 `None`。
+    pub(crate) copy: Option<Rect>,
+    /// 卡片所用的诊断排版缓存（见 `App::lsp_entry_layout`）。
+    pub(crate) slot: usize,
     /// 卡片所属的文档。
     pub(crate) doc: DocumentId,
     /// 卡片所挂的字符偏移，也是查询快速修复的位置。
@@ -98,6 +102,8 @@ pub struct Hits {
     pub(crate) long_lines: Vec<(Rect, usize)>,
     /// 光标所在行末尾的当前行追溯标注的可点击区域和行号，绘制时记录。
     pub(crate) inline_blame: Option<(Rect, usize)>,
+    /// 行尾追溯的悬停卡片，绘制时记录。
+    pub(crate) blame_card: Option<crate::app::git::blame::BlameCardHit>,
     /// 提交视图中的可点击区域，绘制时更新。
     pub(crate) commit: Vec<(Rect, CommitTarget)>,
     /// 侧栏搜索空状态中「打开目录」按钮的位置。
@@ -118,6 +124,8 @@ pub struct Hits {
     pub(crate) tree_more: Option<Rect>,
     /// 鼠标所在的文件树行的位置，文件详情的悬停提示对着它；不在文件树的行上时为 `None`。
     pub(crate) tree_hovered: Option<Rect>,
+    /// 用提示框显示长名称时，鼠标所在、放不下名称的那一行和完整路径。
+    pub(crate) name_tip: Option<(Rect, String)>,
     /// 合并显示的目录在屏幕上的横向范围，绘制时测量。
     ///
     /// 各项依次为所在行的下标、左右边界（逻辑像素）和目录路径。
@@ -240,6 +248,7 @@ impl Hits {
             folded,
             long_lines,
             inline_blame,
+            blame_card,
             commit,
             search_open_folder,
             conflict_card,
@@ -250,6 +259,7 @@ impl Hits {
             tree_tools,
             tree_more,
             tree_hovered,
+            name_tip,
             tree_segments,
             picker_parts,
             tabs,
@@ -316,6 +326,7 @@ impl Hits {
         folded.clear();
         long_lines.clear();
         *inline_blame = None;
+        *blame_card = None;
         commit.clear();
         *search_open_folder = None;
         *conflict_card = None;
@@ -326,6 +337,7 @@ impl Hits {
         tree_tools.clear();
         *tree_more = None;
         *tree_hovered = None;
+        *name_tip = None;
         tree_segments.clear();
         picker_parts.clear();
         tabs.clear();

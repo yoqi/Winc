@@ -204,6 +204,46 @@ fn editor_keys_stay_with_the_editor_unless_the_panel_has_focus() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 面板中的文件历史：选中提交即打开该文件的差异，焦点留在列表；差异里的「下一个」换到更早的
+/// 提交。
+#[test]
+fn file_history_previews_the_selected_commit() {
+    let Some((mut app, root)) = panel_app("git-panel-file-history", false) else {
+        return;
+    };
+    let file = root.join("history.txt");
+    for text in ["one\n", "two\n", "three\n"] {
+        std::fs::write(&file, text).unwrap();
+        git_in(&root, &["add", "history.txt"]);
+        git_in(&root, &["commit", "-q", "-m", text.trim()]);
+    }
+    app.git_refresh();
+    app.git_file_history(&file);
+    paint(&mut app);
+    // 刚打开历史时不自动打开差异。
+    assert!(app.editor.active().is_none_or(|d| d.diff.is_none()));
+
+    let shown = |app: &App| {
+        let diff = app.editor.active().unwrap().diff.as_deref().unwrap();
+        (diff.old.text.to_string(), diff.new.text.to_string())
+    };
+    app.press_log(LogTarget::Row(0));
+    paint(&mut app);
+    shoot_if_asked(&mut app, "git-panel-file-history");
+    assert_eq!(shown(&app), ("two\n".into(), "three\n".into()));
+    assert_eq!(app.focus, Focus::GitPanel);
+    app.log_key(&Key::Named(NamedKey::ArrowDown));
+    paint(&mut app);
+    assert_eq!(shown(&app), ("one\n".into(), "two\n".into()));
+    assert_eq!(app.focus, Focus::GitPanel);
+
+    app.focus = Focus::Editor;
+    assert!(app.step_history_commit(true));
+    paint(&mut app);
+    assert_eq!(shown(&app).1, "one\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 关闭目录时面板中的日志一同关闭，面板隐藏。
 #[test]
 fn closing_the_folder_closes_the_panel_logs() {

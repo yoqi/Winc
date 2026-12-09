@@ -23,21 +23,26 @@ impl App {
     /// `replace` 为 `true` 时同时展开替换；此时如果已有查找内容，焦点直接放到替换输入框。
     /// 没有可显示文本的文档时不打开。
     pub(in crate::app) fn open_search(&mut self, replace: bool) {
-        // 可编辑的差异标签中查找右侧的文件。
-        if self.editable_diff_active() {
-            self.in_diff_search(|app| app.open_search(replace));
-            return;
-        }
-        // 只读的差异快照不能替换，按只查找打开。
-        let snapshot = self.readonly_diff().is_some() || self.combined_active();
-        let replace = replace && !snapshot;
+        self.open_find(replace, true);
+    }
+
+    /// 打开查找条：`seed` 为真时预填选中的文字或光标下的词（见 [`Self::search_seed`]），否则
+    /// 清空查找内容，打开时不查找。
+    pub(in crate::app) fn open_find(&mut self, replace: bool, seed: bool) {
+        // 差异中查找该侧的文字，不为此打开右侧的文件（见 `update_diff_find`）。只读的差异快照
+        // 不能替换，按只查找打开。
+        let snapshot = self.diff_active() || self.combined_active();
+        let replace = replace && self.can_replace();
         let preview = self.markdown_focused();
         if !snapshot && !preview && !self.editor.active().is_some_and(|d| d.edits_text()) {
             return;
         }
         self.finish_name_input();
 
-        if let Some(seed) = self.search_seed() {
+        if !seed {
+            self.bars.find.input.set_text("");
+            self.bars.search.query.clear();
+        } else if let Some(seed) = self.search_seed() {
             // 被替换的旧查找内容记入历史，按 `↑` 可以恢复。
             self.bars.find.input.remember();
             self.bars.find.input.set_text(&seed);
@@ -80,17 +85,24 @@ impl App {
             let text = self.markdown_selected_text()?;
             return (text.chars().count() < 200 && !text.contains('\n')).then_some(text);
         }
-        if let Some(view) = self.readonly_diff() {
-            let selected = view.read_selection?;
-            let (a, b) = selected.range;
-            let text = &view.side(selected.side).text;
-            let selection = Selection::new(a, b);
-            let range = seed_range(text, selection);
-            return usable_seed(range, selection, |from, to| {
-                Some(text.slice(from..to).to_string())
-            });
-        }
-        let doc = self.editor.active()?;
+        let active = self.editor.active()?;
+        // 差异中取只读一侧的选区，光标在右侧文件中时取该文件的选区。
+        let doc = match active.diff.as_deref() {
+            Some(view) => match self.diff_editing_doc(view) {
+                Some(source) => source,
+                None => {
+                    let selected = view.read_selection?;
+                    let (a, b) = selected.range;
+                    let text = &view.side(selected.side).text;
+                    let selection = Selection::new(a, b);
+                    let range = seed_range(text, selection);
+                    return usable_seed(range, selection, |from, to| {
+                        Some(text.slice(from..to).to_string())
+                    });
+                }
+            },
+            None => active,
+        };
         let selection = doc.selection;
         let range = seed_range(doc.text(), selection);
         usable_seed(range, selection, |from, to| doc.text_range(from, to))
@@ -143,10 +155,6 @@ impl App {
     ///
     /// 还没有查找内容时，先用光标所在的词（`search_seed`）作为查找内容。
     pub(in crate::app) fn find_again(&mut self, backwards: bool) {
-        if self.editable_diff_active() {
-            self.in_diff_search(|app| app.find_again(backwards));
-            return;
-        }
         if self.bars.search.query.is_empty()
             && let Some(seed) = self.search_seed()
         {
@@ -330,10 +338,10 @@ impl App {
     ///
     /// 选区不是匹配时，只选中下一个匹配，再次执行才替换。
     pub(in crate::app) fn replace_current(&mut self) {
-        // 只读的差异快照不能替换。
+        // 只读的差异快照不能替换。可编辑的差异替换右侧的文件，之后的匹配仍在差异中选中。
         if self.diff_active() || self.combined_active() {
-            if self.editable_diff_active() {
-                self.in_diff_search(App::replace_current);
+            if self.editable_diff_active() && self.in_diff_replace(App::replace_current).is_some() {
+                self.search_changed();
             }
             return;
         }
@@ -365,7 +373,7 @@ impl App {
     pub(in crate::app) fn replace_all(&mut self) {
         if self.diff_active() || self.combined_active() {
             if self.editable_diff_active() {
-                self.in_diff_search(App::replace_all);
+                self.in_diff_replace(App::replace_all);
             }
             return;
         }
@@ -400,10 +408,6 @@ impl App {
         if let Some((_, selection)) = self.update_diff_find() {
             self.jump_to_match(selection.from(), false);
             self.request_redraw();
-            return;
-        }
-        if self.editable_diff_active() {
-            self.in_diff_search(App::search_changed);
             return;
         }
         if self.markdown_focused() {
@@ -537,10 +541,6 @@ impl App {
 
     /// 查找下一个匹配（`backwards` 为 `true` 时查找上一个）；查找内容为空时不处理。
     pub(in crate::app) fn find_next(&mut self, backwards: bool) {
-        if self.editable_diff_active() {
-            self.in_diff_search(|app| app.find_next(backwards));
-            return;
-        }
         self.bars.find.input.remember();
 
         if self.bars.search.query.is_empty() {
@@ -733,6 +733,7 @@ impl App {
         let line = doc.text().line_of(start);
         self.scroll_to_line(line, 1.0 / 3.0, false);
         self.select(end, start);
+        self.reveal_in_preview(start);
     }
 
     /// 选中第 `line` 行第 `col` 列起的 `len` 个字符（行号、列号都从 0 起；见
@@ -790,7 +791,6 @@ fn usable_seed(
 }
 
 /// 查找条的界面状态：是否打开、输入框、只显示匹配行的筛选，以及等待执行的跳转。
-#[derive(Default)]
 pub struct FindBar {
     pub(in crate::app) open: bool,
     pub(in crate::app) replace_open: bool,
@@ -804,7 +804,26 @@ pub struct FindBar {
     pub(crate) input: TextField,
     /// 查找条中的替换输入；内容变化后同步到 `search.replacement`。
     pub(crate) replace_input: TextField,
+    /// 查找、替换输入框的文字折成的行数，查找条两行的高度按它确定（见 `FindBar::row_heights`）。
+    pub(crate) field_lines: (usize, usize),
     /// 查找条由 Vim 的 `/`、`?` 打开时的查找方向和打开时的大小写选项：回车时把查找内容交给
     /// Vim 查找，`Esc` 时放弃（见 `App::vim_open_find`）。
     pub(in crate::app) vim: Option<crate::app::vim::VimFind>,
+}
+
+impl Default for FindBar {
+    fn default() -> Self {
+        Self {
+            open: false,
+            replace_open: false,
+            filter_lines: false,
+            filter_key: None,
+            pending_jump: None,
+            // 查找、替换文字可以含换行符和制表符：粘贴的多行代码保留换行和缩进，跨行查找和替换。
+            input: TextField::multiline().keeping_tabs(),
+            replace_input: TextField::multiline().keeping_tabs(),
+            field_lines: (1, 1),
+            vim: None,
+        }
+    }
 }

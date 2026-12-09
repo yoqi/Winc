@@ -692,6 +692,8 @@ pub struct Cx<'a, 'f> {
     ///
     /// 留白计入列宽分配及横向滚动的显示区域。左侧只用于不缩进的表格。
     pub bleed: (f32, f32),
+    /// 下一个排出的标题前显示的编号（如 `1.2`），排这个标题时取走，不编号时为 `None`。
+    pub heading_number: Option<Box<str>>,
 }
 
 /// 解析之后的改动：解析结果中的原文位置换算为当前文字中的位置（字节偏移）。
@@ -1275,14 +1277,12 @@ impl Cx<'_, '_> {
             ascent: m.ascent,
             descent: m.descent,
         };
-        let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
         let Some((&source, before)) = blanks.split_last() else {
             return 0.0;
         };
         let gap = if before.is_empty() { 0.0 } else { size };
         let source = u32::try_from(source).unwrap_or(0);
-        let piece = self.code_piece("", source, "markdown", language, &mut state, row);
+        let piece = self.code_piece("", source, &[], row);
         self.paste(&piece, x, y + gap, source, &mut out.items);
         gap + piece.height
     }

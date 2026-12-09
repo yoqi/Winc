@@ -148,18 +148,28 @@ pub(super) fn wrapped_spans(
 
 /// 第 `col` 列的空格或制表符在 `mode` 下是否显示。
 ///
-/// `boundary` 是行首空白结束或行尾空白开始的列，`selected` 表示该列是否在选区内。
+/// `edge` 是行首空白结束或行尾空白开始的列，`selected` 返回该列是否在选区内。超长行的 `chars`
+/// 只含可见的一段，`outside` 是段前、段后紧邻的字符，边界模式据此判断两端。
 pub(in crate::view) fn whitespace_shown(
     mode: RenderWhitespace,
+    chars: &[char],
     col: usize,
-    boundary: usize,
+    edge: usize,
+    outside: [Option<char>; 2],
     selected: impl FnOnce() -> bool,
 ) -> bool {
     match mode {
         RenderWhitespace::None => false,
+        // 制表符总是标出；空格在行首、行尾或与其他空白相邻时标出。
+        RenderWhitespace::Boundary => {
+            let before = col.checked_sub(1).map_or(outside[0], |i| Some(chars[i]));
+            let after = chars.get(col + 1).copied().or(outside[1]);
+            let blank = |c| matches!(c, None | Some(' ' | '\t' | '\n' | '\r'));
+            chars[col] == '\t' || blank(before) || blank(after)
+        }
         RenderWhitespace::Selection => selected(),
-        RenderWhitespace::Leading => col < boundary,
-        RenderWhitespace::Trailing => col >= boundary,
+        RenderWhitespace::Leading => col < edge,
+        RenderWhitespace::Trailing => col >= edge,
         RenderWhitespace::All => true,
     }
 }
@@ -377,45 +387,6 @@ pub(super) fn draw_columns(
     positions.last().copied().unwrap_or(0)
 }
 
-impl App {
-    /// 为文档 `doc` 第 `line` 行的字符 `chars` 着色，结果写入 `tokens`，返回下一行行首的状态；
-    /// 长行的结果跨帧复用（[`LineTokens`]）。
-    pub(super) fn highlight_cached(
-        &self,
-        doc: &winc_editor::Document,
-        line: usize,
-        language: &'static winc_syntax::Language,
-        chars: &[char],
-        state: LineState,
-        tokens: &mut Vec<winc_syntax::Token>,
-    ) -> LineState {
-        // 表格不做语法着色，按列着色；按列对齐时由 `draw_columns` 逐字符着色，颜色相同。
-        if let Some(separator) = doc.delimiter() {
-            winc_syntax::columns::column_tokens(chars, separator, tokens);
-            return state;
-        }
-        if chars.len() < LONG_TOKENS_MIN {
-            return winc_syntax::highlight_line(language, chars, state, tokens);
-        }
-        let key = (doc.id, doc.revision, line, chars.len(), state, language.id);
-        let mut cache = self.caches.line_tokens.borrow_mut();
-        if let Some(i) = cache.entries.iter().position(|(k, ..)| *k == key) {
-            let entry = cache.entries.remove(i);
-            tokens.clear();
-            tokens.extend_from_slice(&entry.1);
-            let next = entry.2;
-            cache.entries.push(entry);
-            return next;
-        }
-        let next = winc_syntax::highlight_line(language, chars, state, tokens);
-        if cache.entries.len() >= LONG_TOKENS_LINES {
-            cache.entries.remove(0);
-        }
-        cache.entries.push((key, tokens.clone(), next));
-        next
-    }
-}
-
 /// 在等宽网格上绘制从 `chars[col]` 起的一个单位，返回已处理的字符数，见 [`draw_grid_unit`]。
 ///
 /// emoji 序列占 [`text::sequence_cells`] 给出的列数，无法合成时只绘制首字符。`chars` 截止到
@@ -534,4 +505,20 @@ pub(in crate::view) fn loose_cells(chars: &[char], tab_width: usize) -> Vec<usiz
             width
         })
         .collect()
+}
+
+/// 边界模式略去词间的单个空格；超长行两端按段外的字符判断。
+#[cfg(test)]
+#[test]
+fn boundary_leaves_out_single_spaces_between_words() {
+    let shown = |line: &str, outside| {
+        let chars: Vec<char> = line.chars().collect();
+        let mode = RenderWhitespace::Boundary;
+        (0..chars.len())
+            .filter(|&col| matches!(chars[col], ' ' | '\t'))
+            .filter(|&col| whitespace_shown(mode, &chars, col, 0, outside, || false))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(" a b  c\td ", [None, None]), [0, 4, 5, 7, 9]);
+    assert_eq!(shown("a ", [None, Some('b')]), []);
 }

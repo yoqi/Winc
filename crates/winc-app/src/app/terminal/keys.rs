@@ -16,6 +16,7 @@ impl App {
         if tab.ended.is_some() || bytes.is_empty() {
             return;
         }
+        tab.typed = true;
         tab.scroll = 0;
         tab.scroll_frac = 0.0;
         tab.jump = None;
@@ -181,9 +182,14 @@ impl App {
 
     /// ⌘K：清掉屏幕和回滚缓冲，提示符留在第一行。
     pub(in crate::app) fn clear_terminal(&mut self) {
-        if let (Some(client), Some(tab)) = (&self.terminal.client, self.terminal.tab()) {
-            client.send(&ToHelper::Clear { tab: tab.id });
+        let Some(id) = self.terminal.tab().map(|tab| tab.id) else {
+            return;
+        };
+        if let Some(client) = &self.terminal.client {
+            client.send(&ToHelper::Clear { tab: id });
         }
+        // 输出清掉后，从中得到的报错标记一并清除。
+        self.forget_run_problems(id);
     }
 
     /// 往上（`lines` 为正）或往下翻回滚缓冲。

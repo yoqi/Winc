@@ -157,8 +157,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     }
     app.hits.markdown_numbers = numbers;
     // 比正文宽的表格占用两侧留白，左侧让出行号、拖动把手和钉住的标题列表；标题指示条浮在
-    // 表格之上。
-    let bleed = match has_tables(&parsed) {
+    // 表格之上。设置为限制在正文宽度以内时不占用留白。
+    let fit = app.config.markdown_fit_tables == Some(true);
+    let bleed = match !fit && has_tables(&parsed) {
         true => {
             let floor = match (numbers > 0.0 || handles, pinned) {
                 (true, _) => left,
@@ -190,6 +191,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         numbers: app.markdown_line_numbers_on() && !app.markdown_live(),
         tall: (area.h * TALL_SHARE).round().max(TALL_MIN),
         bleed,
+        headings: app.markdown_numbers_on(),
     };
     let source = app.preview.markdown.parse_serial;
     let live = app.live_editing().then(|| app.live_leaf()).flatten();
@@ -251,6 +253,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     } else {
         app.align_markdown_once();
     }
+    app.scroll_to_pending_target();
     app.scroll_to_pending_anchor();
     app.hold_book_place();
     // 拖动的状态在取出 `layout` 之前推进：列表项的形状按当前排版计算。
@@ -979,6 +982,12 @@ fn draw_toc(app: &mut App, frame: &mut Frame<'_>, area: Rect, pad: f32) {
     if !shows_outline(app) {
         return;
     }
+    // 为标题编号时列表中的标题文字前加上编号。
+    let serial = app.preview.markdown.parse_serial;
+    let labels = (app.markdown_numbers_on())
+        .then(|| app.preview.markdown.parsed.clone())
+        .flatten()
+        .map(|parsed| app.heading_numbers(&parsed, serial));
     let (Some(parsed), Some(laid)) = (
         app.preview.markdown.parsed.clone(),
         app.preview.markdown.layout.as_ref(),
@@ -997,13 +1006,14 @@ fn draw_toc(app: &mut App, frame: &mut Frame<'_>, area: Rect, pad: f32) {
         .zip(laid.tops.iter().zip(&laid.blocks))
         .enumerate()
         .filter_map(|(i, (block, (&top, entry)))| match block {
-            winc_preview::markdown::Block::Heading(level, inline) => Some((
-                *level,
-                heading_title(&inline.text),
-                top,
-                entry.block.height,
-                i,
-            )),
+            winc_preview::markdown::Block::Heading(level, inline) => {
+                let title = heading_title(&inline.text);
+                let title = match labels.as_ref().and_then(|n| n.heading(i)) {
+                    Some(number) if !title.is_empty() => format!("{number} {title}"),
+                    _ => title,
+                };
+                Some((*level, title, top, entry.block.height, i))
+            }
             _ => None,
         })
         .filter(|(_, title, ..)| !title.is_empty())

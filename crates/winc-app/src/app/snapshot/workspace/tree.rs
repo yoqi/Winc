@@ -170,7 +170,8 @@ fn double_clicking_below_the_tree_creates_a_file_in_the_root() {
     double_click(&mut app, blank);
     let input = app.panels.name_input.as_ref().unwrap();
     let root = app.editor.workspace.as_ref().unwrap().root.clone();
-    assert_eq!((&input.dir, input.index, input.depth), (&root, 0, 0));
+    assert_eq!(input.dir, root);
+    assert_eq!(app.name_input_row(), Some((0, 0)));
     assert_eq!(app.focus, Focus::Prompt);
     paint(&mut app);
     assert!(app.name_input_rect().is_some());
@@ -469,12 +470,35 @@ fn single_clicks_preview_files_in_one_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 文件树中「查找」打开文件树的过滤框（#878）：按名称过滤已展开的部分，留下上级目录；文件树中
-/// `Esc` 关掉过滤框；文字为空时焦点一离开就关掉。
+/// 文件树中「查找」打开文件树的过滤框（#878）：按名称过滤整个项目，留下上级目录，收起的目录临时
+/// 展开；文件树中 `Esc` 关掉过滤框；文字为空时焦点一离开就关掉。
 #[test]
 fn find_in_the_tree_filters_it_by_name() {
     let dir = search_folder("tree-filter");
+    std::fs::create_dir_all(dir.join("src/handlers")).unwrap();
+    std::fs::write(dir.join("src/handlers/mod.rs"), "").unwrap();
     let mut app = app_with(&dir, false);
+    let names = |app: &App| -> Vec<String> {
+        let rows = app.editor.workspace.as_ref().unwrap().rows();
+        rows.iter().map(|e| e.name.clone()).collect()
+    };
+    // `src` 收起时匹配到其中的文件；关掉过滤框后仍然收起。
+    let collapsed = names(&app);
+    app.focus = Focus::Tree;
+    app.run_action(Action::Find);
+    app.edit_field(|f| {
+        f.set_text("main.r");
+        true
+    });
+    assert_eq!(names(&app), ["src", "main.rs"]);
+    // 收起部分中的目录同样按名称找到。
+    app.edit_field(|f| {
+        f.set_text("handler");
+        true
+    });
+    assert_eq!(names(&app), ["src", "handlers"]);
+    app.close_tree_filter();
+    assert_eq!(names(&app), collapsed);
     app.open_path(&dir.join("src/main.rs"));
     paint(&mut app);
     let before = app.layout.tree;
@@ -488,10 +512,6 @@ fn find_in_the_tree_filters_it_by_name() {
         f.set_text("MAIN");
         true
     });
-    let names = |app: &App| -> Vec<String> {
-        let rows = app.editor.workspace.as_ref().unwrap().rows();
-        rows.iter().map(|e| e.name.clone()).collect()
-    };
     assert_eq!(names(&app), ["src", "main.rs"]);
     let selected = app.editor.workspace.as_ref().unwrap().selected_entry();
     assert_eq!(selected.map(|e| e.name.as_str()), Some("main.rs"));
@@ -501,6 +521,7 @@ fn find_in_the_tree_filters_it_by_name() {
     let text = app.layout.text;
     click(&mut app, (text.x + 40.0, text.y + 10.0));
     assert_eq!(app.editor.workspace.as_ref().unwrap().filter(), "main");
+    assert!(names(&app).contains(&"main.rs".to_owned()));
     app.open_path(&dir);
     app.open_path(&dir.join("src/main.rs"));
 

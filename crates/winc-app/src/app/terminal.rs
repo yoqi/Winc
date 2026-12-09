@@ -16,10 +16,12 @@ pub(crate) mod groups;
 mod helper;
 mod keys;
 pub(crate) mod link;
+mod list_edge;
 pub(crate) mod local_paste;
 mod locate;
 pub(crate) mod output;
 mod pointer;
+mod problems;
 pub(crate) mod python;
 mod remote_open;
 pub(crate) mod run;
@@ -27,6 +29,7 @@ mod session;
 pub(crate) mod shells;
 mod shortcuts;
 mod split;
+mod start;
 pub(crate) mod strip;
 mod tab;
 pub(crate) mod upload;
@@ -56,11 +59,12 @@ pub(crate) use docks::{Dock, DockState};
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) use editor::shell_quote;
 pub(crate) use find::{FIND_OPTIONS_MIN, FindPart, TermFind};
+pub(crate) use helper::TERMINAL_ENV;
 pub(crate) use link::TermLink;
 pub(crate) use pointer::BlockHit;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) use tab::Point;
-pub(crate) use tab::{SETTLE, TabEnd, TermSplit, TermTab, ViewRow};
+pub(crate) use tab::{SETTLE, TabEnd, TabMark, TermSplit, TermTab, ViewRow};
 #[cfg(all(test, unix))]
 pub(crate) use tab::{Selection, Unit};
 
@@ -117,6 +121,8 @@ enum Request {
     Find,
     /// F8：失败命令的输出。
     Errors,
+    /// 失败命令的输出，认出的报错位置变成诊断。
+    Problems,
 }
 
 /// 标签栏上可以点的东西，画的时候记下位置（[`TerminalPanel::hits`]）。
@@ -187,6 +193,8 @@ pub(crate) struct TerminalPanel {
     pub height: f32,
     /// 面板在编辑区右边时的宽度（逻辑像素）。0 表示还没拖过，用默认值。
     pub width: f32,
+    /// 竖向标签列表的宽度（逻辑像素）。0 表示还没拖过，用默认值（见 [`list_edge::list_width`]）。
+    pub list_width: f32,
     /// 测试里没有窗口、没有时钟：设置后面板的动画都停在这一时刻。
     #[cfg(test)]
     pub frozen: Option<Duration>,
@@ -249,6 +257,8 @@ pub(crate) struct TerminalPanel {
     pub python_declined: Vec<PathBuf>,
     /// 按住 ⌘ 时鼠标下的链接。
     pub link: Option<TermLink>,
+    /// 鼠标下的链接，不论是否按着 ⌘；悬停提示用。
+    pub pointed: Option<TermLink>,
     /// 有标签在等新尺寸的一帧、面板又变了时：什么时候不再等（见 [`App::sync_terminal`]）。
     pub resize_due: Option<Instant>,
     /// 启动不了时给用户看的原因，画在面板里。
@@ -269,6 +279,8 @@ pub(crate) struct TerminalPanel {
     last_mouse_cell: Option<(u16, u16)>,
     /// F8 在报错之间跳。
     pub errors: Option<ErrorNav>,
+    /// 失败命令的报错变成的诊断。
+    pub(crate) problems: problems::RunProblems,
     /// 窗口不在前台时结束的长命令，回到窗口时提示。
     pub pending_notice: Option<String>,
     /// 标签栏的动画和拖动。
@@ -304,7 +316,7 @@ impl TerminalPanel {
         for at in 0..self.group_count() {
             (self.editor_at(at), self.group_shown(at)).hash(&mut hasher);
             for tab in self.group_tabs(at) {
-                tab.unseen.hash(&mut hasher);
+                tab.group_mark().hash(&mut hasher);
                 if self.group_shown(at) || self.editor_at(at).is_some() {
                     (tab.id, tab.label(), tab.ended).hash(&mut hasher);
                 }
@@ -393,11 +405,21 @@ impl TerminalPanel {
             self.next_request = self.next_request.wrapping_add(1);
             let id = self.next_request;
             self.requests.push((id, tab, purpose));
-            client.send(&ToHelper::History {
-                tab,
-                id,
-                start: from,
-                end: to,
+            let (start, end) = (from, to);
+            client.send(&match purpose {
+                // 命令块先于含输出的一帧到达，屏幕上的行同样向辅助进程要。
+                Request::Problems => ToHelper::Output {
+                    tab,
+                    id,
+                    start,
+                    end,
+                },
+                _ => ToHelper::History {
+                    tab,
+                    id,
+                    start,
+                    end,
+                },
             });
             from = to;
         }
@@ -949,8 +971,8 @@ impl App {
         self.request_redraw();
     }
 
-    /// 清理已删除标签的相关状态：还没回来的取行请求（辅助进程不会再答）、查找、F8、链接、
-    /// 改名字的输入框；焦点在它的输入框里时回到终端。
+    /// 清理已删除标签的相关状态：还没回来的取行请求（辅助进程不会再答）、查找、F8、报错变成的
+    /// 诊断、链接、改名字的输入框。焦点在它的输入框里时回到终端。
     pub(in crate::app::terminal) fn forget_terminal_tab(&mut self, id: u16) {
         let t = &mut self.terminal;
         t.requests.retain(|&(_, tab, _)| tab != id);
@@ -963,8 +985,13 @@ impl App {
         if t.errors.as_ref().is_some_and(|e| e.tab == id) {
             t.errors = None;
         }
+        self.forget_run_problems(id);
+        let t = &mut self.terminal;
         if t.link.as_ref().is_some_and(|l| l.tab == id) {
             t.link = None;
+        }
+        if t.pointed.as_ref().is_some_and(|l| l.tab == id) {
+            t.pointed = None;
         }
         if t.rename.as_ref().is_some_and(|(tab, _)| *tab == id) {
             t.rename = None;
@@ -981,7 +1008,7 @@ impl App {
                 self.blur_terminal_tab();
             }
             self.terminal.active = index;
-            self.terminal.tabs[index].unseen = None;
+            self.terminal.tabs[index].mark_seen();
             self.terminal_activated();
             self.request_redraw();
         }
@@ -1031,7 +1058,7 @@ impl App {
         if t.group_shown(t.group_at)
             && let Some(tab) = t.tabs.get_mut(t.active)
         {
-            tab.unseen = None;
+            tab.mark_seen();
         }
     }
 

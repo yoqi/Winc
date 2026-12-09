@@ -166,262 +166,11 @@ pub(super) const TOP_LEVEL: &[Field] = &[
     },
 ];
 
-/// `editor` 一节。
-const EDITOR: &[Field] = &[
-    string_field!("font", editor_font),
-    Field {
-        key: "size",
-        read: |config, value, name, problems| {
-            let label = t!("config-label-font-size");
-            config.editor_size =
-                read_number(value, name, Config::EDITOR_SIZE_RANGE, label, problems)
-        },
-        write: |config| config.editor_size.map(number),
-    },
-    Field {
-        key: "lineHeight",
-        read: |config, value, name, problems| {
-            let label = t!("config-label-line-height");
-            config.editor_line_height =
-                read_number(value, name, Config::LINE_HEIGHT_RANGE, label, problems)
-        },
-        write: |config| config.editor_line_height.map(number),
-    },
-    weight_field!(editor_font_weight),
-    bool_field!("fontLigatures", editor_font_ligatures),
-    bool_field!("italicComments", editor_italic_comments),
-    Field {
-        key: "rulers",
-        read: |config, value, name, problems| {
-            let Some(items) = value.as_array() else {
-                problems.push(t!("config-not-array", name = name));
-                return;
-            };
-            let range = Config::RULER_RANGE;
-            for item in items {
-                let column = item
-                    .as_number()
-                    .filter(|n| n.fract() == 0.0)
-                    .map(|n| n as usize);
-                match column.filter(|column| range.contains(column)) {
-                    Some(column) if !config.editor_rulers.contains(&column) => {
-                        config.editor_rulers.push(column);
-                    }
-                    Some(_) => {}
-                    None => {
-                        let max = *range.end();
-                        problems.push(t!("config-item-not-column", name = name, max = max));
-                    }
-                }
-            }
-        },
-        write: |config| {
-            let columns = config.editor_rulers.iter().map(|&c| number(c as f32));
-            (!config.editor_rulers.is_empty()).then(|| Json::Array(columns.collect()))
-        },
-    },
-    Field {
-        key: "tabWidth",
-        read: |config, value, name, problems| {
-            let label = t!("config-label-tab-width");
-            config.tab_width = read_number(value, name, Config::TAB_WIDTH_RANGE, label, problems)
-                .filter(|v| {
-                    let whole = v.fract() == 0.0;
-                    if !whole {
-                        let value = v.to_string();
-                        problems.push(t!("config-not-integer", name = name, value = value));
-                    }
-                    whole
-                })
-                .map(|v| v as usize)
-        },
-        write: |config| config.tab_width.map(|width| Json::Number(width as f64)),
-    },
-    Field {
-        key: "autoSave",
-        // 早先的版本是开关：`true` 即切换焦点时保存。
-        read: |config, value, name, problems| {
-            config.auto_save = match (value, value.as_str()) {
-                (Json::Bool(false), _) | (_, Some("off")) => Some(AutoSave::Off),
-                (Json::Bool(true), _) | (_, Some("onFocusChange")) => Some(AutoSave::OnFocusChange),
-                (_, Some("afterDelay")) => Some(AutoSave::AfterDelay),
-                _ => {
-                    problems.push(t!("config-auto-save-invalid", name = name));
-                    None
-                }
-            };
-        },
-        write: |config| {
-            let value = match config.auto_save? {
-                AutoSave::Off => "off",
-                AutoSave::OnFocusChange => "onFocusChange",
-                AutoSave::AfterDelay => "afterDelay",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    bool_field!("hotExit", hot_exit),
-    bool_field!("confirmClose", confirm_close),
-    bool_field!("quitOnLastWindowClose", quit_on_last_window_close),
-    bool_field!("closeWhenEmpty", close_when_empty),
-    bool_field!("restoreFolder", restore_folder),
-    bool_field!("newFileOnStartup", new_file_on_startup),
-    string_field!("defaultLanguage", default_language),
-    Field {
-        key: "extensionLanguages",
-        read: |config, value, name, problems| {
-            read_extension_languages(value, name, &mut config.extension_languages, problems)
-        },
-        write: |config| {
-            let pairs = (config.extension_languages.iter())
-                .map(|(extension, id)| (extension.as_str(), Json::String(id.clone())));
-            (!config.extension_languages.is_empty()).then(|| Json::object(pairs))
-        },
-    },
-    bool_field!("detectLanguageOnPaste", detect_language_on_paste),
-    bool_field!("openFolderInNewWindow", open_folder_in_new_window),
-    Field {
-        key: "dropFolder",
-        read: |config, value, name, problems| {
-            config.drop_folder = match value.as_str() {
-                Some("ask") => Some(FolderDrop::Ask),
-                Some("add") => Some(FolderDrop::Add),
-                Some("open") => Some(FolderDrop::Open),
-                _ => {
-                    problems.push(t!("config-drop-folder-invalid", name = name));
-                    None
-                }
-            };
-        },
-        write: |config| {
-            let value = match config.drop_folder? {
-                FolderDrop::Ask => "ask",
-                FolderDrop::Add => "add",
-                FolderDrop::Open => "open",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    Field {
-        key: "findInFiles",
-        read: |config, value, name, problems| {
-            config.find_in_files = match value.as_str() {
-                Some("sidebar") => Some(SearchStyle::Sidebar),
-                Some("dialog") => Some(SearchStyle::Dialog),
-                _ => {
-                    problems.push(t!("config-find-in-files-invalid", name = name));
-                    None
-                }
-            };
-        },
-        write: |config| {
-            let value = match config.find_in_files? {
-                SearchStyle::Sidebar => "sidebar",
-                SearchStyle::Dialog => "dialog",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    bool_field!("stickyScroll", sticky_scroll),
-    bool_field!("dragAndDrop", drag_and_drop),
-    auto_pair_field!(Brackets),
-    auto_pair_field!(Quotes),
-    auto_pair_field!(Cjk),
-    bool_field!("wordWrap", word_wrap),
-    bool_field!("alignColumns", align_columns),
-    bool_field!("wholeLines", whole_lines),
-    bool_field!("minimap", minimap),
-    bool_field!("markUnsavedChanges", mark_unsaved_changes),
-    bool_field!("renderLineEndings", render_line_endings),
-    Field {
-        key: "bracketPairGuides",
-        read: |config, value, name, problems| {
-            config.bracket_pair_guides = read_bracket_guides(value, name, problems);
-        },
-        write: |config| config.bracket_pair_guides.map(bracket_guides_json),
-    },
-    Field {
-        key: "bracketPairGuidesHorizontal",
-        read: |config, value, name, problems| {
-            config.bracket_pair_guides_horizontal = read_bracket_guides(value, name, problems);
-        },
-        write: |config| {
-            config
-                .bracket_pair_guides_horizontal
-                .map(bracket_guides_json)
-        },
-    },
-    bool_field!("highlightActiveBracketPair", highlight_active_bracket_pair),
-    bool_field!("smoothScrolling", smooth_scrolling),
-    Field {
-        key: "smoothCaretMovement",
-        read: |config, value, name, problems| {
-            config.smooth_caret_movement = value.as_str().and_then(SmoothCaret::from_value);
-            if config.smooth_caret_movement.is_none() {
-                problems.push(t!("config-smooth-caret-invalid", name = name));
-            }
-        },
-        write: |config| {
-            config
-                .smooth_caret_movement
-                .map(|choice| Json::String(choice.as_str().into()))
-        },
-    },
-    bool_field!("outline", outline),
-    Field {
-        key: "outlinePosition",
-        read: |config, value, name, problems| {
-            let found = (OutlinePosition::ALL.into_iter())
-                .find(|position| value.as_str() == Some(position.key()));
-            match found {
-                Some(position) => config.outline_position = Some(position),
-                None => problems.push(t!("config-outline-position-invalid", name = name)),
-            }
-        },
-        write: |config| Some(Json::String(config.outline_position?.key().into())),
-    },
-    Field {
-        key: "renderWhitespace",
-        read: |config, value, name, problems| {
-            config.render_whitespace = match value.as_str() {
-                Some("none") => Some(RenderWhitespace::None),
-                Some("selection") => Some(RenderWhitespace::Selection),
-                Some("leading") => Some(RenderWhitespace::Leading),
-                Some("trailing") => Some(RenderWhitespace::Trailing),
-                Some("all") => Some(RenderWhitespace::All),
-                _ => {
-                    problems.push(t!("config-render-whitespace-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| {
-            let value = match config.render_whitespace? {
-                RenderWhitespace::None => "none",
-                RenderWhitespace::Selection => "selection",
-                RenderWhitespace::Leading => "leading",
-                RenderWhitespace::Trailing => "trailing",
-                RenderWhitespace::All => "all",
-            };
-            Some(Json::String(value.to_owned()))
-        },
-    },
-    cursor_style_field!(cursor_style),
-    bool_field!("cursorBlinking", cursor_blinking),
-    bool_field!("diffInline", diff_inline),
-    bool_field!("diffCollapseUnchanged", diff_collapse_unchanged),
-    bool_field!("lineNumbers", line_numbers),
-    bool_field!("statusBar", status_bar),
-    bool_field!("fullTabNames", full_tab_names),
-    bool_field!("closeTabOnDoubleClick", close_tab_on_double_click),
-    bool_field!("newFileOnDoubleClick", new_file_on_double_click),
-    bool_field!("restoreWindow", restore_window),
-];
-
 /// `ui` 一节。
 const UI: &[Field] = &[
     string_field!("font", ui_font),
     bool_field!("animations", ui_animations),
+    bool_field!("expandLongNames", ui_expand_long_names),
     Field {
         key: "size",
         read: |config, value, name, problems| {
@@ -558,7 +307,9 @@ const MARKDOWN: &[Field] = &[
         write: |config| config.markdown_size.map(number),
     },
     bool_field!("lineNumbers", markdown_line_numbers),
+    bool_field!("strictLineBreaks", markdown_strict_breaks),
     bool_field!("outline", markdown_outline),
+    bool_field!("numberHeadings", markdown_number_headings),
     bool_field!("drag", markdown_drag),
     bool_field!("shortcuts", markdown_shortcuts),
     bool_field!("focusMode", markdown_focus),
@@ -588,6 +339,7 @@ const MARKDOWN: &[Field] = &[
             Some(Json::String(value.into()))
         },
     },
+    bool_field!("fitTablesToTextWidth", markdown_fit_tables),
 ];
 
 /// `latex` 一节。
@@ -624,6 +376,7 @@ const VIM: &[Field] = &[
             Some(Json::String(value.to_owned()))
         },
     },
+    bool_field!("findBar", vim_find_bar),
     bool_field!("ignoreCase", vim_ignore_case),
     bool_field!("smartCase", vim_smart_case),
     Field {
@@ -817,10 +570,13 @@ const TERMINAL: &[Field] = &[
     cursor_style_field!(terminal_cursor_style),
     bool_field!("cursorBlinking", terminal_cursor_blinking),
     string_field!("shell", terminal_shell),
+    string_field!("startFolder", terminal_start_folder),
     bool_field!("shellIntegration", terminal_shell_integration),
+    bool_field!("markErrors", terminal_mark_errors),
     bool_field!("confirmClose", terminal_confirm_close),
     bool_field!("restoreOutput", terminal_restore_output),
     bool_field!("prompt", terminal_prompt),
+    bool_field!("gitEditor", terminal_git_editor),
     bool_field!("copyOnSelect", terminal_copy_on_select),
     Field {
         key: "rightClick",
@@ -909,7 +665,24 @@ const GIT: &[Field] = &[
     bool_field!("commitHistory", git_commit_history),
     bool_field!("lineCounts", git_line_counts),
     bool_field!("autoFetch", git_auto_fetch),
+    Field {
+        key: "forges",
+        read: |config, value, name, problems| {
+            read_forges(value, name, &mut config.git_forges, problems)
+        },
+        write: |config| {
+            let forges = &config.git_forges;
+            (!forges.is_empty()).then(|| {
+                Json::Object(
+                    (forges.iter())
+                        .map(|(host, forge)| (host.clone(), Json::String(forge.clone())))
+                        .collect(),
+                )
+            })
+        },
+    },
     bool_field!("stagingArea", git_staging_area),
+    bool_field!("confirmCommitAll", git_confirm_commit_all),
     bool_field!("combinedDiff", git_combined_diff),
     bool_field!("generateCommitMessage", git_generate_commit_message),
     Field {
@@ -1027,14 +800,23 @@ const GIT: &[Field] = &[
 mod ai;
 use ai::AI;
 mod commands;
+mod editor;
 use commands::{commands_json, read_commands, read_server_commands, server_commands_json};
+use editor::EDITOR;
+mod hosts;
+use hosts::{hosts_json, read_hosts};
 mod network;
 use network::NETWORK;
 mod servers;
-use servers::{read_servers, servers_json};
+pub use servers::set_settings_sections;
+use servers::{read_servers, servers_json, string_map};
 
-/// 挪过位置的设置：（旧的节，旧的键，新的节，新的键）。旧的位置仍然读入，写回时只写新的位置。
-const MOVED: &[(&str, &str, &str, &str)] = &[("git", "systemProxy", "network", "systemProxy")];
+/// 挪过位置或改名的设置：（旧的节，旧的键，新的节，新的键）。旧的位置仍然读入，写回时只写新的
+/// 位置；同一节中的旧键须按字母顺序排在新键之前，两者都写了时以新键为准。
+const MOVED: &[(&str, &str, &str, &str)] = &[
+    ("editor", "newFileOnStartup", "editor", "startupView"),
+    ("git", "systemProxy", "network", "systemProxy"),
+];
 
 /// 节 `name` 中的 `key` 挪去的位置的那一项。
 fn moved_to(name: &str, key: &str) -> Option<&'static Field> {
@@ -1074,7 +856,39 @@ const REMOTE: &[Field] = &[
             (!folders.is_empty()).then(|| Json::object(pairs))
         },
     },
+    bool_field!("gitIdentity", remote_git_identity),
+    Field {
+        key: "hosts",
+        read: |config, value, name, problems| {
+            read_hosts(value, name, &mut config.remote_hosts, problems)
+        },
+        write: |config| hosts_json(&config.remote_hosts),
+    },
 ];
+
+/// 把「域名 → 平台」的对象（`git.forges`）读入 `out`：域名转成小写，平台只能是 `github`、
+/// `gitlab`、`bitbucket`、`gitea` 或 `forgejo`，其余记入 `problems`。
+fn read_forges(
+    value: &Json,
+    name: &str,
+    out: &mut BTreeMap<String, String>,
+    problems: &mut Vec<String>,
+) {
+    let Some(pairs) = value.as_object() else {
+        problems.push(t!("config-not-object", name = name));
+        return;
+    };
+    for (host, forge) in pairs {
+        let entry = format!("{name}.{host}");
+        let forge = forge.as_str().map(str::to_ascii_lowercase);
+        match forge.as_deref() {
+            Some("github" | "gitlab" | "bitbucket" | "gitea" | "forgejo") => {
+                out.insert(host.trim().to_ascii_lowercase(), forge.unwrap_or_default());
+            }
+            _ => problems.push(t!("config-forge-invalid", name = entry)),
+        }
+    }
+}
 
 /// 把「远端目录 → 本机目录」的对象（`remote.localFolders`）读入 `out`，无法理解的地方记入
 /// `problems`，文案中用 `name` 指代这一项。
@@ -1179,29 +993,33 @@ const KEYBOARD: &[Field] = &[
 ];
 
 /// `files` 一节，用户配置和项目配置共用。
-pub(super) const FILES: &[Field] = &[Field {
-    key: "exclude",
-    read: |config, value, name, problems| {
-        let Some(items) = value.as_array() else {
-            problems.push(t!("config-not-array", name = name));
-            return;
-        };
-        let strings = items.iter().filter_map(|item| {
-            let text = item.as_str();
-            if text.is_none() {
-                problems.push(t!("config-item-not-string", name = name));
-            }
-            text.map(str::to_owned)
-        });
-        config.files_exclude = Some(strings.collect());
+pub(super) const FILES: &[Field] = &[
+    bool_field!("trimTrailingWhitespace", files_trim_trailing_whitespace),
+    bool_field!("insertFinalNewline", files_insert_final_newline),
+    Field {
+        key: "exclude",
+        read: |config, value, name, problems| {
+            let Some(items) = value.as_array() else {
+                problems.push(t!("config-not-array", name = name));
+                return;
+            };
+            let strings = items.iter().filter_map(|item| {
+                let text = item.as_str();
+                if text.is_none() {
+                    problems.push(t!("config-item-not-string", name = name));
+                }
+                text.map(str::to_owned)
+            });
+            config.files_exclude = Some(strings.collect());
+        },
+        write: |config| {
+            let patterns = config.files_exclude.as_ref()?;
+            Some(Json::Array(
+                patterns.iter().cloned().map(Json::String).collect(),
+            ))
+        },
     },
-    write: |config| {
-        let patterns = config.files_exclude.as_ref()?;
-        Some(Json::Array(
-            patterns.iter().cloned().map(Json::String).collect(),
-        ))
-    },
-}];
+];
 
 /// `format` 一节，用户配置和项目配置共用。
 ///

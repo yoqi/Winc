@@ -285,8 +285,8 @@ fn arrow_keys_fold_the_selected_changes_folders_and_backspace_reverts_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 更改列表有焦点时，复制和定位的快捷键取列表的选区（含「显示全部仓库」时其他仓库的文件），
-/// 不取编辑区里无关的文件。
+/// 更改列表有焦点时，复制、定位和全选的快捷键作用于列表（含「显示全部仓库」时其他仓库的
+/// 文件），不作用于编辑区里无关的文件。
 #[test]
 fn file_shortcuts_follow_the_changes_list_selection() {
     use crate::keymap::{self, Context, Preset};
@@ -367,6 +367,15 @@ fn file_shortcuts_follow_the_changes_list_selection() {
     );
     copy(&mut app, Action::CopyFileName);
     assert_eq!(app.clipboard.copied.as_deref(), Some("first.rs\nsecond.rs"));
+
+    // 全选选中列表中的文件，焦点不移到编辑区。
+    app.select_commit_files(vec![current.join("second.rs")]);
+    copy(&mut app, Action::SelectAll);
+    assert_eq!(app.focus, Focus::CommitList);
+    assert_eq!(
+        app.commit_selection(),
+        [current.join("first.rs"), current.join("second.rs")]
+    );
 
     // 文件管理器一次只显示一项，而且须是本机存在的文件。
     let reveal = |app: &mut App| {

@@ -19,6 +19,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["editor.action.revealDefinition"],
     ),
     (
+        GoToImplementation,
+        &["GotoImplementation"],
+        &["editor.action.goToImplementation"],
+    ),
+    (
         FindReferences,
         &["FindUsages", "ShowUsages"],
         &[
@@ -148,6 +153,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
     ),
     (OpenRecentFile, &["RecentFiles"], &[]),
     (Save, &["SaveAll"], &["workbench.action.files.save"]),
+    (
+        SaveWithoutFormatting,
+        &[],
+        &["workbench.action.files.saveWithoutFormatting"],
+    ),
     (SaveAs, &[], &["workbench.action.files.saveAs"]),
     (SaveAll, &[], &["workbench.action.files.saveAll"]),
     (
@@ -259,6 +269,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["editor.action.commentLine"],
     ),
     (
+        ToggleBlockComment,
+        &["CommentByBlockComment"],
+        &["editor.action.blockComment"],
+    ),
+    (
         MarkdownBold,
         &["org.intellij.plugins.markdown.ui.actions.styling.ToggleBoldAction"],
         &[],
@@ -297,6 +312,18 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         CursorLineEnd,
         &[],
         &["cursorLineEnd", "cursorLineEndSelect"],
+    ),
+    (CursorParagraphUp, &["EditorBackwardParagraph"], &[]),
+    (CursorParagraphDown, &["EditorForwardParagraph"], &[]),
+    (
+        SelectParagraphUp,
+        &["EditorBackwardParagraphWithSelection"],
+        &[],
+    ),
+    (
+        SelectParagraphDown,
+        &["EditorForwardParagraphWithSelection"],
+        &[],
     ),
     (
         DeleteAllRight,
@@ -556,6 +583,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         ToggleTerminalPanel,
         &["HideActiveWindow"],
         &["workbench.action.togglePanel"],
+    ),
+    (
+        ToggleOtherTerminalPanel,
+        &[],
+        &["workbench.action.toggleAuxiliaryBar"],
     ),
     (
         RunConfiguration,

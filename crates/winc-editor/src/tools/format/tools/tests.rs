@@ -30,11 +30,13 @@ fn rust_and_go_are_always_formatted_others_use_a_sign_or_what_is_installed() {
     let format = |language| detected(Task::Format, language, &dir);
     assert!(matches!(format("rust"), Detected::Preset(p, None) if p.name == "rustfmt"));
     assert!(matches!(format("go"), Detected::Preset(p, None) if p.name == "gofmt"));
-    assert_eq!(installed(format("javascript")), ["Prettier", "Biome"]);
+    for language in ["javascript", "typescript", "tsx"] {
+        assert_eq!(installed(format(language)), ["Prettier", "Biome", "Oxfmt"]);
+    }
     assert_eq!(installed(format("python")), ["Black", "Ruff"]);
     assert_eq!(installed(format("shell")), ["shfmt"]);
     // `jq` 会改写内容，不作为回退候选。
-    assert_eq!(installed(format("json")), ["Prettier", "Biome"]);
+    assert_eq!(installed(format("json")), ["Prettier", "Biome", "Oxfmt"]);
     assert_eq!(format("xml"), Detected::NoPreset);
     assert_eq!(format("makefile"), Detected::NoPreset);
 }

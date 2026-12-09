@@ -4,6 +4,7 @@
 //! 焦点和这些表找到目标。拖动包括标签排序、文件树拖动、滚动条和文本选区。
 
 mod click;
+mod cursor;
 mod drag;
 mod regions;
 mod shortcut;
@@ -24,8 +25,8 @@ use crate::app::{
     resize_cursor, tree_max_scroll,
 };
 use crate::layout::{
-    RowAction, Scrollbar, SearchParts, SettingControl, SettingsPart, SidebarView, hit,
-    hscrollbar_thumb, scroll_for_thumb, scrollbar_thumb, settings_thumb, settings_track,
+    RowAction, Scrollbar, SettingControl, SettingsPart, SidebarView, hit, hscrollbar_thumb,
+    scroll_for_thumb, scrollbar_thumb, settings_thumb, settings_track,
 };
 use crate::theme::*;
 
@@ -109,6 +110,7 @@ impl App {
                 | Drag::PaneDivider { .. }
                 | Drag::TerminalSplit { .. }
                 | Drag::TerminalGroupSplit { .. }
+                | Drag::TerminalListEdge { .. }
                 | Drag::OutlineDivider { .. }
         );
         if matches!(self.pointer.drag, Drag::TerminalDivider { .. }) {
@@ -171,7 +173,7 @@ impl App {
         if over_tip && (!pixels || self.scroll.wheel.on_tip) && self.lsp_tip_wheel(delta) {
             return;
         }
-        self.dismiss_lsp_tooltip();
+        self.dismiss_hover_card();
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。
         let search =

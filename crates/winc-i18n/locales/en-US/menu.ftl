@@ -86,11 +86,12 @@ menu-git-abort-desc = Restore the state from before the operation started
 menu-git-skip = Skip This Commit
 menu-git-skip-desc = Discard this commit’s changes and continue with the rest
 menu-git-push-ahead = { $count ->
-        [one] { $count } commit → { $upstream }
-       *[other] { $count } commits → { $upstream }
+        [one] { $count } commit → { $target }
+       *[other] { $count } commits → { $target }
     }
-menu-git-push-up-to-date = To { $upstream }, nothing to push
+menu-git-push-up-to-date = To { $target }, nothing to push
 menu-git-push-set-upstream = Push “{ $branch }” and set it as upstream
+menu-git-push-publish-to = Push “{ $branch }” to { $target }
 menu-git-pull-behind = { $count ->
         [one] { $count } commit ← { $upstream }
        *[other] { $count } commits ← { $upstream }
@@ -127,6 +128,7 @@ menu-download = Download…
 menu-reveal-in-tree = Reveal in File Tree
 menu-tree-collapse-all = Collapse All Folders
 menu-tree-locate = Reveal Active File
+menu-tree-filter = Filter by Name
 menu-reveal-source = Show in Source
 menu-filter-no-match = No matches
 menu-text-width = Text Width
@@ -281,3 +283,21 @@ menu-hex-go-to = Go to Offset…
 menu-clear-recent = Clear Recent…
 menu-remove-from-recent = Remove from Recent
 menu-recent-rename = Rename…
+
+## Block handle menu
+
+menu-md-block-copy = Copy
+menu-md-block-cut = Cut
+menu-md-block-paste = Paste
+menu-md-block-delete = Delete
+menu-md-block-move-up = Move Up
+menu-md-block-move-down = Move Down
+menu-md-block-insert-above = Insert Block Above
+menu-md-block-insert-below = Insert Block Below
+menu-md-block-paragraph = Paragraph
+menu-md-block-callout = Convert to Callout
+menu-md-block-callout-note = Note
+menu-md-block-callout-tip = Tip
+menu-md-block-callout-important = Important
+menu-md-block-callout-warning = Warning
+menu-md-block-callout-caution = Caution

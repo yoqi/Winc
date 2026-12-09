@@ -650,3 +650,31 @@ fn focus_rechecks_git_with_a_live_local_watcher() {
     drop(app);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 输入名字期间外部删除条目：输入行随目标目录移动，目标没了时关闭，绘制不越界（#1345）。
+#[test]
+fn the_name_input_follows_its_target_through_outside_deletions() {
+    // 只有两个空目录：删掉第一个后行数少于输入行原来的行号。
+    let dir = sample_folder("watch-name-input").join("two");
+    for name in ["_a", "_b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let mut app = app_with(&dir, false);
+    let ws = app.editor.workspace.as_mut().unwrap();
+    let target = ws.row_of(&dir.join("_b")).unwrap();
+    ws.select(Some(target));
+    app.start_new_entry(false);
+    paint(&mut app);
+
+    std::fs::remove_dir_all(dir.join("_a")).unwrap();
+    app.apply_changes(changes(&dir, &["_a"]));
+    paint(&mut app);
+    assert!(app.panels.name_input.is_some());
+
+    std::fs::remove_dir_all(dir.join("_b")).unwrap();
+    app.apply_changes(changes(&dir, &["_b"]));
+    paint(&mut app);
+    assert!(app.panels.name_input.is_none());
+    assert_eq!(app.focus, Focus::Tree);
+}

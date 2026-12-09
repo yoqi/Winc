@@ -201,8 +201,7 @@ impl App {
         if let Some(row) = form.rows.first_mut() {
             row.action = RebaseAction::Reword;
             row.message = Some(row.commit.message.clone());
-            field.set_text(&row.commit.message);
-            field.set_caret(field.text().len(), false);
+            show_message(&mut field, &row.commit.message);
         }
         let kind = FormKind::Rebase(Box::new(form));
         self.show_form_dialog(kind, field, DialogPart::Branch);
@@ -230,8 +229,7 @@ impl App {
         let mut field = TextField::multiline();
         if let Some(row) = form.rows.first_mut() {
             row.message = Some(message.clone());
-            field.set_text(&message);
-            field.set_caret(field.text().len(), false);
+            show_message(&mut field, &message);
         }
         let kind = FormKind::Rebase(Box::new(form));
         self.show_form_dialog(kind, field, DialogPart::Branch);
@@ -420,8 +418,22 @@ impl App {
         }
     }
 
-    /// 在交互式变基对话框的列表上滚动 `dy`（逻辑像素）。
+    /// 在变基、编辑提交说明等对话框上滚动 `dy`（逻辑像素）：指针在信息框上时滚动其中的文字，
+    /// 否则滚动提交列表。
     pub(in crate::app) fn rebase_wheel(&mut self, dy: f32) {
+        let message = self.dialog_layout().branch;
+        let (x, y) = self.mouse();
+        if let Some(dialog) = &mut self.overlays.form_dialog
+            && let FormKind::Rebase(form) = &dialog.kind
+            && (form.message_only() || form.rewording())
+            && message.contains(x, y)
+        {
+            // 上限在绘制时按文字的行数收紧。
+            let view = &mut dialog.name.view;
+            view.scroll = (view.scroll - dy).max(0.0);
+            self.request_redraw();
+            return;
+        }
         let list = self.dialog_layout().list;
         self.with_rebase(|form, _| {
             let content = form.rows.len() as f32 * REBASE_ROW_H;
@@ -505,8 +517,14 @@ fn load_message(form: &RebaseForm, field: &mut TextField) {
         .rows
         .get(form.selected)
         .and_then(|row| row.message.as_deref());
-    field.set_text(message.unwrap_or_default());
-    field.set_caret(field.text().len(), false);
+    show_message(field, message.unwrap_or_default());
+}
+
+/// 把提交说明 `message` 放进信息框，光标位于标题行末尾：超出信息框的长说明从开头显示。
+fn show_message(field: &mut TextField, message: &str) {
+    field.set_text(message);
+    let title = field.text().find('\n').unwrap_or(field.text().len());
+    field.set_caret(title, false);
 }
 
 #[cfg(test)]

@@ -965,6 +965,12 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
             Some((rect, with_key(t!("cmd-settings"), Some(Action::Settings))))
         }
+        Hover::PickerPart(part @ crate::app::PickerPart::PullRow(row)) => {
+            let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
+            let branch = app.git.branches.get(app.picker_branch_at(row)?)?;
+            let tip = t!("git-branch-pull-tip", name = branch.name.as_str());
+            Some((rect, tip))
+        }
         // 分支选择器的拉取、推送、获取：写明会做什么（和谁差几个提交、推到哪里）；不能用时写原因。
         Hover::PickerPart(
             part @ (crate::app::PickerPart::Pull
@@ -1069,25 +1075,38 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
         // 同步控件上没有文字，要做的事写在这里。
         Hover::Commit(target @ CommitTarget::Sync) => {
             let rect = app.hits.commit.iter().find(|(_, t)| *t == target)?.0;
-            let upstream = (app.git.branches.iter())
-                .find(|b| b.current)
+            let current = app.git.branches.iter().find(|b| b.current);
+            let upstream = current
                 .and_then(|b| b.upstream.as_deref())
                 .unwrap_or_default();
+            let target = app.git.push_target.as_deref().unwrap_or(upstream);
             let label = match (app.git.branch.running.as_deref(), app.git_sync_state()) {
                 (Some(task), _) => t!("workspace-status-branch-running", task = task),
-                (None, SyncState::Publish) => t!("git-tip-publish").to_owned(),
+                (None, SyncState::Publish) => {
+                    match current.and_then(|b| app.publish_elsewhere(&b.name)) {
+                        Some(target) => t!("git-tip-publish-to", target = target),
+                        None => t!("git-tip-publish").to_owned(),
+                    }
+                }
                 (None, SyncState::InSync) => t!("git-tip-in-sync", upstream = upstream),
                 (None, SyncState::Push(count)) => {
-                    t!("git-tip-push", count = count, upstream = upstream)
+                    t!("git-tip-push", count = count, target = target)
                 }
                 (None, SyncState::Pull(count)) => {
                     t!("git-tip-pull", count = count, upstream = upstream)
                 }
-                (None, SyncState::Both { ahead, behind }) => t!(
+                (None, SyncState::Both { ahead, behind }) if target == upstream => t!(
                     "git-tip-both",
                     ahead = ahead,
                     behind = behind,
                     upstream = upstream
+                ),
+                (None, SyncState::Both { ahead, behind }) => t!(
+                    "git-tip-both-to",
+                    ahead = ahead,
+                    behind = behind,
+                    upstream = upstream,
+                    target = target
                 ),
                 (None, SyncState::NoRemote | SyncState::Hidden) => t!("git-tip-fetch").to_owned(),
             };
@@ -1262,7 +1281,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
                     t!("settings-git-combined-diff"),
                     Some(Action::GitToggleCombinedDiff),
                 ),
-                _ if app.editor.active()?.diff.as_deref()?.collapses() => {
+                _ if app.editor.active()?.diff.as_deref()?.shows_folds() => {
                     t!("workspace-tip-expand-unchanged").to_owned()
                 }
                 _ => t!("workspace-tip-collapse-unchanged").to_owned(),

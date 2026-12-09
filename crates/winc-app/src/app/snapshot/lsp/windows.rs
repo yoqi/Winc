@@ -240,9 +240,19 @@ fn switching_the_module_off_stops_servers_in_every_window() {
 fn quitting_waits_for_language_servers_to_exit() {
     let (mut winc, ws, a, _) = shared_windows("lsp-windows-quit");
     winc.set_active(a);
-    winc.app(a).request_quit();
+    // 放弃修改后退出：之后窗口隐藏、失去焦点，自动保存不得写入放弃的内容。
+    let file = ws.dir.join("short.rs");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let app = winc.app(a);
+    app.config.hot_exit = Some(false);
+    app.config.auto_save = Some(winc_config::AutoSave::OnFocusChange);
+    app.run(Command::Insert("x".into()));
+    app.request_quit();
+    app.answer_save_prompt(SaveChoice::Discard);
     let (_, exit) = winc.settle_for_test();
     assert!(!exit, "关闭握手完成之前不结束事件循环");
+    winc.app(a).focus_changed(false);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
     let until = Instant::now() + TIMEOUT;
     loop {
         winc.poll_lsp_for_test();

@@ -7,6 +7,7 @@ fn endpoint(protocol: AiProtocol) -> Endpoint {
         protocol,
         base_url: "https://example.com/v1".into(),
         model: "m".into(),
+        effort: None,
         api_key: Some("k".into()),
         timeout: 30,
         verify_certificate: true,
@@ -83,6 +84,24 @@ fn each_protocol_has_its_path_body_and_key_header() {
         body(AiProtocol::Interactions),
         r#"{"input":"U","model":"m","system_instruction":"S"}"#
     );
+
+    // 设置了推理强度时按各协议的字段发送。
+    for (protocol, field) in [
+        (AiProtocol::ChatCompletions, r#""reasoning_effort":"low""#),
+        (AiProtocol::Responses, r#""reasoning":{"effort":"low"}"#),
+        (AiProtocol::Messages, r#""output_config":{"effort":"low"}"#),
+        (
+            AiProtocol::Interactions,
+            r#""generation_config":{"thinking_level":"low"}"#,
+        ),
+    ] {
+        let endpoint = Endpoint {
+            effort: Some("low".into()),
+            ..endpoint(protocol)
+        };
+        let body = request(&endpoint, "S", "U").1.compact();
+        assert!(body.contains(field), "{body}");
+    }
 
     let names = |p| {
         headers(&endpoint(p))
@@ -205,6 +224,7 @@ fn a_request_is_sent_with_curl() {
         protocol: AiProtocol::Messages,
         base_url: format!("http://127.0.0.1:{port}/v1"),
         model: "m".into(),
+        effort: None,
         api_key: Some("sk-secret".into()),
         timeout: 30,
         verify_certificate: true,

@@ -99,6 +99,12 @@ const NOT_TYPES: &[&str] = &[
     "then", "set", "where", "on", "when", "update", "select", "by",
 ];
 
+/// 出现在声明关键字之前时，表明该行引用别处声明的名字：`import type A`、`using namespace std`、
+/// `friend class A`、SQL 的 `DROP TYPE a`。
+const REFERRING: &[&str] = &[
+    "import", "use", "using", "friend", "drop", "alter", "sizeof", "typeof", "delete",
+];
+
 /// 一种定义写法：类别和匹配后的检查。
 struct Form {
     kind: Kind,
@@ -110,6 +116,8 @@ struct Form {
 enum Check {
     /// 不检查。
     None,
+    /// 关键字引出的声明：所在的上下文只是提到名字时不算（[`only_names`]）。
+    Keyword,
     /// 名字之前的单词不是语句关键字（[`NOT_RETURN_TYPES`]）。
     Statement,
     /// 名字之前是类型：不是语句关键字（[`NOT_TYPES`]），也不是乘法 `a * b` 或按位与 `a & b`。
@@ -168,14 +176,24 @@ fn forms(name: &str, local: bool) -> Vec<(String, Form)> {
         )
     };
 
+    let keyword = |pattern: String| {
+        (
+            pattern,
+            Form {
+                kind: Kind::Declaration,
+                check: Check::Keyword,
+            },
+        )
+    };
+
     let mut all = vec![
         // 关键字后跟名字：函数、类型、模块和常量的声明。
-        declaration(format!(
+        keyword(format!(
             r"\b(?:fn|trait|type|mod|def|defp|defmacro|defmacrop|defguard|defprotocol|defimpl|defdelegate|defmodule|defn-|defn|defmulti|defonce|defrecord|deftype|defstruct|class|interface|func|function|fun|sub|object|protocol|extension|module|namespace|record|macro_rules!|macro|data|newtype)\s+(?:(?:mut|rec|mutable|inline|private|abstract|static|async)\s+|\*\s*)*{qualifier}{sigil}(?P<NAME>{escaped}){after}"
         )),
         // C 系语言中这些关键字之后常是类型名（`static uart_ctx_t s;`）：名字之后紧跟名字、`*` 或
         // `&` 时是类型的使用。
-        declaration(format!(
+        keyword(format!(
             r"\b(?:struct|enum|union|const|static|typedef)\s+(?:(?:mut|inline|static|const)\s+)*{qualifier}{sigil}(?P<NAME>{escaped})\s*(?:[^\w\s$*&'?!-]|$)"
         )),
         // Go 的方法：`func (r *T) name(`。
@@ -489,6 +507,12 @@ impl Finder {
     ) -> Option<Definition> {
         let (mut definition, check) = self.matched(line)?;
         match (check, definition.kind) {
+            // shell 的 `type name` 是查询命令的内建命令。
+            (Check::Keyword, _)
+                if language.id == "shell" && line.trim_start().starts_with("type ") =>
+            {
+                None
+            }
             (Check::Enumerator, _) => in_enum(text, index).then_some(definition),
             (Check::UntypedFunction, _) if matches!(language.id, "c" | "objective-c") => {
                 (!definition.indented && return_type_above(text, index)).then_some(definition)
@@ -515,8 +539,13 @@ impl Finder {
             .find_map(|(group, form)| Some((captures.name(group)?, form)))?;
         let before = &line[..name.start()];
         let rejected = match form.check {
+            Check::Keyword => only_names(line, captures.get(0)?.start(), name.end()),
             Check::Statement => returns_nothing(before),
-            Check::CDeclaration => not_a_type(before),
+            // `type A,` 符合「类型 名字」的写法，按关键字的上下文判断。
+            Check::CDeclaration if before.trim() == "type" => {
+                only_names(line, before.len() - before.trim_start().len(), name.end())
+            }
+            Check::CDeclaration => not_a_type(before) || refers(before),
             Check::None | Check::UntypedFunction | Check::ReturnTypeAbove | Check::Enumerator => {
                 false
             }
@@ -569,6 +598,50 @@ pub(crate) fn is_text(kind: winc_syntax::TokenKind) -> bool {
         kind,
         winc_syntax::TokenKind::Comment | winc_syntax::TokenKind::String
     )
+}
+
+/// `c` 是否可以出现在单词中。
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `before`（关键字或名字之前的部分）中是否有表明引用的单词（[`REFERRING`]）。
+///
+/// 只认全小写或全大写（SQL 的写法）：首字母大写的 `Delete`、`Import` 是类型名。
+fn refers(before: &str) -> bool {
+    (before.split(|c| !is_word(c)))
+        .any(|found| (REFERRING.iter()).any(|&r| found == r || found == r.to_ascii_uppercase()))
+}
+
+/// 从 `start` 处的关键字到 `end`（名字末尾）的写法是否只是提到名字而不是声明它：引用别处声明
+/// 的语句（[`REFERRING`]）、模板与强制转换中的类型、指针与生命周期、导入列表中的一项，以及其他
+/// 语言中名为 `data` 的字段。
+fn only_names(line: &str, start: usize, end: usize) -> bool {
+    let (before, after) = (&line[..start], line[end..].trim_start());
+    let keyword = line[start..]
+        .split(|c| !is_word(c))
+        .next()
+        .unwrap_or_default();
+    refers(before)
+        || match keyword {
+            // `template <class T>`、`(struct node)`。
+            "class" | "struct" | "enum" | "union"
+                if before.trim_end().ends_with(['<', '(', ',']) =>
+            {
+                true
+            }
+            // `*const T`、`&'static T`。
+            "const" | "static" => before.ends_with(['*', '&', '\'']),
+            // `{ type A, type B }`，以及换行列出的最后一项。
+            "type" => {
+                after.starts_with([',', '}'])
+                    || after.starts_with("as ")
+                    || (after.is_empty() && line.starts_with(char::is_whitespace))
+            }
+            // Haskell 在行首声明；缩进的 `data Value` 是字段。
+            "data" | "newtype" => start != 0,
+            _ => false,
+        }
 }
 
 /// `before`（名字之前的部分）的最后一个单词是否是语句关键字（见 [`NOT_RETURN_TYPES`]）。

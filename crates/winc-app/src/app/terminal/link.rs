@@ -1,6 +1,6 @@
-//! 终端里的链接：按住 ⌘ 时认鼠标所在那一行里的 OSC 8 超链接、网址和存在的文件
-//! （`路径:行:列`，也认不带行号的路径），画下划线；⌘ 单击打开：网址交给系统，文件在
-//! 编辑区打开到那一行那一列，⌘⇧ 单击在文件树里定位。
+//! 终端里的链接：认鼠标所在那一行里的 OSC 8 超链接、网址和存在的文件
+//! （`路径:行:列`，也认不带行号的路径）。停住时提示指向哪里；按住 ⌘ 时画下划线，⌘ 单击打开：
+//! 网址交给系统，文件在编辑区打开到那一行那一列，⌘⇧ 单击在文件树里定位。
 //!
 //! 只看鼠标所在的一行（网址连同折行的相邻行），不扫整屏和回滚缓冲。相对路径按那一行所在的
 //! 命令运行时的目录解析（命令块记着 OSC 7 报的目录），没有块时用 shell 最近报的目录，再没有
@@ -14,6 +14,7 @@ use super::locate::{locations, position, url_across};
 use super::tab::{TermTab, cells_text};
 use crate::app::NoticeKind;
 use crate::system;
+use cpui_render::Rect;
 use winc_editor::goto::{self, TargetPos};
 use winc_pty::protocol::Line;
 
@@ -30,7 +31,7 @@ pub(crate) enum Target {
     },
 }
 
-/// 按住 ⌘ 时鼠标下的链接。
+/// 鼠标下的链接。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TermLink {
     /// 链接所在的标签。
@@ -265,7 +266,8 @@ fn link_at(
 }
 
 impl App {
-    /// 鼠标动了或者修饰键变了：按住 ⌘（别的系统上是 Ctrl）、鼠标在网格上时认鼠标下的链接。
+    /// 鼠标动了或者修饰键变了：鼠标在网格上时认鼠标下的链接；按住 ⌘（别的系统上是 Ctrl）时
+    /// 它成为可以点开的链接。
     pub(in crate::app) fn update_terminal_link(&mut self) {
         let held = if cfg!(target_os = "macos") {
             self.pointer.modifiers.super_key()
@@ -276,7 +278,7 @@ impl App {
         let view = self.terminal_view();
         let root = self.editor.root().map(Path::to_path_buf);
         // 吸顶的命令行、折起的那一行底下的字看不见，不认链接。
-        let link = if held && view.contains(x, y) && self.terminal_shows_line(y) {
+        let pointed = if view.contains(x, y) && self.terminal_shows_line(y) {
             self.terminal_point(x, y, false).and_then(|point| {
                 let tab = self.terminal.tab()?;
                 let exists = |path: &Path, numbered| self.terminal_target(path, numbered);
@@ -293,11 +295,49 @@ impl App {
         } else {
             None
         };
+        let link = pointed.clone().filter(|_| held);
+        if pointed != self.terminal.pointed {
+            self.terminal.pointed = pointed;
+            self.request_redraw();
+        }
         if link != self.terminal.link {
             self.terminal.link = link;
             self.update_cursor_icon();
             self.request_redraw();
         }
+    }
+
+    /// 返回悬停提示指向的链接：它在窗口中的范围和指向哪里。
+    ///
+    /// 只在鼠标仍停在链接上时返回：内容滚动之后不再提示原来的链接。
+    pub(crate) fn terminal_link_tip(&self) -> Option<(Rect, String)> {
+        let link = self.terminal.pointed.as_ref()?;
+        let (x, y) = self.pointer.mouse;
+        let point = self.terminal_point(x, y, false)?;
+        let on = point.line == link.line && (link.start..link.end).contains(&point.col);
+        if !on || self.terminal.tab()?.id != link.tab {
+            return None;
+        }
+        let (cell, height) = (self.metrics.terminal_cell, self.fonts.terminal_line_height);
+        let (_, origin) = self.terminal_origin();
+        let top = origin + ((y - origin) / height).floor() * height;
+        let left = self.terminal_grid().x + link.start as f32 * cell;
+        let anchor = Rect::new(left, top, (link.end - link.start) as f32 * cell, height);
+        let text = match &link.target {
+            Target::Url(url) => url.clone(),
+            Target::File { path, line, col } => {
+                let relative = self.relative_path(path);
+                let mut text = relative.unwrap_or_else(|| path.display().to_string());
+                if let Some(line) = line {
+                    text += &format!(":{line}");
+                    if let Some(col) = col {
+                        text += &format!(":{col}");
+                    }
+                }
+                text
+            }
+        };
+        Some((anchor, text))
     }
 
     /// ⌘ 单击：打开鼠标下的链接（`reveal` 为真时文件在文件树里定位）。

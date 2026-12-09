@@ -25,6 +25,8 @@ pub(super) mod kind {
     pub const STOP: u8 = 9;
     /// 保存或删掉最近的输出。
     pub const RECORD: u8 = 10;
+    /// 取一段输出。
+    pub const OUTPUT: u8 = 11;
 
     /// 握手，辅助进程启动后的第一条消息。
     pub const HELLO: u8 = 64;
@@ -118,6 +120,18 @@ impl Message for ToHelper {
                 w.u64(*start);
                 w.u64(*end);
             }
+            ToHelper::Output {
+                tab,
+                id,
+                start,
+                end,
+            } => {
+                w.u8(kind::OUTPUT);
+                w.u16(*tab);
+                w.u32(*id);
+                w.u64(*start);
+                w.u64(*end);
+            }
             ToHelper::Clear { tab } => {
                 w.u8(kind::CLEAR);
                 w.u16(*tab);
@@ -198,6 +212,12 @@ impl Message for ToHelper {
             },
             kind::CREDIT => ToHelper::Credit { tab: r.u16()? },
             kind::HISTORY => ToHelper::History {
+                tab: r.u16()?,
+                id: r.u32()?,
+                start: r.u64()?,
+                end: r.u64()?,
+            },
+            kind::OUTPUT => ToHelper::Output {
                 tab: r.u16()?,
                 id: r.u32()?,
                 start: r.u64()?,

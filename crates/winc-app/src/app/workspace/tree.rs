@@ -15,11 +15,6 @@ pub struct NameInput {
     pub dir: PathBuf,
     /// 新建的是文件还是目录。
     pub kind: EntryKind,
-    /// 绘制在文件树的第几行（从 0 起）：新建时是目标目录子树的第一行（插入的行），
-    /// 改名时是原来的那一行。
-    pub index: usize,
-    /// 这一行的缩进层级（从 0 起）。
-    pub depth: usize,
     /// 名字输入框。
     pub field: TextField,
     /// 上一次提交失败的原因，显示在名字右边。
@@ -407,6 +402,11 @@ impl App {
         };
     }
 
+    /// 侧栏中放不下的名称是否用提示框显示，而不是悬停时展开（`ui.expandLongNames`）。
+    pub(crate) fn long_names_in_tooltip(&self) -> bool {
+        self.config.ui_expand_long_names == Some(false)
+    }
+
     /// 返回可能需要展开显示全名的文件树行序号：鼠标悬停在文件树的行或分隔条上时，
     /// 鼠标纵坐标所在的行。
     ///
@@ -563,8 +563,8 @@ impl App {
             // 露出的是输入名字的那一行时，取它所在的目录；是正在收回的子行时，取被收起的目录。
             let first = match self.tree_slot_at(top) {
                 TreeSlot::Entry(index) => index,
-                TreeSlot::Inserted => match self.panels.name_input.as_ref() {
-                    Some(input) if input.index > 0 => input.index - 1,
+                TreeSlot::Inserted => match self.name_input_row() {
+                    Some((index, _)) if index > 0 => index - 1,
                     _ => break,
                 },
                 TreeSlot::Removed => match &self.panels.tree.motion {
@@ -624,15 +624,29 @@ impl App {
             (self.panels.tree.scroll + self.tree_row_top(index) - target).max(0.0);
     }
 
+    /// 返回文件树中输入名字那一行的（行号，缩进层级），均从 0 起：新建时是目标目录子树的第一行
+    /// （插入的行），改名时是原条目所在的行。
+    ///
+    /// 按当前的各行计算，后台刷新增删条目后随目标移动；目标已不在树中时为 `None`。
+    pub(crate) fn name_input_row(&self) -> Option<(usize, usize)> {
+        let entry = self.panels.name_input.as_ref()?;
+        let ws = self.editor.workspace.as_ref()?;
+        let (path, below) = match &entry.rename {
+            Some((path, _)) => (path, 0),
+            None if entry.dir == ws.root => return Some((0, 0)),
+            None => (&entry.dir, 1),
+        };
+        let at = ws.row_of(path)?;
+        Some((at + below, ws.rows()[at].depth + below))
+    }
+
     /// 返回新建时插入文件树的那一行所在的槽位序号。
     ///
     /// 改名是在原来那一行上进行，不插入行，此时返回 `None`。
     fn inserted_row(&self) -> Option<usize> {
-        self.panels
-            .name_input
-            .as_ref()
-            .filter(|e| e.rename.is_none())
-            .map(|e| e.index)
+        let entry = self.panels.name_input.as_ref()?;
+        let (index, _) = self.name_input_row()?;
+        entry.rename.is_none().then_some(index)
     }
 
     /// 返回第 `index` 个条目绘制在第几个槽位：位于新建时插入的那一行之后的条目向下挪一格。
@@ -868,12 +882,10 @@ impl App {
             None => (None, ws.target_dir()),
         };
         let at = (dir != ws.root).then(|| ws.row_of(&dir)).flatten();
-        let (index, depth) = match at {
-            Some(at) => (at + 1, ws.rows()[at].depth + 1),
-            None if dir == ws.root => (0, 0),
-            // 目标目录来自选中的那一行（它自己或它的上一级），一定在文件树中。
-            None => return,
-        };
+        // 目标目录来自选中的那一行（它自己或它的上一级），一定在文件树中。
+        if at.is_none() && dir != ws.root {
+            return;
+        }
 
         // 目标目录还处于收起状态时先展开：走带动画的路径，使输入行随子行一起露出。
         if let Some(at) = at.filter(|&at| !ws.rows()[at].expanded) {
@@ -884,8 +896,6 @@ impl App {
         self.panels.name_input = Some(NameInput {
             dir,
             kind,
-            index,
-            depth,
             field,
             error: None,
             rename: None,
@@ -894,7 +904,9 @@ impl App {
         });
         self.focus = Focus::Prompt;
         self.ime.field_preedit.clear();
-        self.scroll_tree_to_slot(index, depth, false);
+        if let Some((index, depth)) = self.name_input_row() {
+            self.scroll_tree_to_slot(index, depth, false);
+        }
         self.relayout();
         self.request_redraw();
     }
@@ -927,10 +939,10 @@ impl App {
 
     /// 返回文件树中输入名字那一行在窗口中的矩形；不在可见范围内时返回 `None`。
     pub(in crate::app) fn name_input_rect(&self) -> Option<Rect> {
-        let entry = self.panels.name_input.as_ref()?;
+        let (index, _) = self.name_input_row()?;
         let tree = self.layout.tree;
         let scroll = crate::layout::drawn_scroll(self.panels.tree.scroll);
-        let y = tree.y + entry.index as f32 * TREE_ROW - scroll;
+        let y = tree.y + index as f32 * TREE_ROW - scroll;
         let rect = Rect::new(tree.x, y, tree.w, TREE_ROW);
         (rect.bottom() > tree.y && rect.y < tree.bottom()).then_some(rect)
     }

@@ -453,7 +453,7 @@ fn tidying_keeps_every_cursor_and_its_line() {
     doc.set_selections(cursors.clone(), 1);
 
     // 自动保存：两个光标所在的行都保留行尾空白，只清理中间一行；两个光标都保留。
-    assert!(doc.tidy_for_save(None, true));
+    assert!(doc.tidy_for_save(None, true, Default::default()));
     assert_eq!(doc.text_range(0, 100).unwrap(), "a = \nb =\nc = \n");
     assert_eq!(
         doc.selections(),
@@ -464,7 +464,7 @@ fn tidying_keeps_every_cursor_and_its_line() {
     assert_eq!(doc.selections(), (cursors, 1));
 
     // 手动保存：全部清理，光标随之移动。
-    assert!(doc.tidy_for_save(None, false));
+    assert!(doc.tidy_for_save(None, false, Default::default()));
     assert_eq!(doc.text_range(0, 100).unwrap(), "a =\nb =\nc =\n");
     assert_eq!(
         doc.selections(),
@@ -1313,19 +1313,27 @@ fn a_document_on_a_remote_host_opens_saves_and_notices_changes() {
 /// 远距离跳转后精确的高亮状态尚未推算到时，近似状态按回看范围内的块注释着色。
 #[test]
 fn far_lines_get_an_approximate_highlight_state_before_the_exact_one() {
-    // 第 20000 行起是一段块注释，跳到其中的第 20005 行：每帧只推算 10 行时远未到达。
-    let mut text = "let a = 1;\n".repeat(20_000);
+    // 注释位于首次可精确分析的字节范围之外，跳转时先按窗口着色。
+    let mut text = "let a = 1;\n".repeat(50_000);
     text.push_str("/*\n");
     text.push_str(&" * note\n".repeat(10));
     text.push_str("*/\n");
     let mut doc = Document::from_text(DocumentId(1), &text);
-    doc.set_language("a.rs");
-    let line = 20_005;
-    assert_eq!(doc.highlight_state(line, 10), None);
-    let approx = doc.approx_highlight_state(line);
-    assert!(approx.is_quoted(), "{approx:?}");
-    // 精确的状态推算完成后与近似状态一致。
-    assert_eq!(doc.highlight_state(line, usize::MAX), Some(approx));
+    doc.set_language("a.ets");
+    let line = 50_005;
+    assert!(doc.prepare_highlight(line));
+    let window_context = doc.highlighter.token_context(line).unwrap();
+    let mut approx = Vec::new();
+    doc.highlight_tokens(line, &mut approx);
+    assert_eq!(doc.highlighter.known_quoted(line), Some(true));
+    assert_eq!(approx[0].kind, winc_syntax::TokenKind::Comment);
+    // 精确分析完成后着色与近似结果一致。
+    assert!(doc.prepare_highlight(25_000));
+    assert!(doc.prepare_highlight(line));
+    assert_ne!(doc.highlighter.token_context(line), Some(window_context));
+    let mut exact = Vec::new();
+    assert!(doc.known_highlight_tokens(line, &mut exact));
+    assert_eq!(exact, approx);
 }
 
 #[test]
@@ -1420,9 +1428,13 @@ fn an_empty_draft_is_clean_again_after_deleting_its_text() {
 fn restoring_an_untitled_backup_keeps_an_empty_baseline() {
     let mut doc = Document::empty(DocumentId(1));
     assert_eq!(
-        doc.restore_unsaved("草稿", None, Selection::default(), false),
+        doc.restore_draft("草稿", Selection::default(), false),
         Some(false)
     );
+    assert!(doc.is_dirty());
+    // 刚恢复的未命名文档没有磁盘基线，撤销不应清空内容。
+    doc.execute(Command::Undo, 10, 4);
+    assert_eq!(doc.text().rope().unwrap().to_string(), "草稿");
     assert!(doc.is_dirty());
     doc.execute(Command::SelectAll, 10, 4);
     doc.execute(Command::Backspace { word: false }, 10, 4);

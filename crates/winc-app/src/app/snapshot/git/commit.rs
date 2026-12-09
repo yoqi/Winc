@@ -279,3 +279,118 @@ fn a_shorter_list_is_visible_after_scrolling_far_down() {
         "列表应当画出剩下的改动"
     );
 }
+
+/// 名字放不下的行写全名时，行尾的按钮移到名字之后，照样能点。
+#[test]
+fn row_buttons_follow_a_full_file_name() {
+    let Some((mut app, root)) = git_app("git-commit-long-name", false) else {
+        return;
+    };
+    std::fs::write(
+        root.join("src/a_very_long_module_name_that_never_fits_the_sidebar.rs"),
+        "x",
+    )
+    .unwrap();
+    app.run_action(Action::ShowCommit);
+    app.git_refresh();
+    paint(&mut app);
+    let list = app.commit_parts().list;
+    let long = (app.git.status.as_ref().unwrap().entries.iter())
+        .position(|e| e.path.to_string_lossy().contains("never_fits"))
+        .unwrap();
+    let find = |app: &App, wanted: CommitTarget| {
+        let hits = app.hits.commit.iter();
+        hits.filter(|(_, t)| *t == wanted).map(|&(r, _)| r).next()
+    };
+    let row = find(&app, CommitTarget::File(long)).unwrap();
+    app.on_mouse_move(row.x + 80.0, row.y + row.h / 2.0);
+    paint(&mut app);
+    paint(&mut app);
+    shoot_if_asked(&mut app, "commit-long-name");
+    let revert = find(&app, CommitTarget::RevertFile(long)).expect("按钮仍在");
+    assert!(revert.x > list.right(), "{revert:?} {list:?}");
+    app.on_mouse_move(revert.x + 4.0, revert.y + 4.0);
+    paint(&mut app);
+    assert_eq!(
+        app.pointer.hover,
+        Hover::Commit(CommitTarget::RevertFile(long))
+    );
+
+    // 改用提示框时不展开：按钮留在行尾，完整路径记为提示。
+    app.config.ui_expand_long_names = Some(false);
+    app.on_mouse_move(row.x + 80.0, row.y + row.h / 2.0);
+    paint(&mut app);
+    paint(&mut app);
+    let revert = find(&app, CommitTarget::RevertFile(long)).expect("按钮仍在");
+    assert!(revert.right() <= list.right(), "{revert:?} {list:?}");
+    let tip = app.hits.name_tip.as_ref().map(|(_, text)| text.as_str());
+    assert_eq!(
+        tip,
+        Some("src/a_very_long_module_name_that_never_fits_the_sidebar.rs")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 组展开、收起的动画中后台刷新使改动变少：动画记录的行作废，按新的列表绘制，不越界（#1346）。
+#[test]
+fn a_refresh_during_a_fold_drops_the_outdated_rows() {
+    use crate::app::animation::{Clock, TREE_ANIMATION};
+    use crate::app::git::commit::CommitMotion;
+
+    let Some((mut app, root)) = git_app("git-commit-fold-refresh", false) else {
+        return;
+    };
+    let extra = ["f1.txt", "f2.txt", "f3.txt"].map(|name| root.join(name));
+    for path in &extra {
+        std::fs::write(path, "x\n").unwrap();
+    }
+    app.set_sidebar_view(SidebarView::Commit);
+    app.git_refresh();
+    paint(&mut app);
+    // 测试中没有窗口，动画的时钟直接构造。
+    let rows = app.commit_rows();
+    app.git.commit.motion = Some(CommitMotion {
+        version: app.commit_rows_version(),
+        parent: 0,
+        count: rows.len() - 1,
+        expanding: true,
+        clock: Clock::stopped(TREE_ANIMATION, TREE_ANIMATION / 2),
+        rows,
+    });
+    for path in &extra {
+        std::fs::remove_file(path).unwrap();
+    }
+    app.git_refresh();
+    paint(&mut app);
+    assert!(app.git.commit.motion.is_none());
+}
+
+/// 提交信息模板填入空的信息框而不算作已填写，模板的注释行不进提交，合并信息优先于模板。
+#[test]
+fn the_commit_template_fills_the_message_without_counting_as_one() {
+    let Some((mut app, root)) = git_app("git-commit-template", false) else {
+        return;
+    };
+    std::fs::write(root.join(".git/template"), "# 说明改动原因\ntype: \n").unwrap();
+    git_in(&root, &["config", "commit.template", ".git/template"]);
+    app.git_refresh();
+    git_wait(&mut app, |app| !app.git.commit.message.text().is_empty());
+    assert!(app.git.commit.message_unwritten());
+    app.git.commit.message.set_text("# 说明改动原因\n#42 fix\n");
+    assert_eq!(app.git.commit.commit_message(), "#42 fix");
+
+    app.git.commit.message.set_text("# 说明改动原因\ntype: \n");
+    let head = std::process::Command::new(git_program())
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    std::fs::write(root.join(".git/MERGE_HEAD"), head.stdout).unwrap();
+    std::fs::write(root.join(".git/MERGE_MSG"), "Merge branch 'x'\n").unwrap();
+    app.git_refresh();
+    git_wait(&mut app, |app| {
+        app.git.commit.message.text().starts_with("Merge")
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

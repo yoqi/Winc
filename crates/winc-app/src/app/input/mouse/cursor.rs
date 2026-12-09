@@ -225,6 +225,9 @@ impl App {
                     crate::app::preview::markdown::TocTarget::Heading(_)
                         | crate::app::preview::markdown::TocTarget::Pin
                 )
+                | Hover::EditorOutline(
+                    crate::app::EditorOutlineTarget::Item(_) | crate::app::EditorOutlineTarget::Pin
+                )
         ) || matches!(target, Target::BlameOpen(_))
             || matches!(target, Target::InlineBlame(_)) && self.command_held()
             || self.terminal.link.is_some()

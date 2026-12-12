@@ -16,6 +16,7 @@ mod frame;
 mod keys;
 pub(crate) mod menus;
 mod parts;
+mod picked;
 mod repository;
 mod time;
 mod tree;
@@ -53,7 +54,7 @@ use cpui_render::Rect;
 use winc_editor::diff_view::{BlameSource, DiffSide, DiffView};
 use winc_editor::encoding::decode_unknown;
 use winc_editor::format::Cancel;
-use winc_editor::git::log::{Arrival, Compare, Details};
+use winc_editor::git::log::{Arrival, Compare, Details, Part, Recount, Span};
 use winc_editor::git::{BranchScope, Commit, CommitFile, Git, LogQuery, LogStream, Ref};
 use winc_editor::{DocumentId, LARGE_FILE, looks_binary};
 use winc_i18n::t;
@@ -332,6 +333,14 @@ enum Loaded {
         to: String,
         files: Result<Vec<CommitFile>, String>,
     },
+    /// 合并查看几个提交时，被几个所选提交改动的文件按真实差异重算的结果
+    /// （[`Compare::take_recounts`]）：各组取回的文件合在一起。
+    MergedLines {
+        doc: DocumentId,
+        /// 发起时的 `LogView::compare_request`。
+        request: u64,
+        result: Result<Vec<CommitFile>, String>,
+    },
     /// 与输入的版本 `revision` 比较的结果：两侧已按先后排好，文件已取回。
     CompareRevision {
         doc: DocumentId,
@@ -375,12 +384,32 @@ pub(in crate::app) struct LogDiffSource {
     detail: String,
     /// 改动的文件。
     files: Vec<CommitFile>,
+    /// 各文件对照的两个版本，与 `files` 一一对应；不相连的几个提交合并查看时各文件不同
+    /// （[`Compare::spans`]），其他时候为空，各文件都是 `old` 和 `new`。
+    spans: Vec<Span>,
 }
 
 impl LogDiffSource {
     /// 两侧的提交，文件栏按它区分是哪组文件。
     fn id(&self) -> String {
         format!("{}..{}", self.old.as_deref().unwrap_or_default(), self.new)
+    }
+
+    /// 第 `file` 个文件对照的旧、新两个版本。
+    fn revs(&self, file: usize) -> (Option<&str>, &str) {
+        match self.spans.get(file) {
+            Some((old, new)) => (old.as_deref(), new),
+            None => (self.old.as_deref(), &self.new),
+        }
+    }
+
+    /// 第 `file` 个文件的标题和差异上方写的版本：提交号，或「旧…新」两个提交号。
+    fn version(&self, file: usize) -> String {
+        match self.spans.get(file) {
+            Some((Some(old), new)) => format!("{}…{}", short(old), short(new)),
+            Some((None, new)) => short(new).to_owned(),
+            None => self.version.clone(),
+        }
     }
 }
 
@@ -690,7 +719,7 @@ impl App {
             }
         }
         self.sync_log_filter();
-        self.focus = self.log_focus();
+        self.set_focus(self.log_focus());
         self.relayout();
         self.leave_unshown_panel();
         self.request_redraw();
@@ -714,7 +743,7 @@ impl App {
             return;
         }
         let (id, new) = self.open_log_document(log_title());
-        self.focus = self.log_focus();
+        self.set_focus(self.log_focus());
         self.clear_log_compare();
         let row = (self.log_document(id))
             .and_then(|d| d.log.as_deref())
@@ -965,6 +994,7 @@ impl App {
         self.git.log.file = None;
         view.selected = Some(row);
         view.anchor = None;
+        view.marked.clear();
         // 已选中的文字属于上一个提交的详情，因此清除。
         self.git.log.text_sel = None;
         let same = view.details.as_ref().is_some_and(|d| d.oid == oid);
@@ -1066,18 +1096,21 @@ impl App {
 
     /// 处理对日志标签中 `target` 的点击。
     pub(in crate::app) fn press_log(&mut self, target: LogTarget) {
+        // 点在日志的其他部分：筛选、分支搜索输入框失去焦点，按键回到日志。
+        if !matches!(target, LogTarget::Search | LogTarget::BranchSearch)
+            && matches!(self.focus, Focus::LogFilter | Focus::LogBranchSearch)
+        {
+            self.set_focus(self.log_focus());
+        }
         match target {
             LogTarget::Uncommitted => self.show_commit(),
             LogTarget::Row(row) | LogTarget::Avatar(row) | LogTarget::Refs(row) => {
                 self.cancel_log_seek();
-                self.focus = self.log_focus();
-                // `⌘` 点击另一个提交时，比较选中的提交与被点击的提交；`Shift` 点击时选中两者之间
-                // 的一段提交。
+                self.set_focus(self.log_focus());
+                // `⌘` 单击切换提交是否选中；`Shift` 单击选中它与选中的提交之间的一段。
                 let selected = self.log_doc().and_then(|d| d.log.as_deref()?.selected);
                 match selected {
-                    Some(at) if self.command_held() && at != row => {
-                        self.compare_log_rows(at, row);
-                    }
+                    Some(_) if self.command_held() => self.toggle_log_row(row),
                     Some(_) if self.pointer.modifiers.shift_key() => {
                         self.clear_log_compare();
                         self.extend_log_selection(row);
@@ -1092,7 +1125,7 @@ impl App {
             // 拖动由 `mouse.rs` 开始处理。
             LogTarget::Divider | LogTarget::BranchesEdge => {}
             LogTarget::Line(row, line) => {
-                self.focus = self.log_focus();
+                self.set_focus(self.log_focus());
                 match self.log_line_target(row, line) {
                     Some(target) => {
                         self.clear_log_compare();
@@ -1154,12 +1187,12 @@ impl App {
                 self.git_refresh();
             }
             LogTarget::Search => {
-                self.focus = Focus::LogFilter;
+                self.set_focus(Focus::LogFilter);
                 let (x, y) = self.pointer.mouse;
                 self.click_field(x, y);
             }
             LogTarget::BranchSearch => {
-                self.focus = Focus::LogBranchSearch;
+                self.set_focus(Focus::LogBranchSearch);
                 let (x, y) = self.pointer.mouse;
                 self.click_field(x, y);
             }
@@ -1258,6 +1291,7 @@ impl App {
                     subject: String::new(),
                     detail: String::new(),
                     files: compare.files.clone()?,
+                    spans: compare.spans.clone(),
                 });
             }
             let commit = view.commits.get(view.selected?)?;
@@ -1273,6 +1307,7 @@ impl App {
                 subject: commit.subject.clone(),
                 detail: format!("{} · {}", commit.author, commit.local),
                 files: details.files.clone()?,
+                spans: Vec::new(),
             })
         }) else {
             return;
@@ -1286,13 +1321,13 @@ impl App {
             return;
         };
         let name = winc_editor::display_name(&file.path);
-        let title = format!("{name} · {}", source.version);
+        let title = format!("{name} · {}", source.version(i));
         self.git.log.diff_request += 1;
         let request = self.git.log.diff_request;
         let sender = self.git.log.results.0.clone();
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let view = match tool {
-                Ok(git) => prepare_log_file(&git, &source, &source.files[i]),
+                Ok(git) => prepare_log_file(&git, &source, i),
                 Err(e) => Err(unusable(&e)),
             };
             let _ = sender.send(Loaded::Diff {

@@ -275,12 +275,13 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     tabs.list = list;
     tabs.content = content;
 
-    // 当前标签改变后，将该标签滚动到可见范围内，并在两侧留出渐隐区域的宽度。刚打开的标签在
-    // 展开期间逐帧跟随其右边缘，展开完成后才记为已滚入，否则只有展开之初的窄条位于可见范围内。
+    // 当前标签或可见宽度改变后（右端按钮展开、收起，窗口缩放），将该标签滚动到可见范围内，
+    // 并在两侧留出渐隐区域的宽度。刚打开的标签在展开期间逐帧跟随其右边缘，展开完成后才记为
+    // 已滚入，否则只有展开之初的窄条位于可见范围内。
     if let Some(active) = app.editor.active {
         let id = app.editor.documents[active].id;
 
-        if tabs.revealed != Some(id) {
+        if tabs.revealed != Some((id, view.w)) {
             let start = offsets[active];
             let end = start + labels[active].width;
             let margin = if overflow { TAB_FADE } else { 0.0 };
@@ -292,7 +293,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
             }
 
             if grow[active] >= 1.0 {
-                tabs.revealed = Some(id);
+                tabs.revealed = Some((id, view.w));
             }
         }
     }
@@ -450,6 +451,12 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     draw_preview_button(app, frame);
     draw_browser_button(app, frame);
     draw_run_button(app, frame);
+    crate::view::plugin_buttons::draw_placed_buttons(
+        app,
+        frame,
+        winc_config::plugin::ButtonLocation::TabBar,
+        app.layout.top_bar,
+    );
     draw_terminal_return(app, frame);
 }
 
@@ -642,6 +649,14 @@ fn draw_tab(
     if doc.is_dirty() && !hovered {
         let dot = Rect::new(close.x + 5.0, close.y + 5.0, 6.0, 6.0);
         frame.rect_clipped(dot, 3.0, p.modified_dot, view);
+    } else if doc.is_pinned() {
+        // 固定的标签在关闭按钮的位置显示图钉，点击取消固定。
+        let on = app.pointer.hover == Hover::Tab(index, true);
+        if on {
+            frame.rect_clipped(close, close.h / 2.0, p.hover, view);
+        }
+        let color = if on { p.text_muted } else { p.text_dim };
+        icons::pin(frame, center(close), color, view);
     } else if hovered || active {
         draw_tab_close(
             frame,

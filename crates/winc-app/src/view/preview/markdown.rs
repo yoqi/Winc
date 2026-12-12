@@ -17,6 +17,7 @@ use crate::app::{App, Focus, ScrollArea};
 use crate::icons;
 use crate::theme::{PROSE_FONT, Palette};
 
+mod code_buttons;
 mod layout;
 mod resize;
 mod table;
@@ -24,8 +25,10 @@ mod toolbar;
 mod viewer;
 mod vim_caret;
 
+use code_buttons::{code_button, copied_pill, language_button};
 use table::{draw_table_fades, draw_table_scrollbar, table_toolbar};
 
+pub(crate) use code_buttons::copy_button;
 pub(in crate::view) use viewer::draw_diagram_view;
 
 mod drag_view;
@@ -72,7 +75,7 @@ fn draw_plain(frame: &mut Frame<'_>, items: &[Item], (left, top): (f32, f32), cl
                 radius,
             } => frame.rect_clipped(at(rect), *radius, *color, clip),
             Item::Corners { rect, color, radii } => {
-                frame.rect_corners(at(rect), *radii, *color, clip);
+                frame.rect_clipped(at(rect), *radii, *color, clip);
             }
             Item::Text {
                 x,
@@ -284,6 +287,8 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     };
     // 代码块的运行按钮把命令送到终端：终端模块关着时不出。
     let runnable = app.terminal_enabled();
+    // 围栏代码块的语言按钮改写文档：只在可以直接编辑的预览中出现。
+    let editable = app.markdown_live();
     // 分栏时编辑区光标在预览上的位置。
     let mirrored = (area != app.layout.editor)
         .then(|| app.markdown_caret_source())
@@ -325,6 +330,12 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         let at = app.preedit_cursor(preedit);
         at.map(|at| (preedit[..at].chars().count(), preedit.chars().count()))
     };
+    let copied_code = app
+        .preview
+        .markdown
+        .copied
+        .as_ref()
+        .map(|(code, _)| code.clone());
     let md = &mut app.preview.markdown;
     let selection = md
         .selection
@@ -348,6 +359,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let mut images = Vec::new();
     let mut shown = Vec::new();
     let mut toolbar = None;
+    let mut language = None;
     // 可横向滚动的表格的滚动条，各块绘制完成后再绘制：（块，表格，显示区域，滚动位置）。
     let mut bars = Vec::new();
     let first = laid
@@ -543,7 +555,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         radius,
                     } => frame.rect_clipped(at(rect), *radius, *color, area),
                     Item::Corners { rect, color, radii } => {
-                        frame.rect_corners(at(rect), *radii, *color, area);
+                        frame.rect_clipped(at(rect), *radii, *color, area);
                     }
                     Item::Image {
                         rect,
@@ -635,20 +647,34 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         text,
                         diagram,
                         command,
+                        source,
                     } => {
                         let r = at(rect);
                         app.hits.markdown_codes.push(r);
-                        if r.contains(mouse.0, mouse.1) && area.contains(mouse.0, mouse.1) {
+                        let hovered =
+                            r.contains(mouse.0, mouse.1) && area.contains(mouse.0, mouse.1);
+                        let copied = (copied_code.as_ref())
+                            .is_some_and(|copied| std::sync::Arc::ptr_eq(copied, text));
+                        // 刚复制过的代码块，鼠标移开后「已复制」仍留在原处，直到到时收起。
+                        if copied && !hovered {
+                            copied_pill(frame, p, copy_button(r), area);
+                        }
+                        if hovered {
                             let button = copy_button(r);
-                            code_button(frame, p, button, area, icons::copy);
-                            app.hits
-                                .markdown_links
-                                .push((button, COPY.to_owned(), None));
+                            // 复制按钮换成「已复制」，右边缘不变，其余按钮从它起向左依次排开。
+                            let slot = if copied {
+                                copied_pill(frame, p, button, area)
+                            } else {
+                                code_button(frame, p, button, area, icons::copy);
+                                button
+                            };
+                            app.hits.markdown_links.push((slot, COPY.to_owned(), None));
                             app.hits.markdown_copy = Some(text.clone());
+                            let mut left = slot.x;
                             // 图的复制按钮左侧另有全屏查看按钮。
                             if *diagram {
                                 let expand = Rect {
-                                    x: button.x - button.w - 4.0,
+                                    x: left - button.w - 4.0,
                                     ..button
                                 };
                                 code_button(frame, p, expand, area, icons::expand);
@@ -656,15 +682,25 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                                     .markdown_links
                                     .push((expand, EXPAND.to_owned(), None));
                                 app.hits.markdown_expand = Some(text.clone());
+                                left = expand.x;
                             }
                             // shell 等命令的复制按钮左侧另有「在终端中运行」按钮。
                             if *command && runnable {
                                 let run = Rect {
-                                    x: button.x - button.w - 4.0,
+                                    x: left - button.w - 4.0,
                                     ..button
                                 };
                                 code_button(frame, p, run, area, icons::play);
                                 app.hits.markdown_links.push((run, RUN.to_owned(), None));
+                                left = run.x;
+                            }
+                            // 围栏代码块在可以编辑时另有语言按钮，排在最左；各块绘制完成后再画。
+                            if editable
+                                && !*diagram
+                                && let Some(source) = source
+                            {
+                                let start = laid.ranges.get(i).map_or(0, |r| r.start);
+                                language = Some((r, button, left, start + *source as usize));
                             }
                         }
                     }
@@ -771,6 +807,20 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     });
     md.layout = Some(laid);
     md.motion = motion;
+    if let Some((code, slot, left, at)) = language
+        && let Some(lang) = app.code_language_at(at)
+    {
+        let name = match winc_syntax::fence(&lang) {
+            Some(known) => known.name,
+            None if lang.is_empty() => winc_syntax::detect("").name,
+            None => &lang,
+        };
+        if let Some(chip) = language_button(frame, p, code, slot, left - 4.0, name, area) {
+            app.hits
+                .markdown_links
+                .push((chip, format!("{CODE_LANGUAGE}{at}"), None));
+        }
+    }
     // 与源代码的光标相同，只在编辑区持有焦点时绘制；焦点在终端、查找条等处时不显示，
     // 也不占用输入法候选窗的位置。
     if let Some((source, (x, y, h), shape)) = live_point.filter(|_| app.focus == Focus::Editor) {
@@ -1364,28 +1414,6 @@ fn draw_live_caret(
     let at = x + frame.measure(font, &preedit[..at]);
     bar(frame, at);
     Rect::new(at, y, 2.0, h)
-}
-
-/// 绘制代码块或图右上角的一个按钮：不透明底色遮住下方内容，中间绘制图标 `icon`。
-fn code_button(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    button: Rect,
-    clip: Rect,
-    icon: fn(&mut Frame<'_>, (f32, f32), Color, Rect),
-) {
-    frame.rect_clipped(button, 6.0, p.editor_bg, clip);
-    frame.rect_clipped(button, 6.0, p.text.alpha(0.08), clip);
-    let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
-    icon(frame, center, p.text_muted, clip);
-}
-
-/// 返回代码块 `code`（屏幕坐标，逻辑像素）右上角的复制按钮。
-///
-/// 边长 28 逻辑像素，离代码块右边和上边各 6 逻辑像素（取自调参）。
-pub(crate) fn copy_button(code: Rect) -> Rect {
-    const SIZE: f32 = 28.0;
-    Rect::new(code.right() - SIZE - 6.0, code.y + 6.0, SIZE, SIZE)
 }
 
 /// 任务列表的勾选框（逻辑像素）：选中时填强调色并画对勾，未选中时只画一个细边框。

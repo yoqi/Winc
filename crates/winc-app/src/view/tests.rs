@@ -5,12 +5,6 @@ use cpui_render::{Font, Renderer};
 
 use super::*;
 
-/// 返回鼠标所在元素的提示（提示所依附的区域与文字）；见 `workspace::panel::tooltip`。
-#[cfg(unix)]
-pub(crate) fn tooltip(app: &App) -> Option<(Rect, String)> {
-    workspace::panel::tooltip(app)
-}
-
 /// 回归：`fit` 按字符截，带肤色的 emoji、旗帜会被切开，留下半个。
 #[test]
 fn fit_never_splits_a_grapheme() {

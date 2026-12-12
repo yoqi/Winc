@@ -538,6 +538,72 @@ impl Git {
         oid: &str,
         cancel: &Cancel,
     ) -> Result<Vec<CommitFile>, String> {
+        let mut files = self.diff_tree(root, parent, oid, &[], cancel)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// 返回版本 `old`（`None` 为空树）到 `new` 之间，`paths`（绝对路径）这几个文件的改动及增删
+    /// 行数，按路径排序；没有改动的文件不在其中。
+    ///
+    /// 与打开这些文件的差异时对照的两个版本相同，行数因此与差异一致。改名的文件要把改名前后
+    /// 的路径都列在 `paths` 里，才能认出是改名。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub fn files_between(
+        &self,
+        root: &Path,
+        old: Option<&str>,
+        new: &str,
+        paths: &[PathBuf],
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
+        // 没有路径时不加路径参数，会取回两个版本之间的全部改动。
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let old = match old {
+            Some(old) => old.to_owned(),
+            None => self.empty_tree(root, cancel)?,
+        };
+        let mut files = Vec::new();
+        for batch in super::pathspec::path_batches(root, paths) {
+            files.extend(self.diff_tree(root, Some(&old), new, &batch, cancel)?);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// 空树的对象号。
+    ///
+    /// 不写死：SHA-1 和 SHA-256 的仓库里空树的对象号不同。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub(super) fn empty_tree(&self, root: &Path, cancel: &Cancel) -> Result<String, String> {
+        let mut command = self.command(root);
+        command.args(["hash-object", "-t", "tree", "--stdin"]);
+        let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let oid = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if oid.is_empty() {
+            return Err("git hash-object returned no object id".to_owned());
+        }
+        Ok(oid)
+    }
+
+    /// `git diff-tree` 取 `parent`（根提交为 `None`）到 `oid` 改动的文件和行数，未排序；
+    /// `specs` 非空时只取这些路径参数（[`super::pathspec::relative_all`]）下的。
+    fn diff_tree(
+        &self,
+        root: &Path,
+        parent: Option<&str>,
+        oid: &str,
+        specs: &[std::ffi::OsString],
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
         // 文件和行数一次取齐：`--raw` 的各条在前，`--numstat` 的各条按同样的顺序跟在后面。
         let mut command = self.command(root);
         command.args([
@@ -555,10 +621,11 @@ impl Git {
             // 根提交和空树比；不写空树的对象号：SHA-1 和 SHA-256 的仓库里该对象号不同。
             None => command.args(["--root", "--end-of-options", oid]),
         };
+        if !specs.is_empty() {
+            command.arg("--").args(specs);
+        }
         let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
-        let mut files = parse_diff_tree(&stdout, root);
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(files)
+        Ok(parse_diff_tree(&stdout, root))
     }
 
     /// 文件 `path` 在版本 `rev`（提交号、分支名……；空字符串是暂存区）里的内容，套用检出时

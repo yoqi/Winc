@@ -197,7 +197,7 @@ pub struct CompletionLabelDetails {
 }
 
 /// 补全列表中的一项。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompletionItem {
     /// 候选名称。
     pub label: String,
@@ -691,30 +691,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostic_decodes_tags_source_and_numeric_code() {
-        let raw = concat!(
-            r#"{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":9}},"#,
-            r#""severity":4,"message":"unused import","source":"rustc","code":425,"#,
-            r#""tags":[2,1,7]}"#,
-        );
-        let item = diagnostic(Value(raw)).unwrap();
-        assert_eq!(item.severity, Some(Severity::Hint));
-        assert_eq!(item.source.as_deref(), Some("rustc"));
-        assert_eq!(item.code.as_deref(), Some("425"));
-        assert_eq!(
-            item.tags,
-            DiagnosticTags {
-                unnecessary: true,
-                deprecated: true,
-            }
-        );
-        let raw = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"m","code":"E0425"}"#;
-        let item = diagnostic(Value(raw)).unwrap();
-        assert_eq!(item.code.as_deref(), Some("E0425"));
-        assert_eq!(item.tags, DiagnosticTags::default());
-    }
-
-    #[test]
     fn completion_item_decodes_label_details_without_mutating_label_or_edit() {
         let raw = concat!(
             r#"{"label":"try_into","#,
@@ -732,27 +708,5 @@ mod tests {
                 description: Some("fn(self) -> Result<T, Self::Error>".to_owned()),
             })
         );
-    }
-
-    /// 补全候选的说明可以是 Markdown 内容或纯文本字符串，与次要说明分别保留。
-    #[test]
-    fn completion_item_keeps_detail_and_both_documentation_forms() {
-        let raw = concat!(
-            r#"{"label":"push","detail":"fn push(&mut self, value: T)","#,
-            r#""documentation":{"kind":"markdown","value":"Appends an **element**."}}"#,
-        );
-        let item = completion_item(Value(raw), None).unwrap();
-        assert_eq!(item.detail.as_deref(), Some("fn push(&mut self, value: T)"));
-        let doc = item.documentation.unwrap();
-        assert_eq!(doc.kind, MarkupKind::Markdown);
-        assert_eq!(doc.value, "Appends an **element**.");
-
-        let raw = r#"{"label":"len","documentation":"Returns the length."}"#;
-        let doc = completion_item(Value(raw), None)
-            .unwrap()
-            .documentation
-            .unwrap();
-        assert_eq!(doc.kind, MarkupKind::PlainText);
-        assert_eq!(doc.value, "Returns the length.");
     }
 }

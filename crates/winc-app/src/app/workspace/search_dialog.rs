@@ -324,7 +324,7 @@ impl App {
             });
         d.query.select_all();
         d.vim_normal = false;
-        self.focus = Focus::SearchDialog;
+        self.set_focus(Focus::SearchDialog);
         self.list_results();
         let d = &self.search_dialog;
         if changed || d.engine.query().is_none() {
@@ -358,7 +358,7 @@ impl App {
         self.search_dialog.open = false;
         self.search_dialog.query.remember();
         if matches!(self.focus, Focus::SearchDialog | Focus::SearchMask) {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
         self.request_redraw();
     }
@@ -544,7 +544,7 @@ impl App {
         }
         self.reveal_aux_panel(dock);
         self.search_dialog.in_panel = true;
-        self.focus = Focus::SearchDock;
+        self.set_focus(Focus::SearchDock);
         self.relayout();
         let selected = self.search_dialog.selected;
         self.search_dialog_select(selected);
@@ -696,7 +696,7 @@ impl App {
         }
         if shown || !self.has_aux_tabs_in(dock) {
             if self.focus_in_docked_search() {
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
             }
             if !self.terminal.dock_has_tabs(dock) && !self.has_aux_tabs_in(dock) {
                 self.set_dock_open(dock, false);
@@ -802,7 +802,7 @@ impl App {
                 if self.search_dialog.open {
                     self.close_search_dialog();
                 }
-                self.focus = Focus::SearchDialog;
+                self.set_focus(Focus::SearchDialog);
                 self.click_field(x, y);
                 return self.request_redraw();
             }
@@ -812,14 +812,14 @@ impl App {
                 return;
             }
             DialogPart::Row(i) => {
-                self.focus = Focus::SearchDock;
+                self.set_focus(Focus::SearchDock);
                 let double = self.click_count(x, y) == 2;
                 self.search_dialog_select(i);
                 if double {
                     self.search_dialog_accept();
                 }
             }
-            _ => self.focus = Focus::SearchDock,
+            _ => self.set_focus(Focus::SearchDock),
         }
         self.request_redraw();
     }
@@ -1091,11 +1091,12 @@ impl App {
         let d = &mut self.search_dialog;
         d.mask_on ^= true;
         let filtered = !d.mask.text().is_empty();
-        self.focus = if d.mask_on {
+        let focus = if d.mask_on {
             Focus::SearchMask
         } else {
             Focus::SearchDialog
         };
+        self.set_focus(focus);
         self.reset_blink();
         if filtered {
             self.search_dialog_changed(true);
@@ -1129,18 +1130,18 @@ impl App {
                 let double = self.click_count(x, y) == 2;
                 self.search_dialog_select(i);
                 if double {
-                    self.focus = Focus::SearchDialog;
+                    self.set_focus(Focus::SearchDialog);
                     return self.search_dialog_accept();
                 }
             }
             DialogPart::Query => {
                 self.search_dialog.vim_normal = false;
-                self.focus = Focus::SearchDialog;
+                self.set_focus(Focus::SearchDialog);
                 self.click_field(x, y);
             }
             DialogPart::Mask => {
                 self.search_dialog.vim_normal = false;
-                self.focus = Focus::SearchMask;
+                self.set_focus(Focus::SearchMask);
                 self.click_field(x, y);
                 return self.request_redraw();
             }
@@ -1157,7 +1158,7 @@ impl App {
         }
         // 焦点已在查询或文件掩码中时留在原处。
         if !matches!(self.focus, Focus::SearchDialog | Focus::SearchMask) {
-            self.focus = Focus::SearchDialog;
+            self.set_focus(Focus::SearchDialog);
         }
         self.reset_blink();
         self.request_redraw();

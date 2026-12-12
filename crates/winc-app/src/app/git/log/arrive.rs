@@ -157,8 +157,17 @@ impl App {
                     if details.error.is_none() {
                         view.remember(details.clone());
                     }
+                    // 合并查看的几个提交里有它：记下它改动的文件，取齐了就合并。
+                    let merged = self.add_merged_part(doc, &details);
                     // 预取的详情（不属于选中的提交）只写入缓存。
-                    let Some(shown) = view.details.as_mut().filter(|d| d.oid == oid) else {
+                    let shown = (self.log_document_mut(doc))
+                        .and_then(|d| d.log.as_deref_mut())
+                        .and_then(|view| view.details.as_mut())
+                        .filter(|d| d.oid == oid);
+                    let Some(shown) = shown else {
+                        if merged {
+                            self.git.log.waiting = None;
+                        }
                         continue;
                     };
                     *shown = details;
@@ -173,7 +182,7 @@ impl App {
                 Loaded::LocalDiff { title, view } => match view {
                     Ok(view) => {
                         self.editor.show_diff(&title, *view);
-                        self.focus = Focus::Editor;
+                        self.set_focus(Focus::Editor);
                         self.relayout();
                     }
                     Err(e) => self.notify(NoticeKind::Error, e),
@@ -221,6 +230,11 @@ impl App {
                         }
                     }
                 }
+                Loaded::MergedLines {
+                    doc,
+                    request,
+                    result,
+                } => self.apply_merged_lines(doc, request, result),
                 Loaded::CompareRevision {
                     doc,
                     request,
@@ -266,7 +280,7 @@ impl App {
                         };
                         // 标题栏上方写明是哪个提交；侧栏仍是工作区的改动，不换成这个提交的文件。
                         view.banner = Some(winc_editor::diff_view::DiffBanner {
-                            version: source.version.clone(),
+                            version: source.version(file),
                             subject: source.subject.clone(),
                             detail: source.detail.clone(),
                         });

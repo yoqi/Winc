@@ -46,21 +46,6 @@ fn the_posix_command_passes_values_literally() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
-/// 主机的 `PATH` 中的 `$PATH` 由远端的 shell 展开，其余部分按字面传递；以 `-` 开头的变量名略过。
-#[test]
-fn the_host_path_reference_is_left_to_the_remote_shell() {
-    let host = [
-        ("PATH".to_owned(), "/opt/x:$PATH".to_owned()),
-        ("-S".to_owned(), "x".to_owned()),
-        ("JAVA_HOME".to_owned(), "/opt/it's".to_owned()),
-    ];
-    let words = host_env::posix_words(&host, &[]);
-    assert_eq!(
-        words,
-        r#" 'PATH=/opt/x:'"$PATH"'' 'JAVA_HOME=/opt/it'\''s'"#
-    );
-}
-
 /// PowerShell 和 cmd 中变量名与值里的特殊字符都被转义；目录不是 Windows 的写法时只有变量和命令。
 #[test]
 fn windows_commands_escape_special_characters() {

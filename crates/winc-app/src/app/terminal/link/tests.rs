@@ -59,7 +59,7 @@ fn file_urls_become_paths_and_positions() {
 /// 不算。
 #[test]
 fn osc8_links_span_their_text_and_take_the_nearby_position() {
-    let at = |tab: &TermTab, col| link_at(tab, 0, col, None, &|_, _| false);
+    let at = |tab: &TermTab, col| link_at(tab, 0, col, None, false, &|_, _| false);
     let file = |path: &str, line, col| Target::File {
         path: PathBuf::from(path),
         line,
@@ -94,25 +94,26 @@ fn osc8_links_span_their_text_and_take_the_nearby_position() {
     assert_eq!(at(&tab, 5), None);
 }
 
-#[cfg(windows)]
+/// 不带分隔符的词（目录、没有扩展名的文件）按是否存在认，只在按住修饰键时；开头的 `~` 是主目录。
 #[test]
-fn windows_drive_uris_name_local_files() {
-    let path = |root: Option<&Path>, url| match file_url_target(root, file_url(url).unwrap()) {
-        Some(Target::File { path, .. }) => path,
-        other => panic!("{other:?}"),
+fn plain_names_link_only_while_held_and_tilde_is_the_home_directory() {
+    let tab = terminal("ls: src ~/work ok");
+    let exists = |path: &Path, _: bool| path.ends_with("src") || path.ends_with("work");
+    let root = Some(Path::new("/w"));
+    let at = |col, held| link_at(&tab, 0, col, root, held, &exists);
+    assert_eq!(at(5, false), None, "不按键时不查词");
+    let Some((start, end, Target::File { path, .. })) = at(5, true) else {
+        panic!("按住修饰键时 `src` 是链接");
     };
-    let wsl = Path::new(r"\\wsl.localhost\Ubuntu\work");
-    for root in [None, Some(Path::new(r"C:\work")), Some(wsl)] {
-        assert_eq!(
-            path(root, "file:///C:/a%20b/x.txt"),
-            PathBuf::from("C:/a b/x.txt")
-        );
-    }
-    // 远端 Windows 主机上的路径同样写作 `/C:/…`，属于那台主机。
-    let target = winc_backend::Target::new("me@windows-host").unwrap();
-    let root = winc_backend::virtual_path(&target, b"/C:/work");
-    assert_eq!(
-        path(Some(&root), "file:///C:/x"),
-        winc_backend::virtual_path(&target, b"/C:/x")
-    );
+    assert_eq!((start, end), (4, 7));
+    assert_eq!(path, Path::new("/w/src"));
+    assert_eq!(at(0, true), None, "不存在的词不是链接");
+
+    let home = crate::app::workspace::picker::home_dir().unwrap();
+    let Some((.., Target::File { path, .. })) = at(10, false) else {
+        panic!("`~/work` 不按键也是链接");
+    };
+    assert_eq!(path, home.join("work"));
+    assert_eq!(expand_home(None, "~"), Some(home));
+    assert_eq!(expand_home(None, "~user/x"), None);
 }

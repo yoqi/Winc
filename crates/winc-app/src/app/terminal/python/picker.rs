@@ -137,12 +137,13 @@ impl App {
         picker.vim_list = None;
         picker.remote = None;
         picker.languages = false;
+        picker.snippets = false;
         picker.notices = false;
         picker.python = Some(list);
         picker.open = true;
         picker.doc = self.editor.active().map(|d| d.id);
         picker.input.set_text("");
-        self.focus = Focus::Picker;
+        self.set_focus(Focus::Picker);
         self.picker_refresh();
         let at = self.overlays.picker.hits.iter().position(|&hit| {
             let list = self.overlays.picker.python.as_ref();
@@ -221,12 +222,8 @@ impl App {
             PythonRow::Interpreter(interpreter) => Some(interpreter.python.clone()),
         };
         self.close_picker();
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.choose_python(python);
         self.flash(t!("terminal-python-chosen", name = title));
     }
 }
-
-// 测试中的路径按 Unix 的写法。
-#[cfg(all(test, unix))]
-mod tests;

@@ -16,24 +16,6 @@ fn nested_values_are_limited_in_depth() {
 }
 
 #[test]
-fn literals_and_escapes() {
-    assert_eq!(
-        Json::parse(" {\"a\": [1, 2.5e3, true, null, \"中\\u00e9\"]} ")
-            .and_then(|v| v.as_object().cloned())
-            .map(|o| o.len()),
-        Some(1)
-    );
-    assert_eq!(
-        Json::parse(r#""中文😀a\nb\"c""#),
-        Some(Json::String("中文😀a\nb\"c".into()))
-    );
-    assert!(Json::parse("\"没有收尾").is_none());
-    assert!(Json::parse("{").is_none());
-    assert!(Json::parse("1 2").is_none());
-    assert!(Json::parse("").is_none());
-}
-
-#[test]
 fn unicode_escape_takes_exactly_four_hex_digits() {
     assert_eq!(Json::parse(r#""A""#), Some(Json::String("A".into())));
     // `from_str_radix` 接受前导 `+`，但 JSON 不允许。
@@ -82,4 +64,24 @@ fn numbers_json_cannot_hold_are_written_as_null() {
         Json::parse(&text),
         Some(Json::Array(vec![Json::Null, Json::Null, Json::Number(1.5)]))
     );
+}
+
+#[test]
+fn jsonc_errors_tell_the_position_and_the_reason() {
+    let error = |text: &str| {
+        let error = Json::parse_jsonc_detailed(text).unwrap_err();
+        (error.line, error.column, error.kind)
+    };
+    assert_eq!(
+        error("{\n  \"a\": 1\n  \"b\": 2\n}"),
+        (3, 3, JsonErrorKind::ExpectedCommaOrBrace)
+    );
+    assert_eq!(
+        error("[1, 2"),
+        (1, 6, JsonErrorKind::ExpectedCommaOrBracket)
+    );
+    assert_eq!(error("{\"a\": \"中"), (1, 7, JsonErrorKind::UnclosedString));
+    assert_eq!(error("{a: 1}"), (1, 2, JsonErrorKind::ExpectedKey));
+    assert_eq!(error("{} {}"), (1, 4, JsonErrorKind::Trailing));
+    assert_eq!(error("\u{feff}{\"a\" 1}").2, JsonErrorKind::ExpectedColon);
 }

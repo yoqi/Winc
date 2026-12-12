@@ -777,6 +777,7 @@ impl App {
         self.overlays.picker.folders = false;
         self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;
         self.overlays.picker.remote = None;
@@ -789,7 +790,7 @@ impl App {
         self.overlays.picker.input.set_text("");
         self.overlays.picker.selected = 0;
         self.overlays.picker.scroll = 0.0;
-        self.focus = Focus::Picker;
+        self.set_focus(Focus::Picker);
         self.picker_refresh();
         self.relayout();
         self.reset_blink();
@@ -864,7 +865,7 @@ impl App {
             }
             return;
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.vim_feed(keys);
         if keys == ":" {
             self.edit_field(|field| field.insert("s/e/E/g"));

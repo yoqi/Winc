@@ -13,32 +13,23 @@ use winit::event::{MouseButton, MouseScrollDelta};
 
 use super::input::context_menu::MenuTarget;
 use super::*;
-use crate::app::StartAction;
 use crate::layout::{
-    PanelButton, PickerParts, RowAction, Setting, SettingsPage, SettingsPart, SidebarView,
-    StepperParts, THEME_CHOICES, row_actions, scrollbar_thumb, theme_tile,
+    RowAction, Setting, SettingsPage, SettingsPart, SidebarView, StepperParts, THEME_CHOICES,
+    row_actions, theme_tile,
 };
 
 mod editor;
 #[cfg(unix)]
 mod git;
-mod git_blame_preview;
 mod git_layout;
-mod git_repository_log;
 mod input;
 #[cfg(unix)]
 mod lsp;
-#[cfg(target_os = "macos")]
-mod memory;
-mod notices;
-mod pictures;
 mod preview;
 #[cfg(unix)]
 mod remote;
 mod selected;
 mod settings;
-mod shots;
-mod status;
 mod table;
 #[cfg(unix)]
 mod terminal;
@@ -363,14 +354,6 @@ fn draw(app: &mut App) {
     app.frame.renderer = Some(renderer);
 }
 
-/// 返回画面上逻辑坐标 `(x, y)` 处的像素。
-#[cfg(unix)]
-fn pixel(app: &App, (x, y): (f32, f32)) -> u32 {
-    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
-    let (x, y) = ((x * SCALE) as usize, (y * SCALE) as usize);
-    image.pixels[y * image.width as usize + x]
-}
-
 /// 像素是否接近颜色 `c`（每个通道相差不超过 2，容许舍入）。
 fn near(px: u32, c: Color) -> bool {
     let ch = |shift: u32, v: f32| ((px >> shift) & 0xff).abs_diff((v * 255.0).round() as u32);
@@ -507,17 +490,57 @@ fn settings_point(app: &App, part: SettingsPart) -> (f32, f32) {
         SettingsPart::Close => layout.close,
         SettingsPart::SearchField => layout.search,
         SettingsPart::Page(page) => layout.pages.iter().find(|(p, _)| *p == page).unwrap().1,
+        // 取最近一次绘制登记的位置：滚动以后，之前登记的位置可能尚未清除。
         SettingsPart::Reset(s) => {
-            let links = app.hits.reset_links.iter();
-            links.clone().find(|(setting, _)| *setting == s).unwrap().1
+            let mut links = app.hits.reset_links.iter();
+            links.rfind(|(setting, _)| *setting == s).unwrap().1
         }
         SettingsPart::Field(s) | SettingsPart::Switch(s) | SettingsPart::Action(s) => {
-            layout.row(s).unwrap().control
+            let row = layout.row(s).unwrap();
+            if matches!(part, SettingsPart::Action(Setting::Plugin(_))) {
+                row.row
+            } else {
+                row.control
+            }
         }
+        SettingsPart::PluginMenu(index) => match layout.row(Setting::PluginHeader(index)) {
+            Some(row) => crate::layout::plugin_header_menu_rect(row),
+            None => {
+                crate::layout::plugin_row_menu_rect(layout.row(Setting::Plugin(index)).unwrap())
+            }
+        },
+        SettingsPart::PluginSearch => {
+            crate::layout::plugin_search_rect(layout.row(Setting::InstallPlugin).unwrap())
+        }
+        SettingsPart::PluginBack => layout.plugin_back.unwrap(),
+        SettingsPart::PluginDoc(index, kind) => {
+            let row = layout.row(Setting::PluginHeader(index)).unwrap();
+            let docs = &app.settings.listed.plugin_details_page[index].docs;
+            let font = cpui_render::Font::ui(app.fonts.ui);
+            let fonts = app.frame.renderer.as_ref().unwrap().font_system();
+            let right = app.plugin_doc_right(row);
+            let buttons =
+                crate::layout::plugin_doc_buttons(row.row, right, docs, |t| fonts.measure(font, t));
+            buttons.into_iter().find(|(doc, _)| *doc == kind).unwrap().1
+        }
+        SettingsPart::PluginUpdate(index) => {
+            let row = layout.row(Setting::Plugin(index)).unwrap();
+            let font = cpui_render::Font::ui(app.fonts.ui);
+            let fonts = app.frame.renderer.as_ref().unwrap().font_system();
+            app.plugin_update_rect(row, index, |t| fonts.measure(font, t))
+                .unwrap()
+        }
+        SettingsPart::PluginSearchHit(setting) => layout.row(setting).unwrap().row,
+        SettingsPart::Check(s, index) => {
+            crate::layout::plugin_check_rect(layout.row(s).unwrap().control, index)
+        }
+        SettingsPart::CommunityMenu(index) => crate::layout::plugin_menu_rect(
+            layout.row(Setting::CommunityPlugin(index)).unwrap().control,
+        ),
         SettingsPart::Copy(s) | SettingsPart::Link(s) => {
             app.settings_value_area(&layout, s).unwrap()
         }
-        SettingsPart::FontMenu(s) => {
+        SettingsPart::FontMenu(s) | SettingsPart::Browse(s) => {
             crate::layout::font_menu_button(layout.row(s).unwrap().control)
         }
         SettingsPart::Decrease(s) => StepperParts::new(layout.row(s).unwrap().control).minus,
@@ -542,9 +565,9 @@ fn settings_point(app: &App, part: SettingsPart) -> (f32, f32) {
         SettingsPart::Record => app.keys_layout().header.record,
         SettingsPart::Keymap => app.keys_layout().header.value,
         // 取一行左端名称前的空白，右侧的键帽和悬停时的链接不会挡住。
-        SettingsPart::KeyRow(action) => {
+        SettingsPart::KeyRow(id) => {
             let keys = app.keys_layout();
-            let row = keys.rows().find(|(_, row)| row.action == action).unwrap().0;
+            let row = keys.rows().find(|(_, row)| row.id == id).unwrap().0;
             Rect::new(
                 row.x,
                 row.y,
@@ -598,6 +621,7 @@ fn trash_name() -> &'static str {
 ///
 /// 第一次单击可能在当前线程上运行 `git` 等外部程序（测试中后台任务就地执行），负载高时耗时
 /// 超过连击的间隔，第二次按下会被当作单击。
+#[cfg(unix)]
 pub(super) fn double_click(app: &mut App, at: (f32, f32)) {
     click(app, at);
     if let Some(last) = &mut app.pointer.last_click {

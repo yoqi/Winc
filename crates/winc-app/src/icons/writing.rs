@@ -14,7 +14,7 @@ pub enum WritingGlyph {
     Link,
     /// 正文段落（¶）。
     Paragraph,
-    /// 标题，带级别（1–5）。
+    /// 标题，带级别（1–6）。
     Heading(u8),
     Bullet,
     Ordered,
@@ -113,6 +113,23 @@ pub fn writing(
                 let (ax, ay) = at(18.0, 17.75);
                 s.push(Stroke::Arc(ax, ay, 2.5 * unit, -FRAC_PI_2, FRAC_PI_2));
                 line(s, (18.0, 20.25), (15.75, 20.25));
+            });
+            return;
+        }
+        WritingGlyph::Heading(6) => {
+            draw_custom(frame, center, 12.0, color, clip, |s, at, unit| {
+                let line = |s: &mut Strokes<16>, a: (f32, f32), b: (f32, f32)| {
+                    let ((x0, y0), (x1, y1)) = (at(a.0, a.1), at(b.0, b.1));
+                    s.push(Stroke::Line(x0, y0, x1, y1));
+                };
+                // H（与 Heading1..3 完全一致）
+                line(s, (3.75, 3.75), (3.75, 20.25));
+                line(s, (11.25, 3.75), (11.25, 20.25));
+                line(s, (3.75, 12.0), (11.25, 12.0));
+                // 6（x = 15.5..20.5, y = 11.25..20.25）：下方的圆环与从圆环左侧伸向右上的笔画。
+                let (ax, ay) = at(18.0, 17.75);
+                s.push(Stroke::Arc(ax, ay, 2.5 * unit, 0.0, 2.0 * PI));
+                line(s, (15.5, 17.75), (19.0, 11.25));
             });
             return;
         }

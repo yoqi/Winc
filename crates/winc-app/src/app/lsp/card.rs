@@ -205,6 +205,12 @@ pub(super) struct CardState {
 }
 
 impl App {
+    pub(in crate::app) fn plugin_diagnostics_changed(&mut self) {
+        self.lsp.card.hovered.borrow_mut().take();
+        self.close_lsp_problems();
+        self.request_redraw();
+    }
+
     /// 返回指针所指第 `index` 个诊断命中范围的卡片。指针已离开该命中范围和卡片（且卡片中没有
     /// 选区）、或诊断不在当前文档中时返回 `None`。
     pub(crate) fn lsp_pointer_card(&self, index: usize) -> Option<Ref<'_, DiagnosticCard>> {
@@ -364,7 +370,7 @@ impl App {
         self.dismiss_hover_card();
         self.dismiss_lsp_hover();
         self.dismiss_hint();
-        self.focus = crate::app::Focus::Editor;
+        self.set_focus(crate::app::Focus::Editor);
         if (self.editor.active()).is_some_and(|active| active.selection.range() != (at..at)) {
             self.select(at, at);
         }

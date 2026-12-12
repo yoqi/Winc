@@ -56,11 +56,12 @@ impl App {
         self.bars.search.set_include_empty_matches(true);
         // 预览只读，不能替换。
         self.bars.find.replace_open = replace && !preview;
-        self.focus = if replace && !self.bars.search.query.is_empty() {
+        let focus = if replace && !self.bars.search.query.is_empty() {
             Focus::Replace
         } else {
             Focus::Search
         };
+        self.set_focus(focus);
         self.relayout();
         self.search_changed();
         self.reset_blink();
@@ -180,7 +181,7 @@ impl App {
         self.bars.search.set_include_empty_matches(!vim_highlights);
         self.bars.find.pending_jump = None;
         self.ime.field_preedit.clear();
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.relayout();
         self.request_redraw();
     }
@@ -306,7 +307,7 @@ impl App {
                 self.bars.find.replace_open = !self.bars.find.replace_open;
 
                 if !self.bars.find.replace_open && self.focus == Focus::Replace {
-                    self.focus = Focus::Search;
+                    self.set_focus(Focus::Search);
                 }
 
                 self.relayout();
@@ -586,7 +587,7 @@ impl App {
         );
         if self.bars.goto_input.is_some() && goto {
             self.close_prompt();
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
             return;
         }
         if self.hex_active() {
@@ -624,7 +625,7 @@ impl App {
         self.bars.goto_input = Some(field);
         self.bars.prompt_kind = kind;
         self.ime.field_preedit.clear();
-        self.focus = Focus::Prompt;
+        self.set_focus(Focus::Prompt);
         self.relayout();
         self.request_redraw();
     }
@@ -696,7 +697,7 @@ impl App {
             return;
         };
         let input = field.text().to_owned();
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         match std::mem::replace(&mut self.bars.prompt_kind, PromptKind::GoTo) {
             PromptKind::GoTo => self.goto_line(&input),
             PromptKind::GoToOffset => self.go_to_offset(&input),

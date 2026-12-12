@@ -575,17 +575,23 @@ impl App {
             self.hits.terminal.clone_from(hits);
         }
         self.terminal_activated();
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.relayout();
         self.request_redraw();
     }
 
+    /// 点在不在用的一栏上时那一栏的位置；按在分栏的分隔线上是调整大小，不换。
+    pub(in crate::app) fn terminal_group_to_focus(&self, x: f32, y: f32) -> Option<usize> {
+        if self.terminal_group_split_at(x, y).is_some() {
+            return None;
+        }
+        self.terminal_group_at(x, y)
+            .filter(|&at| at != self.terminal.group_at)
+    }
+
     /// 点在不在用的一栏上：先改用那一栏，再按平常处理这一下。
     pub(in crate::app) fn focus_terminal_group_at(&mut self, x: f32, y: f32) {
-        if self.terminal_group_split_at(x, y).is_some() {
-            return;
-        }
-        if let Some(at) = self.terminal_group_at(x, y) {
+        if let Some(at) = self.terminal_group_to_focus(x, y) {
             self.focus_terminal_group(at);
         }
     }
@@ -701,7 +707,7 @@ impl App {
         self.reveal_terminal_dock(dock);
         self.set_dock_open(dock, true);
         self.terminal_activated();
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.relayout();
         self.remember_session();
         self.request_redraw();
@@ -826,7 +832,7 @@ impl App {
         }
         if dropped {
             if self.focus.in_terminal() && !self.terminal.group_shown(self.terminal.group_at) {
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
             }
             self.terminal_activated();
             self.relayout();

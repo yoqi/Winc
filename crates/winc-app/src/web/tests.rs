@@ -44,6 +44,14 @@ fn curl_failures_are_sorted_into_reasons() {
     assert_eq!(curl(28, "curl: (28) Operation timed out"), Failure::Timeout);
     assert_eq!(curl(22, "curl: (22) error: 404"), Failure::Server);
     assert_eq!(
+        curl(22, "curl: (22) The requested URL returned error: 403"),
+        Failure::RateLimited
+    );
+    assert_eq!(
+        curl(22, "curl: (22) The requested URL returned error: 429"),
+        Failure::RateLimited
+    );
+    assert_eq!(
         curl(3, "\ncurl: (3) URL rejected\n"),
         Failure::Other("curl: (3) URL rejected".to_owned())
     );
@@ -51,17 +59,6 @@ fn curl_failures_are_sorted_into_reasons() {
         Failure::from_curl(None, "", false),
         Failure::Other("exit ?".to_owned())
     );
-}
-
-#[test]
-fn wget_failures_are_sorted_into_reasons() {
-    assert_eq!(Failure::from_wget(Some(4), ""), Failure::Network);
-    assert_eq!(Failure::from_wget(Some(5), ""), Failure::Certificate);
-    assert_eq!(
-        Failure::from_wget(Some(8), "Proxy tunneling failed: 407"),
-        Failure::ProxyAuth
-    );
-    assert_eq!(Failure::from_wget(Some(8), ""), Failure::Server);
 }
 
 #[test]

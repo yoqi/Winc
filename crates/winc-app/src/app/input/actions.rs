@@ -9,6 +9,7 @@ use winc_preview::markdown::paragraph::Kind;
 use winit::keyboard::NamedKey;
 
 use super::*;
+use crate::app::plugins::SnippetPlace;
 use crate::keymap::{Action, Context, Group};
 use crate::layout::{PanelButton, SearchButton, SettingsPage, SidebarView};
 
@@ -45,7 +46,7 @@ impl App {
 
         let editing = |app: &mut App, command: Command| {
             if app.editor.active.is_some() {
-                app.focus = Focus::Editor;
+                app.set_focus(Focus::Editor);
                 app.run(command);
             }
         };
@@ -109,6 +110,9 @@ impl App {
             }
             RecordKeys if self.settings.open => self.toggle_recording(),
             RecordKeys => return false,
+            NewPlugin => self.open_new_plugin_dialog(),
+            EditSnippets => self.edit_snippet_file(SnippetPlace::User),
+            EditProjectSnippets => self.edit_snippet_file(SnippetPlace::Project),
 
             NewFile => self.new_file(),
             NewWindow => self.new_window(None),
@@ -148,13 +152,13 @@ impl App {
             }
             CloseOtherTabs => {
                 if let Some(id) = self.editor.active().map(|d| d.id) {
-                    let others = self.editor.tabs().iter().map(|d| d.id);
-                    self.close_tabs(others.filter(|&other| other != id).collect());
+                    let others = (self.editor.tabs().iter()).filter(|d| !d.is_pinned());
+                    self.close_tabs(others.map(|d| d.id).filter(|&other| other != id).collect());
                 }
             }
             CloseAllTabs => {
-                let all = self.editor.tabs().iter().map(|d| d.id).collect();
-                self.close_tabs(all);
+                let all = (self.editor.tabs().iter()).filter(|d| !d.is_pinned());
+                self.close_tabs(all.map(|d| d.id).collect());
             }
             ReopenClosed => self.reopen_closed(),
             SplitRight => self.split_editor(Axis::Row),
@@ -245,11 +249,11 @@ impl App {
                 self.select_commit_files(files);
             }
             SelectAll if self.focus == Focus::Results => {
-                self.focus = Focus::GlobalQuery;
+                self.set_focus(Focus::GlobalQuery);
                 self.run_field_action(SelectAll);
             }
             SelectAll if self.focus == Focus::SearchDock => {
-                self.focus = Focus::SearchDialog;
+                self.set_focus(Focus::SearchDialog);
                 self.run_field_action(SelectAll);
             }
             SelectAll if matches!(self.focus, Focus::Outline | Focus::Settings) => {}
@@ -394,6 +398,7 @@ impl App {
             DetectIndentation => self.detect_indentation(),
             ChangeEndOfLine => self.open_line_ending_menu(),
             ChangeLanguageMode => self.open_language_menu(),
+            InsertSnippet => self.open_snippet_picker(),
             Fold => self.run_fold(FoldCommand::Fold),
             Unfold => self.run_fold(FoldCommand::Unfold),
             ToggleFold => self.run_fold(FoldCommand::Toggle),
@@ -427,7 +432,7 @@ impl App {
 
             // 日志里 `⌘F` 是提交筛选输入框，不进入分支、标签搜索。
             Find if self.log_find_target() => {
-                self.focus = Focus::LogFilter;
+                self.set_focus(Focus::LogFilter);
                 self.git.log.filter.select_all();
                 self.request_redraw();
             }
@@ -540,7 +545,7 @@ impl App {
             ShowPreviewOnly => self.choose_preview_mode(winc_editor::PreviewMode::Preview),
             ToggleReadOnly => self.toggle_read_only(),
             ToggleReadOnlyAll => self.set_read_only_all(!self.editor.all_locked()),
-            ToggleWordWrap => self.settings_toggle(crate::layout::Setting::WordWrap),
+            ToggleWordWrap => self.toggle_word_wrap(),
             ToggleLineNumbers => self.settings_toggle(crate::layout::Setting::LineNumbers),
             ToggleStatusBar => self.settings_toggle(crate::layout::Setting::StatusBar),
             // 其他选项都按「全部显示」切换；再次切换时不显示。
@@ -815,7 +820,11 @@ impl App {
             Action::DiffCopyToLeft | Action::DiffCopyToRight if !self.file_pair_active() => {
                 return false;
             }
-            Action::RunConfiguration if self.editor.root().is_none() => return false,
+            Action::RunConfiguration | Action::EditProjectSnippets
+                if self.editor.root().is_none() =>
+            {
+                return false;
+            }
             Action::ToggleAlwaysOnTop => return self.can_toggle_always_on_top(),
             // 焦点不在文件树或没有选中项时不可用：快捷键不被占用，交给其他控件处理。
             Action::CopyAsPrompt => {
@@ -825,6 +834,12 @@ impl App {
                         .workspace
                         .as_ref()
                         .is_some_and(|ws| ws.current_path().is_some());
+            }
+            Action::InsertSnippet if !self.can_insert_plugin_snippet() => return false,
+            Action::LspComplete
+                if self.focus != Focus::GitPanel && self.snippet_completion_available() =>
+            {
+                return true;
             }
             Action::RunCurrentFile if !self.may_run_active_file() => return false,
             Action::ShowPreviewSource | Action::ShowPreviewSplit | Action::ShowPreviewOnly => {
@@ -970,9 +985,11 @@ impl App {
             }
             _ => {}
         }
-        // 终端报错标记同样产生问题：语言服务器模块关闭时仍可在问题之间移动。
+        // 终端报错标记开着或当前文档已有诊断时，语言服务器模块关闭也可以在问题之间移动。
         let problem = matches!(action, Action::LspNextProblem | Action::LspPreviousProblem);
-        problem && self.marks_terminal_errors() || self.module_enabled(action.module())
+        let problems = self.marks_terminal_errors()
+            || (self.editor.active()).is_some_and(winc_editor::Document::has_diagnostics);
+        problem && problems || self.module_enabled(action.module())
     }
 
     /// 模块 `module` 是否开着；不属于任何模块（`None`）时总是开着。
@@ -982,6 +999,7 @@ impl App {
             Some(crate::keymap::Module::Terminal) => self.terminal_enabled(),
             Some(crate::keymap::Module::Remote) => self.remote_enabled(),
             Some(crate::keymap::Module::Lsp) => self.lsp_enabled(),
+            Some(crate::keymap::Module::Plugins) => self.plugins_enabled(),
             None => true,
         }
     }
@@ -1009,8 +1027,12 @@ impl App {
         let path = entry.path.clone();
         self.editor.choose_spelling(&path);
         self.open_path(&path);
-        if keep_focus {
-            self.focus = Focus::Tree;
+        // 预览后焦点留在文件树；文件树没有显示时（从命令面板执行）焦点留在打开的编辑区。
+        if keep_focus
+            && self.panels.sidebar.visible
+            && self.panels.sidebar.view == SidebarView::Files
+        {
+            self.set_focus(Focus::Tree);
         }
     }
 
@@ -1019,11 +1041,12 @@ impl App {
         if !self.panels.sidebar.visible {
             self.set_sidebar(true);
         }
-        self.focus = match self.panels.sidebar.view {
+        let focus = match self.panels.sidebar.view {
             SidebarView::Files => Focus::Tree,
             SidebarView::Search => Focus::GlobalQuery,
             SidebarView::Commit => self.commit_view_focus(),
         };
+        self.set_focus(focus);
     }
 }
 

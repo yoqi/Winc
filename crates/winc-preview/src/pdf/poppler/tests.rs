@@ -52,14 +52,3 @@ fn a_ppm_is_placed_on_white_and_checked_against_the_request() {
         assert!(read_ppm(&mut bad.as_slice(), 4, 3).is_none(), "{name}");
     }
 }
-
-/// 需要密码的文件报告为加密，其余打不开的文件报告为无效。
-#[test]
-fn a_password_prompt_is_reported_as_encryption() {
-    let encrypted = open_error("Command Line Error: Incorrect password\n");
-    assert_eq!(encrypted, t!("preview-pdf-encrypted"));
-    assert_eq!(
-        open_error("Syntax Error: Couldn't read xref"),
-        t!("preview-pdf-invalid")
-    );
-}

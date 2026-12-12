@@ -256,11 +256,12 @@ impl App {
             self.update_state(move |state| state.rename_folder(&real, &root));
         }
         self.folder_opened();
-        self.focus = match self.panels.sidebar.view {
+        let focus = match self.panels.sidebar.view {
             SidebarView::Files => Focus::Tree,
             SidebarView::Search => Focus::GlobalQuery,
             SidebarView::Commit => self.commit_view_focus(),
         };
+        self.set_focus(focus);
 
         let Some(root) = self.editor.root().map(Path::to_path_buf) else {
             return;
@@ -285,6 +286,11 @@ impl App {
             None => {}
         }
         self.watch_extra_folders();
+        // 目录打开时已查过仓库（`folder_opened`），那时附加的目录还没有恢复，其中的仓库补查一遍。
+        if !self.extra_folders().is_empty() {
+            self.git_discover();
+            self.git_scan_repositories();
+        }
         // 备份和各标签的文件在后台读：要等备份锁，目录可能在很慢的磁盘上。
         self.disk.restoring = Some(root.clone());
         let backups = self.backup.root.clone();
@@ -341,13 +347,13 @@ impl App {
         {
             self.set_sidebar(false);
             if self.focus_in_sidebar() {
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
             }
         }
         // 当前标签在后台读取：上次的当前标签可能是很大的文件或在很慢的磁盘上。
         self.load_active_in_background();
         if self.editor.active.is_some() {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
             self.note_recent_file();
         }
         self.switch_terminal(session.as_ref().and_then(|s| s.terminal.as_ref()));
@@ -407,7 +413,7 @@ impl App {
         self.reset_folder_views();
         self.watch_folder();
         self.set_sidebar(false);
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.set_window_title(crate::layout::PRODUCT_NAME);
         self.relayout();
         self.request_redraw();
@@ -522,7 +528,7 @@ impl App {
 
     /// 退出前调用：记录当前目录的现场，以及下次启动时要打开的目录。
     ///
-    /// 没有打开目录（例如 macOS 上先关闭了窗口），或设置中关掉了「恢复上次的窗口」时，
+    /// 没有打开目录（例如 macOS 上先关闭了窗口），或设置中关掉了「恢复上次的会话」时，
     /// 下次启动显示开始页；只是 `last` 指向的目录正开在另一个窗口里时不清，那是它记下的。
     /// 目录的现场仍然记下，以后打开它时恢复标签和未保存的内容。
     pub(in crate::app) fn save_session(&mut self) {
@@ -642,6 +648,10 @@ impl App {
         let locked = (self.editor.documents.iter()).filter(|doc| doc.is_locked());
         let readonly = locked.filter_map(|doc| doc.path.clone()).collect();
         let readonly_all = self.editor.all_locked();
+        let pinned = (self.editor.documents.iter())
+            .filter(|doc| doc.is_pinned())
+            .filter_map(|doc| doc.path.clone())
+            .collect();
         let bookmarks = self
             .editor
             .all_bookmarks()
@@ -681,6 +691,7 @@ impl App {
                 name,
                 project,
                 readonly,
+                pinned,
                 languages,
                 encodings,
                 readonly_all,
@@ -711,7 +722,7 @@ impl App {
     /// 内存中的状态立即修改；文件由后台重新读出、在其上做同一个修改再写回（见
     /// [`State::update`]），不会盖掉别的 winc 进程刚写入的内容，写完后内存中的状态换成文件里
     /// 的（[`App::state_stored`]）。测试和测量时没有状态文件，只改内存；没有事件循环时当场写。
-    pub(in crate::app) fn update_state(
+    pub(crate) fn update_state(
         &mut self,
         change: impl FnOnce(&mut State) + Clone + Send + 'static,
     ) {
@@ -773,7 +784,11 @@ impl App {
             .is_some_and(|path| state.recent_alias(path) != self.state.recent_alias(path));
         let recent_changed = alias_changed || state.recent_display_changed(&self.state);
         let system_changed = system_recents_changed(&self.state, &state);
+        let plugins_changed = self.plugins_enabled() && self.state.plugin_approvals_changed(&state);
         self.state = state;
+        if plugins_changed {
+            self.refresh_plugins();
+        }
         if system_changed {
             self.sync_system_recents();
         }
@@ -893,6 +908,7 @@ impl App {
                     Module::Terminal => Setting::TerminalModule,
                     Module::Remote => Setting::RemoteModule,
                     Module::Lsp => Setting::LspModule,
+                    Module::Plugins => Setting::PluginsModule,
                 });
             }
             StartAction::Recent(index) => {

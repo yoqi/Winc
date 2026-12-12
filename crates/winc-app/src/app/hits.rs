@@ -46,9 +46,6 @@ pub(crate) struct DiagnosticHit {
 pub(crate) struct DiagnosticCardHit {
     /// 卡片及其与诊断所在行之间的空隙；指针在其中时卡片保持显示。
     pub(crate) zone: Rect,
-    /// 卡片的矩形，不含细边框；只供语言服务器的测试（只在 Unix 上运行）核对版式。
-    #[cfg(all(test, unix))]
-    pub(crate) card: Rect,
     /// 「快速修复」的点击区域；该处没有快速修复时为 `None`。
     pub(crate) fix: Option<Rect>,
     /// 右上角复制按钮的点击区域；指针不在卡片上时不显示，为 `None`。
@@ -116,6 +113,7 @@ pub struct Hits {
     pub(crate) diff: Vec<(Rect, DiffTarget)>,
     /// 状态栏右侧各可点击项的区域。
     pub(crate) status: Vec<(Rect, StatusItem)>,
+    pub(crate) plugin_status: Vec<(Rect, usize)>,
     /// 状态栏路径中各段的可点击区域，以及段序号。
     pub(crate) crumbs: Vec<(Rect, usize)>,
     /// 文件树工具栏各按钮的位置，绘制时填入，点击时使用。
@@ -255,6 +253,7 @@ impl Hits {
             project,
             diff,
             status,
+            plugin_status,
             crumbs,
             tree_tools,
             tree_more,
@@ -333,6 +332,7 @@ impl Hits {
         *project = Rect::default();
         diff.clear();
         status.clear();
+        plugin_status.clear();
         crumbs.clear();
         tree_tools.clear();
         *tree_more = None;

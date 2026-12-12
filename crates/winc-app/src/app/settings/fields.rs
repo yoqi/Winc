@@ -6,7 +6,7 @@ impl App {
     /// 开始编辑文本设置，输入框中是当前的设置并全选，直接键入即替换。
     pub(in crate::app) fn settings_start_editing(&mut self, setting: Setting) {
         if matches!(&self.settings.editing, Some((s, _)) if *s == setting) {
-            self.focus = Focus::Setting;
+            self.set_focus(Focus::Setting);
             return;
         }
 
@@ -17,6 +17,9 @@ impl App {
             None if let Setting::LspCommand(id, slot) = setting => {
                 (self.lsp_commands_for(id)).and_then(|list| list.get(slot).cloned())
             }
+            None if self.plugin_value_secret(setting).is_some() => None,
+            None if setting == Setting::GithubToken => None,
+            None if matches!(setting, Setting::PluginValue(..)) => self.plugin_value_text(setting),
             None if setting == Setting::TerminalShell => self.config.terminal_shell.clone(),
             None if setting == Setting::Proxy => self.config.network_proxy.clone(),
             None if setting == Setting::GitPath => self.config.git_path.clone(),
@@ -28,9 +31,11 @@ impl App {
             None if setting.is_host_setting() => self.host_value(setting),
             None => self.font_setting(setting).clone(),
         };
-        // 输入密钥时同样以圆点代替明文。
+        // 输入密钥和机密设置时以圆点代替明文，输入框从空白开始。
         let mut field = match setting {
-            Setting::AiApiKey => TextField::masked(),
+            Setting::AiApiKey | Setting::GithubToken => TextField::masked(),
+            _ if self.plugin_value_secret(setting).is_some() => TextField::masked(),
+            _ if self.plugin_value_multiline(setting) => TextField::multiline(),
             _ => TextField::default(),
         };
         field.set_text(current.as_deref().unwrap_or(""));
@@ -40,7 +45,7 @@ impl App {
         self.settings.editing = Some((setting, field));
         self.settings.editing_original = current;
         self.settings.error = None;
-        self.focus = Focus::Setting;
+        self.set_focus(Focus::Setting);
         self.reset_blink();
         self.request_redraw();
     }
@@ -93,7 +98,7 @@ impl App {
         self.settings.error = None;
 
         if self.focus == Focus::Setting {
-            self.focus = Focus::Settings;
+            self.set_focus(Focus::Settings);
         }
 
         self.request_redraw();
@@ -109,6 +114,10 @@ impl App {
 
         match tool_setting(setting) {
             Some((task, id)) => self.settings_commit_command(task, id, value),
+            None if matches!(setting, Setting::PluginValue(..)) => {
+                self.commit_plugin_field(setting)
+            }
+            None if setting == Setting::GithubToken => self.commit_github_token(),
             None if let Setting::LspCommand(id, slot) = setting => {
                 self.settings_commit_lsp(id, slot, value)
             }
@@ -116,7 +125,7 @@ impl App {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
                 self.settings.error = None;
-                self.focus = Focus::Settings;
+                self.set_focus(Focus::Settings);
                 self.set_terminal_shell(value);
             }
             // 地址无效时留在输入框中并说明原因，配置不变。
@@ -136,14 +145,14 @@ impl App {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
                 self.settings.error = None;
-                self.focus = Focus::Settings;
+                self.set_focus(Focus::Settings);
                 self.set_git_path(value);
             }
             None if setting == Setting::LatexPath => {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
                 self.settings.error = None;
-                self.focus = Focus::Settings;
+                self.set_focus(Focus::Settings);
                 self.set_latex_path(value);
             }
             None if setting == Setting::EditorRulers => self.settings_commit_rulers(value),
@@ -154,7 +163,7 @@ impl App {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
                 self.settings.error = None;
-                self.focus = Focus::Settings;
+                self.set_focus(Focus::Settings);
                 let field = plain_text(&mut self.config, setting);
                 if *field != value {
                     *field = value;
@@ -180,7 +189,7 @@ impl App {
         self.settings.editing = None;
         self.settings.editing_original = None;
         self.settings.error = None;
-        self.focus = Focus::Settings;
+        self.set_focus(Focus::Settings);
         if task == Task::Format && self.settings.listed.remote_host.is_some() {
             self.update_host(|host| {
                 match command {

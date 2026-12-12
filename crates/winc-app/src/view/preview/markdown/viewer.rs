@@ -229,7 +229,7 @@ fn draw_items(
             }
             Item::Corners { rect, color, radii } => {
                 let r = Rect::new(left + rect.x, top + rect.y, rect.w, rect.h);
-                frame.rect_corners(r, *radii, *color, clip);
+                frame.rect_clipped(r, *radii, *color, clip);
             }
             Item::Path {
                 strokes,

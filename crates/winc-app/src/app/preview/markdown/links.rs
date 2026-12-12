@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::app::NoticeKind;
+use crate::app::input::context_menu::MenuTarget;
 use winc_preview::markdown::syntax::WIKI;
 
 /// 正文链接无法打开的原因。
@@ -53,6 +54,20 @@ impl LinkChecks {
 }
 
 impl App {
+    /// 「已复制」提示到时收起；返回下次需要检查的时刻。
+    pub(crate) fn markdown_copied_tick(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let until = self.preview.markdown.copied.as_ref()?.1;
+        if now < until {
+            return Some(until);
+        }
+        self.preview.markdown.copied = None;
+        self.request_redraw();
+        None
+    }
+
     /// 返回正文链接 `url` 无法打开的原因，结果按文档版本号缓存；网址、脚注和远端文件不检查。
     pub(crate) fn check_markdown_link(&mut self, url: &str) -> Option<Broken> {
         let doc = self.editor.active()?;
@@ -101,12 +116,14 @@ impl App {
     /// 第 `index` 个链接是否为预览自身的控件（代码块的复制、运行按钮，图的全屏按钮、折叠块的
     /// 标题、勾选框），而非正文中的链接。
     pub(crate) fn markdown_link_is_control(&self, index: usize) -> bool {
-        use crate::app::preview::markdown::laid::{COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK};
+        use crate::app::preview::markdown::laid::{
+            CODE_LANGUAGE, COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK,
+        };
         self.hits
             .markdown_links
             .get(index)
             .is_some_and(|(_, url, _)| {
-                [COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK]
+                [COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK, CODE_LANGUAGE]
                     .iter()
                     .any(|prefix| url.starts_with(prefix))
             })
@@ -114,9 +131,16 @@ impl App {
 
     /// 处理预览中链接的点击：网址交给浏览器，`#标题` 滚动到该标题，本地文件在编辑器中打开。
     pub(crate) fn open_markdown_link(&mut self, index: usize) {
-        let Some((_, url, _)) = self.hits.markdown_links.get(index).cloned() else {
+        let Some((rect, url, _)) = self.hits.markdown_links.get(index).cloned() else {
             return;
         };
+        if let Some(at) = url.strip_prefix(crate::app::preview::markdown::laid::CODE_LANGUAGE) {
+            // 代码块的语言按钮：弹出与状态栏相同的语言菜单，作用于按钮所在的代码块。
+            if let Ok(at) = at.parse() {
+                self.open_context_menu(MenuTarget::CodeLanguage(at), (rect.x, rect.bottom()));
+            }
+            return;
+        }
         if url == crate::app::preview::markdown::laid::EXPAND {
             self.open_diagram_view();
             return;
@@ -126,7 +150,10 @@ impl App {
                 return;
             };
             self.set_clipboard(code.to_string(), false);
-            self.flash(t!("preview-markdown-code-copied"));
+            // 在代码块上就地提示，不占用状态栏；再点一次重新计时。
+            let until = std::time::Instant::now() + crate::theme::COPIED_PILL;
+            self.preview.markdown.copied = Some((code, until));
+            self.request_redraw();
             return;
         }
         if url == crate::app::preview::markdown::laid::RUN {
@@ -177,6 +204,16 @@ impl App {
                 self.jump_to_anchor(anchor);
             } else if !self.go_to_heading(anchor) {
                 self.flash(t!("preview-markdown-heading-not-found"));
+            }
+            return;
+        }
+        // 插件的说明标签：相对地址只在插件目录之内解析，不经过符号链接。
+        if let Some(root) = self.plugin_doc_root()
+            && !system::openable_url(url)
+        {
+            match crate::app::plugins::confined_file(&root, url) {
+                Some(path) => self.open_markdown_file(&path, url),
+                None => self.flash(t!("preview-markdown-link-file-not-found")),
             }
             return;
         }

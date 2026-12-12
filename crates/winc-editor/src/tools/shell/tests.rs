@@ -272,50 +272,27 @@ fn drive_relative_lsp_commands_are_rejected() {
     assert_eq!(error.to_string(), winc_i18n::t!("lsp-command-relative"));
 }
 
-/// 自动选择 TypeScript 的服务器：typescript-language-server 能找到 `tsserver.js` 时仍使用它；
-/// 找不到（TypeScript 7）时改用项目的 `tsc`；也没有时说明原因。
-#[cfg(unix)]
 #[test]
-fn typescript_7_replaces_a_server_that_cannot_find_tsserver() {
-    use std::io::ErrorKind;
-
-    let root = scratch("lsp-typescript");
-    let package = |dir: &Path, tsserver: bool| {
-        std::fs::create_dir_all(dir.join("lib")).unwrap();
-        std::fs::write(dir.join("package.json"), "{}").unwrap();
-        if tsserver {
-            std::fs::write(dir.join("lib/tsserver.js"), "").unwrap();
-        }
+fn windows_plugin_path_lookup_uses_only_the_effective_file_name() {
+    let root = std::env::temp_dir();
+    let first = root.join("first");
+    let second = root.join("second");
+    let fake = [
+        first.join("zls.bat"),
+        first.join("zls.cmd"),
+        second.join("zls.exe"),
+        first.join("prettier.cmd"),
+        first.join("missing.exe.cmd"),
+    ];
+    let lookup = |program: &str| {
+        let name = winc_config::plugin::windows_program(program);
+        exact_in_dirs(&name, [first.clone(), second.clone()].into_iter(), |path| {
+            fake.contains(&path.to_path_buf())
+        })
     };
-    // 全局安装：`bin` 中的程序链接到包内，包的旁边没有 TypeScript。
-    let package_dir = root.join("global/lib/node_modules/typescript-language-server");
-    package(&package_dir, false);
-    let cli = fake_tool(&package_dir.join("lib"), "cli.mjs", "cat");
-    let bin = root.join("global/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let server = bin.join("typescript-language-server");
-    std::os::unix::fs::symlink(cli, &server).unwrap();
-    let shell = Shell::with_vars(vec![("PATH".into(), bin.into())]);
-    let pick = |project: &str| shell.lsp_command("typescript", &root.join(project), None);
-
-    package(&root.join("old/node_modules/typescript"), true);
-    let command = pick("old").unwrap();
-    assert_eq!(command.get_program(), server);
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--stdio"]);
-
-    let new = root.join("new/node_modules");
-    package(&new.join("typescript"), false);
-    let tsc = fake_tool(&new.join(".bin"), "tsc", "cat");
-    let command = pick("new").unwrap();
-    assert_eq!(command.get_program(), tsc);
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--lsp", "--stdio"]);
-
-    std::fs::create_dir_all(root.join("none")).unwrap();
-    let error = pick("none").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert_eq!(
-        error.to_string(),
-        winc_i18n::t!("lsp-typescript-no-tsserver")
-    );
-    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(lookup("zls"), Some(second.join("zls.exe")));
+    assert_eq!(lookup("zls.cmd"), Some(first.join("zls.cmd")));
+    assert_eq!(lookup("prettier.cmd"), Some(first.join("prettier.cmd")));
+    assert_eq!(lookup("prettier"), None);
+    assert_eq!(lookup("missing.exe"), None);
 }

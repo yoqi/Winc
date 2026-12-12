@@ -195,7 +195,7 @@ impl Clock {
     }
 
     /// 返回已用时间固定为 `at` 的时钟，测试中的进度不随实际时间变化。
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn stopped(duration: Duration, at: Duration) -> Clock {
         Clock {
             frozen: Some(at),
@@ -632,6 +632,7 @@ impl App {
             || self.tooltip_fading_in()
             || (self.disk.loads.bar).is_some_and(|b| b.clock.is_some())
             || self.http_animating()
+            || self.plugin_buttons_spinning()
             || ((self.git.branch.running.is_some()
                 || self.git.branch.finished.is_some()
                 || self.commit_refreshing()

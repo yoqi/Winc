@@ -124,7 +124,7 @@ impl App {
         if self.editor_covered() || self.sync_diff_wrap() {
             return;
         }
-        let width = (self.config.word_wrap == Some(true)).then(|| self.wrap_cells());
+        let width = self.word_wrap_on().then(|| self.wrap_cells());
         let tab_width = self.editor.active_tab_width();
         let resizing = self.text_width_changing();
         let visible = self.visible_lines();
@@ -226,7 +226,7 @@ impl App {
         // 正在进行的平滑滚动按断行前的显示行计算，断行后已不再对应原先的内容。
         self.scroll.glide = None;
         self.relayout();
-        let message = match (self.config.word_wrap == Some(true), self.editor.active()) {
+        let message = match (self.word_wrap_on(), self.editor.active()) {
             // 编辑区被遮住时尚未断行，无从得知结果。
             (true, _) if self.editor_covered() => t!("editor-word-wrap-on"),
             (true, _) if self.combined_active() && self.combined_wrap_refused() => {
@@ -551,7 +551,7 @@ impl App {
             return;
         };
         let revision = doc.revision;
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.run(Command::DeleteToLineEnd);
         // 只读的文档不会改动，剪贴板也不动。
         if self.editor.active().is_some_and(|d| d.revision != revision) {
@@ -862,7 +862,7 @@ impl App {
             self.flash(message);
             return;
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.run(command);
     }
 

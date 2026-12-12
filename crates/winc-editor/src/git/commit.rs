@@ -155,11 +155,7 @@ impl Git {
             command.arg(if staged { "--cached" } else { "HEAD" });
             command.arg("--").args(batch);
             let stdout = self.run(&mut command, STATUS_TIMEOUT, &cancel)?;
-            let text = String::from_utf8_lossy(&stdout);
-            let lines = text
-                .lines()
-                .filter(|l| l.starts_with('+') && !l.starts_with("+++"));
-            added.extend(lines.map(|l| l[1..].to_owned()));
+            added.extend(added_in_diff(&String::from_utf8_lossy(&stdout)).map(str::to_owned));
         }
         Ok(added)
     }
@@ -436,4 +432,22 @@ pub(super) fn commit_parents(commit: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("parent "))
         .map(|oid| oid.trim().to_owned())
         .collect()
+}
+
+/// 返回 `git diff` 输出 `diff` 中新增的行（不含开头的 `+`）。
+///
+/// 只读第一个 `@@` 之后的行：文件头里的 `+++ b/…` 不是新增的内容，而内容以 `++` 开头的新增行
+/// 在差异里同样以 `+++` 开头，不能按前缀区分。
+pub(super) fn added_in_diff(diff: &str) -> impl Iterator<Item = &str> {
+    let mut in_hunk = false;
+    diff.lines().filter_map(move |line| {
+        if line.starts_with("diff ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            return line.strip_prefix('+');
+        }
+        None
+    })
 }

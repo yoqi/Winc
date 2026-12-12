@@ -215,7 +215,7 @@ impl App {
         self.blur_terminal_tab();
         self.rotate_terminal_pane(index, at);
         self.terminal.focus_sent = false;
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.relayout();
         self.request_redraw();
     }
@@ -229,7 +229,7 @@ impl App {
             self.activate_terminal_tab(index);
         }
         self.focus_terminal_pane(at);
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.request_redraw();
     }
 
@@ -246,14 +246,18 @@ impl App {
         self.confirm_terminal_close(pane.id, busy, false);
     }
 
-    /// 点在当前标签里不在前台的终端上：把它换到前台；返回是否换了。
-    pub(in crate::app) fn focus_terminal_pane_at(&mut self, x: f32, y: f32) -> bool {
-        match self.terminal_pane_at(x, y) {
-            Some(at) => {
-                self.focus_terminal_pane(at);
-                true
-            }
-            None => false,
+    /// 点在当前标签里不在前台的终端上时那个终端的位置；按在分隔线上是调整大小，不换。
+    pub(in crate::app) fn terminal_pane_to_focus(&self, x: f32, y: f32) -> Option<usize> {
+        if self.terminal_split_at(x, y).is_some() {
+            return None;
+        }
+        self.terminal_pane_at(x, y)
+    }
+
+    /// 点在当前标签里不在前台的终端上：把它换到前台。
+    pub(in crate::app) fn focus_terminal_pane_at(&mut self, x: f32, y: f32) {
+        if let Some(at) = self.terminal_pane_to_focus(x, y) {
+            self.focus_terminal_pane(at);
         }
     }
 

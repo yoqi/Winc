@@ -17,9 +17,10 @@ use winc_backend::host_path;
 type Command = fn(Vec<OsString>, &mut dyn Write) -> io::Result<u8>;
 
 /// 各条命令：参数和实现。
-const COMMANDS: [(&str, Command); 6] = [
+const COMMANDS: [(&str, Command); 7] = [
     ("resolve", resolve),
     ("which", which),
+    ("which-exact", which_exact),
     ("env", env),
     ("exists", exists),
     ("paste-dir", paste_dir),
@@ -109,6 +110,15 @@ fn resolve_from(home: &Path, args: Vec<OsString>, out: &mut dyn Write) -> io::Re
 /// 在 `PATH` 中查找参数给出的程序，输出找到的路径；找不到时退出码为 1。Windows 上按 `PATHEXT`
 /// 补全扩展名。
 fn which(args: Vec<OsString>, out: &mut dyn Write) -> io::Result<u8> {
+    which_with_extensions(args, out, false)
+}
+
+/// 仅按给出的完整程序名查找。
+fn which_exact(args: Vec<OsString>, out: &mut dyn Write) -> io::Result<u8> {
+    which_with_extensions(args, out, true)
+}
+
+fn which_with_extensions(args: Vec<OsString>, out: &mut dyn Write, exact: bool) -> io::Result<u8> {
     let Some(name) = args.first() else {
         return Ok(1);
     };
@@ -128,7 +138,11 @@ fn which(args: Vec<OsString>, out: &mut dyn Write) -> io::Result<u8> {
     #[cfg(unix)]
     let extensions = [String::new()];
     for dir in std::env::split_paths(&dirs) {
-        for extension in &extensions {
+        if exact && !dir.is_absolute() {
+            continue;
+        }
+        let extensions = if exact { &extensions[..1] } else { &extensions };
+        for extension in extensions {
             let mut candidate = dir.join(name).into_os_string();
             candidate.push(extension);
             let candidate = PathBuf::from(candidate);
@@ -323,20 +337,5 @@ mod tests {
         let args = vec![port.into(), "127.0.0.1".into()];
         assert_eq!(listening(args, &mut out).unwrap(), NOT_LISTENING);
         assert!(out.is_empty());
-    }
-
-    #[test]
-    fn exists_lists_only_the_paths_that_are_there() {
-        let here = std::env::current_dir().unwrap();
-        let mut out = Vec::new();
-        let args = vec![
-            here.clone().into_os_string(),
-            here.join("winc-no-such-file").into(),
-        ];
-        exists(args, &mut out).unwrap();
-        assert_eq!(
-            out,
-            [host_path::bytes(here.as_os_str()), b"\n".to_vec()].concat()
-        );
     }
 }

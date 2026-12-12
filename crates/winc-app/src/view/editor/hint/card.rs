@@ -183,8 +183,6 @@ pub(super) fn draw_diagnostic_card(
     });
     let card_hit = DiagnosticCardHit {
         zone,
-        #[cfg(all(test, unix))]
-        card: rect,
         fix: fix.then_some(fix_rect),
         copy,
         slot,

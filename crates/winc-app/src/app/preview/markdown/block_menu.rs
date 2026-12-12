@@ -48,14 +48,15 @@ pub(crate) enum BlockTarget {
     Callout(Alert),
 }
 
-/// 顶部横排快捷转换网格的完整候选顺序（2 行 × 每行 6 格，共 11 项）。
-pub(crate) const QUICK_TARGETS: [BlockTarget; 11] = [
-    BlockTarget::Paragraph,
+/// 顶部横排快捷转换网格的完整候选顺序（2 行 × 每行 6 格，共 12 项）：第一行是六级标题。
+pub(crate) const QUICK_TARGETS: [BlockTarget; 12] = [
     BlockTarget::Heading(1),
     BlockTarget::Heading(2),
     BlockTarget::Heading(3),
     BlockTarget::Heading(4),
     BlockTarget::Heading(5),
+    BlockTarget::Heading(6),
+    BlockTarget::Paragraph,
     BlockTarget::Ordered,
     BlockTarget::Bullet,
     BlockTarget::Task,
@@ -70,9 +71,9 @@ pub(crate) use convert::ALERTS as CALLOUT_ALERTS;
 ///
 /// 规则如下：
 /// - 表格、分隔线、折叠块、公式块、含图段落、脚注不可转换，两者都隐藏。
-/// - 代码块展示全部 11 个快捷按钮，隐藏「转换为提示块」子菜单。
-/// - 提示块在快捷按钮中隐藏「代码块」与「引用」（展示其余 9 个），并展示「转换为提示块」子菜单。
-/// - 正文、标题、无序/有序/任务列表、引用（以及多项列表中的单项）展示全部 11 个快捷按钮和
+/// - 代码块展示全部 12 个快捷按钮，隐藏「转换为提示块」子菜单。
+/// - 提示块在快捷按钮中隐藏「代码块」与「引用」（展示其余 10 个），并展示「转换为提示块」子菜单。
+/// - 正文、标题、无序/有序/任务列表、引用（以及多项列表中的单项）展示全部 12 个快捷按钮和
 ///   「转换为提示块」子菜单。
 pub(crate) fn turn_options(current: Option<BlockTarget>) -> (Vec<BlockTarget>, bool) {
     let Some(current) = current else {

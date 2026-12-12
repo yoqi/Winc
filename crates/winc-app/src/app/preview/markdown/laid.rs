@@ -401,8 +401,18 @@ pub(crate) fn old_caret(
     if clicked == Some(source) && !app.scroll.keyed {
         return None;
     }
-    old.caret_point(source)
-        .map(|(_, y, _)| (source, y - old.pad))
+    // 只有显示着且在屏幕内的光标才作为基准：光标不显示（尚未开始编辑，可能停在上次的位置）或
+    // 在屏幕外时，以它为基准会使上方图片加载后增加的高度推动视口，停在文首阅读时尤其明显。
+    if !app.live_caret_shown() {
+        return None;
+    }
+    let (_, y, h) = old.caret_point(source)?;
+    let md = &app.preview.markdown;
+    let top = md.scroll();
+    if y + h < top || y > top + md.area.h {
+        return None;
+    }
+    Some((source, y - old.pad))
 }
 
 /// 重排后光标所在的那一行在屏幕上不动：光标换了叶子块时，上面的块从原文换回排版（或反过来），
@@ -1397,6 +1407,8 @@ pub(crate) const RUN: &str = "\u{1}run";
 
 /// 勾选框链接的地址前缀，其后为 `[ ]` 在原文中的位置（字节偏移）；点击时切换勾选状态。
 pub(crate) const TASK: &str = "\u{1}task:";
+/// 代码块语言按钮链接的地址前缀，其后为代码块在原文中的位置（字节偏移）；点击时弹出语言菜单。
+pub(crate) const CODE_LANGUAGE: &str = "\u{1}code-language:";
 /// 标题折叠箭头的地址前缀，其后为标题的键（`Section::key`）；点击时收起或展开这一节。
 pub(crate) const FOLD: &str = "\u{1}fold:";
 /// 表格工具栏按钮链接的地址前缀，其后为操作名（见 [`table_tools`]）。

@@ -10,7 +10,8 @@ impl App {
                 self.config.files_trim_trailing_whitespace == Some(true)
             }
             Setting::InsertFinalNewline => self.config.files_insert_final_newline == Some(true),
-            Setting::FormatOnSave => self.config.format_on_save == Some(true),
+            Setting::FormatOnSave => (self.config.format_on_save)
+                .unwrap_or_else(|| !self.plugin_format_on_save_languages().is_empty()),
             Setting::FixOnSave => self.config.fix_on_save == Some(true),
             Setting::LspAutoStart => self.config.lsp_auto_start == Some(true),
             Setting::LspInlayHints => self.lsp_inlays_enabled(),
@@ -43,6 +44,8 @@ impl App {
             Setting::CursorBlinking => self.config.cursor_blinking != Some(false),
             Setting::EditorLigatures => self.config.editor_font_ligatures == Some(true),
             Setting::ItalicComments => self.italic_comments(),
+            Setting::WheelZoom => self.config.wheel_zoom != Some(false),
+            Setting::HttpResponseBeside => self.config.http_split_response == Some(true),
             Setting::Outline => self.config.outline != Some(false),
             Setting::LineNumbers => self.line_numbers_shown(),
             Setting::DiffInline => self.config.diff_inline == Some(true),
@@ -57,6 +60,8 @@ impl App {
             Setting::SmoothScrolling => self.smooth_scrolling(),
             Setting::CompactFolders => self.config.compact_folders != Some(false),
             Setting::TreeDetails => self.tree_details(),
+            Setting::TreeStickyScroll => self.config.tree_sticky_scroll != Some(false),
+            Setting::TreeIndentGuides => self.config.tree_show_indent_guides != Some(false),
             Setting::ExpandLongNames => !self.long_names_in_tooltip(),
             Setting::AutoReveal => self.auto_reveal(),
             Setting::PreviewOnClick => self.config.preview_on_click == Some(true),
@@ -64,6 +69,7 @@ impl App {
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers != Some(false),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks == Some(true),
+            Setting::MarkdownFrontVertical => self.config.markdown_front_vertical == Some(true),
             Setting::MarkdownOutline => self.config.markdown_outline != Some(false),
             Setting::MarkdownNumberHeadings => self.config.markdown_number_headings == Some(true),
             Setting::MarkdownDrag => self.config.markdown_drag == Some(true),
@@ -97,6 +103,14 @@ impl App {
             Setting::TerminalModule => self.terminal_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
             Setting::LspModule => self.lsp_enabled(),
+            Setting::PluginsModule => self.plugins_enabled(),
+            Setting::PluginCheckUpdates => self.config.plugins_check_updates != Some(false),
+            Setting::Plugin(index) | Setting::PluginHeader(index) => self.plugin_on(index),
+            Setting::PluginValue(..) => {
+                self.plugin_value(setting)
+                    .and_then(winc_config::Json::as_bool)
+                    == Some(true)
+            }
             Setting::RemoteRememberPasswords => self.config.remote_remember_passwords == Some(true),
             Setting::RemoteGitIdentity => self.config.remote_git_identity == Some(true),
             Setting::ExplorerMenu => self.settings.integration.menu,
@@ -187,6 +201,8 @@ impl App {
             Setting::CursorBlinking => self.config.cursor_blinking = Some(on),
             Setting::EditorLigatures => self.config.editor_font_ligatures = Some(on),
             Setting::ItalicComments => self.config.editor_italic_comments = Some(on),
+            Setting::WheelZoom => self.config.wheel_zoom = Some(on),
+            Setting::HttpResponseBeside => self.config.http_split_response = Some(on),
             Setting::Outline => self.config.outline = Some(on),
             Setting::LineNumbers => self.config.line_numbers = Some(on),
             Setting::DiffInline => self.config.diff_inline = Some(on),
@@ -201,12 +217,15 @@ impl App {
             Setting::SmoothScrolling => self.config.smooth_scrolling = Some(on),
             Setting::CompactFolders => self.config.compact_folders = Some(on),
             Setting::TreeDetails => self.config.tree_show_details = Some(on),
+            Setting::TreeStickyScroll => self.config.tree_sticky_scroll = Some(on),
+            Setting::TreeIndentGuides => self.config.tree_show_indent_guides = Some(on),
             Setting::AutoReveal => self.config.tree_auto_reveal = Some(on),
             Setting::PreviewOnClick => self.config.preview_on_click = Some(on),
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers = Some(on),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks = Some(on),
+            Setting::MarkdownFrontVertical => self.config.markdown_front_vertical = Some(on),
             Setting::MarkdownOutline => self.config.markdown_outline = Some(on),
             Setting::MarkdownNumberHeadings => self.config.markdown_number_headings = Some(on),
             Setting::MarkdownDrag => {
@@ -249,6 +268,14 @@ impl App {
             Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
             Setting::LspModule => self.config.lsp_enabled = Some(on),
+            Setting::PluginsModule => self.config.plugins_enabled = Some(on),
+            Setting::PluginCheckUpdates => self.config.plugins_check_updates = Some(on),
+            Setting::Plugin(index) | Setting::PluginHeader(index) => {
+                return self.set_plugin(index, on);
+            }
+            Setting::PluginValue(..) => {
+                return self.set_plugin_value(setting, winc_config::Json::Bool(on));
+            }
             Setting::RemoteGitIdentity => self.config.remote_git_identity = Some(on),
             Setting::RemoteRememberPasswords => {
                 self.config.remote_remember_passwords = Some(on);
@@ -305,11 +332,12 @@ impl App {
         // 关掉大纲时焦点在大纲上的，交给文件树（大纲在辅助栏中时交给编辑区）。
         if setting == Setting::Outline && !on && self.focus == Focus::Outline {
             let docked = self.config.outline_position.unwrap_or_default();
-            self.focus = if docked == winc_config::OutlinePosition::Sidebar {
+            let focus = if docked == winc_config::OutlinePosition::Sidebar {
                 Focus::Tree
             } else {
                 Focus::Editor
             };
+            self.set_focus(focus);
         }
         if setting == Setting::DiffInline {
             self.apply_diff_layout();
@@ -354,6 +382,12 @@ impl App {
                 true => self.prepare_remote_servers(false),
                 false => self.stop_remote(),
             }
+        }
+        if matches!(
+            setting,
+            Setting::PluginsModule | Setting::PluginCheckUpdates
+        ) {
+            self.plugins_config_changed();
         }
         if setting == Setting::LspModule {
             self.lsp_module_changed();

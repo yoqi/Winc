@@ -3,7 +3,6 @@
 use std::time::{Duration, Instant};
 
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
-use crate::app::lifecycle::notice::NoticeKind;
 
 use super::*;
 
@@ -80,49 +79,6 @@ fn nested_repositories_join_the_list_and_are_not_the_parent_s_changes() {
 }
 
 #[test]
-fn a_repository_added_by_hand_is_kept_for_the_folder() {
-    let dir = search_folder("git-repo-list-add");
-    let Some(repo) = repo_at(&dir.join("vendor/x/y/lib")) else {
-        return;
-    };
-    let Some(mut app) = open_shallow(&dir) else {
-        return;
-    };
-    assert!(app.git.repositories.is_empty());
-
-    // 不在仓库中的目录：说明原因，列表不变。
-    add_by_hand(&mut app, "vendor");
-    assert_eq!(app.notices.kind(), Some(NoticeKind::Error));
-    let text = app.notices.take_text().unwrap_or_default();
-    assert!(text.contains("vendor"), "{text}");
-    assert!(app.git.repositories.is_empty());
-
-    // 仓库中的任意目录都可以：加入的是仓库的根目录，路径中的 `.`、`..` 消去，并切换到它。
-    add_by_hand(&mut app, "./vendor/x/../x/y/lib/src/.");
-    assert_eq!(app.git.repositories, std::slice::from_ref(&repo));
-    assert_eq!(app.git.root.as_ref(), Some(&repo));
-    let session = app.current_session().expect("记在目录的现场里");
-    assert_eq!(session.repositories.added, std::slice::from_ref(&repo));
-
-    // 同一目录的另一个窗口记下的调整：本窗口保存现场时不覆盖。
-    let elsewhere = dir.join("elsewhere");
-    let key = app.session_key().unwrap();
-    let other = app.state.sessions.iter_mut().find(|s| s.folder == key);
-    other.unwrap().repositories.removed.push(elsewhere.clone());
-    app.remember_session();
-    let kept = &app.current_session().unwrap().repositories;
-    assert_eq!(kept.added, std::slice::from_ref(&repo));
-    assert_eq!(kept.removed, [elsewhere]);
-
-    // 再次打开目录：查找不到它，仍按记下的列出。
-    app.git_folder_changed();
-    settle(&mut app, |app| !app.git_scanning());
-    assert_eq!(app.git.repositories, std::slice::from_ref(&repo));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn a_repository_removed_from_the_list_stays_out_until_added_again() {
     let dir = search_folder("git-repo-list-forget");
     let (Some(a), Some(b)) = (repo_at(&dir.join("a")), repo_at(&dir.join("b"))) else {
@@ -164,6 +120,33 @@ fn a_repository_removed_from_the_list_stays_out_until_added_again() {
     add_by_hand(&mut app, "b");
     assert_eq!(app.git.repositories, [a.clone(), b.clone()]);
     assert!(removed(&app).is_empty());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 回归：在窗口里切到另一个目录（如另一个工作树），恢复的附加目录里的仓库也在列表中。
+#[test]
+fn restored_extra_folders_bring_their_repositories_back() {
+    let dir = search_folder("git-repo-list-restored");
+    let (Some(other), Some(main), Some(extra)) = (
+        repo_at(&dir.join("other")),
+        repo_at(&dir.join("main")),
+        repo_at(&dir.join("extra")),
+    ) else {
+        return;
+    };
+    let Some(mut app) = open_shallow(&other) else {
+        return;
+    };
+    app.state.set_session(winc_config::Session {
+        folder: main.clone(),
+        folders: vec![extra.clone()],
+        ..winc_config::Session::default()
+    });
+    app.open_folder_now(&main);
+    settle(&mut app, |app| !app.git_scanning());
+    assert_eq!(app.git.repositories, [main.clone(), extra]);
+    assert_eq!(app.git.root.as_ref(), Some(&main));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

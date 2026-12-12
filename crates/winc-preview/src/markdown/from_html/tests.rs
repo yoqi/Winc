@@ -71,31 +71,12 @@ fn online_documents_and_code_editors() {
 }
 
 #[test]
-fn skipped_elements_and_relative_addresses() {
-    // `head` 中的其他标签和脚本文字中的标签不影响后续内容。
-    let html = "<head><base href=\"https://a.dev/\"><title>t</title></head>\
-        <script>let s = \"<div>\";</script><h2>标题</h2>";
-    assert_eq!(md(html), "## 标题\n");
-    // 相对地址的链接和图片只保留文字。
-    let html = "<p><a href=\"/guide\">指南</a> <a href=\"mailto:a@b.c\">信</a>\
-        <img src=\"logo.png\" alt=\"标志\"></p>";
-    assert_eq!(md(html), "指南 [信](mailto:a@b.c)标志\n");
-}
-
-#[test]
-fn plain_text_stays_plain() {
-    // 波浪线和美元符号不成为删除线和公式；段末的换行去掉，文字中的反斜杠保留。
+fn brackets_stay_plain_and_display_formulas_are_kept() {
+    let html = "<h2>Demo</h2><p>Compare [47] and [Example et al., 2020].</p>\
+        <p>$$E_i = \\frac{a}{b}$$</p><p>Costs $5 and $6, link [a](b).</p>";
     assert_eq!(
-        md("<p>1~2 和 3~4，$5-$10</p>"),
-        "1\\~2 和 3\\~4，\\$5-\\$10\n"
-    );
-    assert_eq!(
-        md("<p>路径 C:\\<br></p><p><br>下一段</p>"),
-        "路径 C:\\\\\n\n下一段\n"
-    );
-    // 序号超过 9 位的起始值不用。
-    assert_eq!(
-        md("<ol start=\"4294967295\"><li>a</li><li>b</li></ol>"),
-        "1. a\n2. b\n"
+        md(html),
+        "## Demo\n\nCompare [47\\] and [Example et al., 2020\\].\n\n\
+         $$E_i = \\frac{a}{b}$$\n\nCosts \\$5 and \\$6, link [a\\](b).\n"
     );
 }

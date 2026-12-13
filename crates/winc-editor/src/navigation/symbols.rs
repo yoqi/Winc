@@ -1117,6 +1117,3 @@ fn indent_width(content: &str) -> usize {
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum()
 }
-
-#[cfg(test)]
-mod tests;

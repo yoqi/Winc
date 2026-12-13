@@ -229,6 +229,7 @@ impl App {
                 | Target::TerminalDivider(_)
                 | Target::GitPanel(crate::app::git::panel::PanelHit::Divider)
                 | Target::OutlineDivider
+                | Target::CommitDrawerDivider(_)
                 | Target::SplitDivider
                 | Target::PaneDivider(_)
                 | Target::TerminalSplit(_)
@@ -237,6 +238,7 @@ impl App {
                 | Target::Log(crate::app::git::log::LogTarget::Divider)
                 | Target::Log(crate::app::git::log::LogTarget::BranchesEdge)
                 | Target::Log(crate::app::git::log::LogTarget::AuthorEdge)
+                | Target::Log(crate::app::git::log::LogTarget::RefsEdge)
                 | Target::Diff(crate::app::DiffTarget::FilesEdge | crate::app::DiffTarget::Split)
         )
     }
@@ -270,7 +272,7 @@ impl App {
             Target::WindowControl(control) => Hover::WindowControl(control),
             Target::ResizeEdge(direction) => Hover::ResizeEdge(direction),
             Target::Notice(id) => Hover::Notice(id),
-            Target::NoticeButton(id) => Hover::NoticeButton(id),
+            Target::NoticeButton(id, secondary) => Hover::NoticeButton(id, secondary),
             Target::NoticeClose(id) => Hover::NoticeClose(id),
             Target::Change(target) => Hover::Change(target),
             Target::Merge(target) => Hover::Merge(target),
@@ -309,8 +311,9 @@ impl App {
             Target::Suggest(row) => Hover::Suggest(row),
             Target::SelectionTool(tool) => Hover::SelectionTool(tool),
             Target::MarkdownToc(target) => Hover::MarkdownToc(target),
+            Target::MarkdownText(Some(MarkdownTip::Link(link))) => Hover::MarkdownLinkText(link),
+            Target::MarkdownText(Some(MarkdownTip::Image(image))) => Hover::MarkdownImage(image),
             Target::EditorOutline(target) => Hover::EditorOutline(target),
-            Target::MarkdownText(Some(link)) => Hover::MarkdownLinkText(link),
             Target::ImageHandle => Hover::ImageHandle,
             Target::MarkdownHandle(_) => Hover::None,
             Target::MarkdownInsert(element, side) => Hover::MarkdownInsert(element, side),
@@ -364,6 +367,7 @@ impl App {
             Target::TerminalDivider(dock) => Hover::TerminalDivider(dock),
             Target::GitPanel(hit) => Hover::GitPanel(hit),
             Target::OutlineDivider => Hover::OutlineDivider,
+            Target::CommitDrawerDivider(drawer) => Hover::CommitDrawerDivider(drawer),
             Target::SplitDivider => Hover::SplitDivider,
             Target::PaneDivider(index) => Hover::PaneDivider(index),
             Target::TerminalSplit(index) => Hover::TerminalSplit(index),
@@ -468,7 +472,13 @@ impl App {
         if let Some(hit) = self.hits.notices.iter().find(|hit| hit.card.contains(x, y)) {
             let at = |rect: Option<cpui_render::Rect>| rect.is_some_and(|rect| rect.contains(x, y));
             if at(hit.button) {
-                return Target::NoticeButton(hit.id);
+                return Target::NoticeButton(hit.id, crate::app::NoticeButton::Primary);
+            }
+            if at(hit.secondary) {
+                return Target::NoticeButton(hit.id, crate::app::NoticeButton::Secondary);
+            }
+            if at(hit.fix) {
+                return Target::NoticeButton(hit.id, crate::app::NoticeButton::MoveOptions);
             }
             if at(hit.close) {
                 return Target::NoticeClose(hit.id);
@@ -562,6 +572,10 @@ impl App {
         if self.outline_divider().contains(x, y) {
             return Target::OutlineDivider;
         }
+        // 提交视图中工作树与储藏区域的上沿分隔线，先于标题行和相邻列表判定。
+        if let Some(drawer) = self.commit_drawer_divider_at(x, y) {
+            return Target::CommitDrawerDivider(drawer);
+        }
         if let Some(hover) = self.panel_hover_at(x, y) {
             return Target::Panel(hover);
         }
@@ -631,6 +645,9 @@ impl App {
             return Target::TerminalHeader(crate::app::terminal::HeaderHit::Tab(
                 self.terminal.active,
             ));
+        }
+        if self.field_at(x, y) == Some(Focus::TabRename) {
+            return Target::Prompt;
         }
         if let Some((index, on_close)) = self.tab_at(x, y) {
             return Target::Tab(index, on_close);
@@ -839,7 +856,11 @@ impl App {
         // 在预览上按下时选择文字并获得焦点，以便用键盘滚动和复制。可编辑的预览中停在链接上时
         // 记下是哪个链接，用来提示地址。
         if self.preview.markdown.area.contains(x, y) {
-            return Target::MarkdownText(self.markdown_link_at(x, y));
+            let tip = self
+                .markdown_link_at(x, y)
+                .map(MarkdownTip::Link)
+                .or_else(|| self.markdown_image_title_at(x, y).map(MarkdownTip::Image));
+            return Target::MarkdownText(tip);
         }
         if self.picture_at(x, y) {
             return Target::Picture;
@@ -1126,7 +1147,7 @@ impl App {
             self.target_at(x, y),
             Target::Blocked
                 | Target::Notice(_)
-                | Target::NoticeButton(_)
+                | Target::NoticeButton(..)
                 | Target::NoticeClose(_)
                 | Target::Change(_)
                 | Target::Merge(_)
@@ -1157,7 +1178,7 @@ pub(super) enum Target {
     /// 提示条上没有按钮的部位，参数是提示的编号；点击时不做任何操作，悬停时推迟提示到期。
     Notice(u64),
     /// 提示条上的按钮，参数是提示的编号。
-    NoticeButton(u64),
+    NoticeButton(u64, crate::app::NoticeButton),
     /// 提示条上的关闭按钮，参数是提示的编号。
     NoticeClose(u64),
     Change(crate::app::ChangeTarget),
@@ -1204,11 +1225,10 @@ pub(super) enum Target {
     /// 格式工具栏中的按钮。
     SelectionTool(crate::app::preview::markdown::toolbar::Tool),
     MarkdownToc(crate::app::preview::markdown::TocTarget),
+    /// Markdown 预览中可以选择文字的区域；参数为鼠标下的链接或带标题的图片。
+    MarkdownText(Option<MarkdownTip>),
     /// 编辑区右上角的大纲指示条或悬浮卡片。
     EditorOutline(crate::app::EditorOutlineTarget),
-    /// Markdown 预览中可以选择文字的区域；参数为鼠标下的链接（可编辑的预览中单击链接放置
-    /// 光标，不打开它）。
-    MarkdownText(Option<usize>),
     /// Markdown 预览中可拖动单元的把手。
     MarkdownHandle(crate::app::preview::markdown::drag::Element),
     /// Markdown 预览中拖动把手上方或下方的插入块按钮。
@@ -1280,6 +1300,8 @@ pub(super) enum Target {
     GitPanel(crate::app::git::panel::PanelHit),
     /// 文件视图中大纲标题行的上沿。
     OutlineDivider,
+    /// 提交视图中工作树或储藏区域的上沿分隔线。
+    CommitDrawerDivider(crate::app::git::commit::CommitDrawer),
     /// 分栏预览中间的分隔线。
     SplitDivider,
     /// 编辑区窗格之间的第几道分隔线。
@@ -1301,4 +1323,13 @@ pub(super) enum Target {
     /// 终端中命令块的色带与吸顶的命令行。
     TerminalBlock(crate::app::terminal::BlockHit),
     None,
+}
+
+/// Markdown 预览正文区域悬停时附带的提示目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::input::mouse) enum MarkdownTip {
+    /// 可编辑的预览中鼠标下的链接（单击放置光标，`⌘`/`Ctrl` 单击才打开）。
+    Link(usize),
+    /// 带有 `title` 属性的图片。
+    Image(usize),
 }

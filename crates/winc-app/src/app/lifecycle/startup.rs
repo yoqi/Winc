@@ -45,7 +45,7 @@ impl App {
         };
         let font_system = fonts;
         let fonts = ViewFonts::of(&config);
-        let metrics = crate::app::lifecycle::TextMetrics::of(&font_system, &fonts);
+        let metrics = crate::app::lifecycle::TextMetrics::of(&font_system, &fonts, 1.0);
         let panel_visible = editor.workspace.is_some();
         // 主题以配置为准；配置中没有时参考环境变量 `WINC_THEME`（见 `forced_theme`）。
         let theme_choice = config.theme.unwrap_or(ThemeChoice::Auto);
@@ -59,6 +59,7 @@ impl App {
             run: terminal::run::RunConfigs::default(),
             remote_projects: Default::default(),
             store: crate::app::settings::Store {
+                problems: Vec::new(),
                 saved_config: config.clone(),
                 config_path: None,
                 state_path: None,
@@ -188,6 +189,8 @@ impl App {
                 context_menu: None,
                 menu_button: None,
                 tooltip: Default::default(),
+                color_picker: None,
+                swatch_hits: Default::default(),
             },
             text_content_w: 0.0,
             preview_tab: None,

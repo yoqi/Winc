@@ -164,20 +164,26 @@ pub(super) fn run(
             match id {
                 0 => {
                     let result = match error {
-                        Some(error) => Err(error.message),
-                        None => result
-                            .and_then(protocol::capabilities)
-                            .ok_or_else(|| "Invalid language server capabilities".to_owned()),
+                        Some(error) => Err((Failure::Rejected, error.message)),
+                        None => result.and_then(protocol::capabilities).ok_or_else(|| {
+                            (
+                                Failure::Capabilities,
+                                "Invalid language server capabilities".to_owned(),
+                            )
+                        }),
                     };
                     let _ = send.send(Input::Initialized(result));
                 }
                 1 => {
                     let result = if let Some(error) = error {
-                        Err(error.message)
+                        Err((Failure::Rejected, error.message))
                     } else if result.is_some_and(Value::is_null) {
                         Ok(())
                     } else {
-                        Err("Invalid language server shutdown response".to_owned())
+                        Err((
+                            Failure::Protocol,
+                            "Invalid language server shutdown response".to_owned(),
+                        ))
                     };
                     let _ = send.send(Input::ShutdownReply(result));
                 }
@@ -232,7 +238,7 @@ fn decode(value: Value<'_>, kind: ResponseKind, resolve: bool) -> Option<Respons
         ResponseKind::Hover if value.is_null() => Response::Hover(None),
         ResponseKind::Hover => Response::Hover(Some(protocol::hover(value)?)),
         ResponseKind::Definition => Response::Definition(protocol::locations(value)?),
-        ResponseKind::Implementation => Response::Implementation(protocol::locations(value)?),
+        ResponseKind::Navigation => Response::Navigation(protocol::locations(value)?),
         ResponseKind::References => Response::References(protocol::locations(value)?),
         ResponseKind::Completion if value.is_null() => Response::Completion(None),
         ResponseKind::Completion if resolve => {

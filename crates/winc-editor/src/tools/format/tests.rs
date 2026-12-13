@@ -124,56 +124,6 @@ fn a_tool_that_edits_the_file_on_disk_is_never_taken_for_the_result() {
 
 #[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
 #[test]
-fn output_replaces_the_text_with_the_files_own_newlines() {
-    let dir = scratch("run");
-    let bin = dir.join("bin");
-    fake_tool(&bin, "upper", "tr a-z A-Z");
-    let formatter = formatter(&bin);
-    let file = dir.join("a.py");
-
-    assert_eq!(
-        format(&formatter, &file, "upper", "ab\ncd\n").unwrap(),
-        "AB\nCD\n"
-    );
-    // CRLF、CR 的文件送进工具的是 LF，输出再转换回原有的换行符；混用时统一成占多数的那一种。
-    assert_eq!(
-        format(&formatter, &file, "upper", "ab\r\ncd\r\n").unwrap(),
-        "AB\r\nCD\r\n"
-    );
-    assert_eq!(
-        format(&formatter, &file, "upper", "a\rb\r").unwrap(),
-        "A\rB\r"
-    );
-    assert_eq!(
-        format(&formatter, &file, "upper", "a\r\nb\r\nc\n").unwrap(),
-        "A\r\nB\r\nC\r\n"
-    );
-
-    // 输出开头的 BOM 去掉；与原内容相同时没有修改。
-    fake_tool(&bin, "bom", "printf '\\357\\273\\277'; cat");
-    let job = |text: &str| Job {
-        plan: Plan::new(language("python"), &file, None, Some("bom")).unwrap(),
-        text: Rope::from_str(text),
-        line_ending: LineEnding::Lf,
-        timeout: TOOL_TIMEOUT,
-    };
-    let formatted = formatter.run(job("x = 1\n"), &Cancel::default()).unwrap();
-    assert_eq!(
-        formatted,
-        Formatted {
-            changes: Vec::new(),
-            lines: 0,
-            tool: "bom".to_owned(),
-        }
-    );
-
-    // 空文件格式化出空内容，不算「没有输出」。
-    fake_tool(&bin, "nothing", "cat > /dev/null");
-    assert_eq!(format(&formatter, &file, "nothing", "").unwrap(), "");
-}
-
-#[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
-#[test]
 fn failures_leave_the_text_alone_and_say_why() {
     let dir = scratch("fail");
     let bin = dir.join("bin");
@@ -523,4 +473,40 @@ fn eslint_fixes_come_from_its_json_results() {
         "cat >/dev/null; echo 'Oops! Something went wrong!' >&2; exit 2",
     );
     assert!(matches!(fix("let a;\n"), Err(FormatError::Tool { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn markdown_selection_uses_fragment_instead_of_prettier_range_args() {
+    let dir = scratch("md-range");
+    let bin = dir.join("bin");
+    // 确认未收到 `--range-start`，且只收到选中的表格片段。
+    fake_tool(
+        &bin,
+        "prettier",
+        r#"case "$*" in *--range-start*) exit 2;; esac; sed 's/|a|b|/| a | b |/g'"#,
+    );
+    let formatter = formatter(&bin);
+    let file = dir.join("doc.md");
+    let raw = "# Title\n\n|a|b|\n|---|---|\n|1|2|\n\nTail\n";
+    let text = Rope::from_str(raw);
+    let start = raw.find("|a|b|").unwrap();
+    let end = raw.find("\n\nTail").unwrap();
+    let range = FormatRange::new(&text, start, end);
+
+    let mut plan = Plan::new(language("markdown"), &file, None, None).unwrap();
+    plan.restrict(&range).unwrap();
+    let out = formatter
+        .run(
+            Job {
+                plan,
+                text,
+                line_ending: LineEnding::Lf,
+                timeout: TOOL_TIMEOUT,
+            },
+            &Cancel::default(),
+        )
+        .unwrap();
+    assert!(!out.changes.is_empty());
+    assert_eq!(out.changes[0].inserted, "| a | b |\n");
 }

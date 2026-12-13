@@ -56,8 +56,6 @@ pub use community::CommunityOutcome;
 #[cfg(test)]
 pub(crate) use community::github::{authorization, scrub};
 #[cfg(test)]
-pub(crate) use community::overview::{OverviewSlot, overview_text, parse_tree, raw_url, tree_url};
-#[cfg(test)]
 pub(crate) use community::readme::{MAX_README_BYTES, parse_readme, readme_url};
 #[cfg(test)]
 pub(crate) use community::token::{Token, resolve};
@@ -75,8 +73,6 @@ pub use docs::PluginDocEvent;
 pub(crate) use docs::{MAX_DOC_BYTES, MAX_OVERVIEW_BYTES};
 pub(crate) use docs::{confined_file, confined_path, read_doc_image};
 pub(crate) use editor_defaults::rulers;
-#[cfg(test)]
-pub(crate) use git::PluginGitUpdate;
 pub(crate) use git::{PluginGitForm, PluginGitOutcome};
 pub(in crate::app) use inputs::ResolvedInput;
 pub(crate) use install::{TEMP_PREFIX, cleanup_stale_temps};
@@ -85,8 +81,6 @@ pub(crate) use reads::ReadDirs;
 #[cfg(test)]
 pub(in crate::app) use shortcuts::PluginKey;
 pub(in crate::app) use snippets::SnippetEntry;
-#[cfg(test)]
-pub(crate) use sources::plugin_folders;
 
 pub use install::{InstallPlugin, PluginOperation};
 pub(in crate::app) use interface::OwnedPluginTarget;
@@ -439,6 +433,7 @@ impl Plugins {
 /// 后台读取项目的插件设置所得的结果。
 #[derive(Debug)]
 pub struct ProjectPlugins {
+    problems: Vec<winc_config::ConfigProblem>,
     root: PathBuf,
     requested: Instant,
     active: BTreeMap<String, bool>,
@@ -625,6 +620,7 @@ impl App {
             .is_none_or(|project| project.root != root)
         {
             plugins.project = Some(ProjectPlugins {
+                problems: Vec::new(),
                 root: root.clone(),
                 requested,
                 active: BTreeMap::new(),
@@ -639,10 +635,8 @@ impl App {
         }
         let load = move || {
             let (active, problems) = Config::load_project_plugins(&root);
-            for problem in problems {
-                eprintln!("winc: .winc/config.json：{problem}");
-            }
             ProjectPlugins {
+                problems,
                 root,
                 requested,
                 active,
@@ -658,14 +652,17 @@ impl App {
         }
     }
 
-    pub(super) fn project_plugins_loaded(&mut self, project: ProjectPlugins) {
+    pub(super) fn project_plugins_loaded(&mut self, mut project: ProjectPlugins) {
         if let Some(plugins) = &mut self.plugins
             && plugins
                 .project
                 .as_ref()
                 .is_some_and(|old| old.root == project.root && old.requested == project.requested)
         {
+            let problems = std::mem::take(&mut project.problems);
+            let root = project.root.clone();
             plugins.project = Some(project);
+            self.project_problems(&root, &problems);
             self.refresh_plugins();
         }
     }
@@ -803,12 +800,6 @@ impl App {
 
     fn plugin_at(&self, index: usize) -> Option<&InstalledPlugin> {
         self.plugins.as_ref()?.catalog.as_ref()?.plugins.get(index)
-    }
-
-    /// 返回插件目录中第 `index` 个插件所在的目录。
-    #[cfg(test)]
-    pub(crate) fn plugin_folder_at(&self, index: usize) -> Option<&Path> {
-        Some(self.plugin_at(index)?.folder.as_path())
     }
 
     pub(super) fn plugin_on(&self, index: usize) -> bool {

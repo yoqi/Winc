@@ -244,6 +244,12 @@ impl LineChanges {
     pub(super) fn forget(&mut self) {
         self.bases.clear();
         self.pending.clear();
+        self.recompute_marks();
+    }
+
+    /// 保留已读基准，作废缓存的改动标记和卡片（差异计算选项变化时）。
+    pub(in crate::app) fn recompute_marks(&mut self) {
+        self.pending.clear();
         self.marks.clear();
         self.computing.clear();
         self.popup = None;
@@ -284,13 +290,6 @@ impl LineChanges {
     /// 返回基准对应的 `HEAD` 提交号的前 7 位；不在仓库中或尚无提交时返回 `None`。
     pub(crate) fn short_head(&self) -> Option<&str> {
         self.oid.as_deref().map(|oid| &oid[..oid.len().min(7)])
-    }
-
-    /// 测试用：返回文件 `path` 在 `HEAD` 中的内容（基准）；尚未读取或不显示标记时返回 `None`。
-    /// Git 的界面测试只在 Unix 上运行。
-    #[cfg(all(test, unix))]
-    pub(crate) fn base(&self, path: &std::path::Path) -> Option<&str> {
-        self.bases.get(path)?.as_deref()
     }
 
     /// 返回文档 `doc` 已计算的改动所依据的基准内容；没有改动或基准已作废时返回 `None`。
@@ -338,13 +337,11 @@ impl App {
         else {
             return BaseState::None;
         };
-        if let Some(root) = self.git.root.as_deref()
-            && path.starts_with(root)
-        {
+        if let Some((root, resolved)) = self.repo_of(&path) {
             match self.git.changes.bases.get(&path) {
                 None => {
                     if self.git.changes.pending.insert(path.clone()) {
-                        self.fetch_base(path, doc.encoding);
+                        self.fetch_base(root, path, resolved, doc.encoding);
                     }
                     return BaseState::Pending;
                 }
@@ -405,8 +402,9 @@ impl App {
         };
         self.git.changes.computing.insert(id, revision);
         let sender = self.git.changes.computed.0.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::GitBase, move || {
-            let hunks = compare(&base, &rope);
+            let hunks = compare(&base, &rope, indent_heuristic);
             let _ = sender.send(Computed {
                 id,
                 revision,
@@ -503,7 +501,7 @@ impl App {
         let Some(rope) = doc.text().rope().filter(|_| doc.holds_file_text()) else {
             return;
         };
-        let hunks = compare(&base, rope);
+        let hunks = compare(&base, rope, self.editor.diff_indent_heuristic);
         let marks = Marks {
             revision,
             epoch,
@@ -513,16 +511,19 @@ impl App {
         self.git.changes.marks.insert(id, marks);
     }
 
-    fn fetch_base(&mut self, path: PathBuf, encoding: winc_editor::Encoding) {
-        let Some(root) = self.git.root.clone() else {
-            return;
-        };
+    fn fetch_base(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        resolved: PathBuf,
+        encoding: winc_editor::Encoding,
+    ) {
         let sender = self.git.changes.results.0.clone();
         let epoch = self.git.changes.epoch;
         self.spawn_git(UserEvent::GitBase, move |tool| {
             let text = tool
                 .ok()
-                .and_then(|git| git.head_content(&root, &path, &Cancel::default()).ok())
+                .and_then(|git| git.head_content(&root, &resolved, &Cancel::default()).ok())
                 .flatten()
                 .filter(|bytes| bytes.len() as u64 <= LARGE_FILE && !looks_binary(bytes))
                 .map(|bytes| Arc::from(decode_known(&bytes, encoding)));
@@ -939,8 +940,8 @@ fn current_lines(doc: &winc_editor::Document, hunk: &LineHunk) -> String {
         .unwrap_or_default()
 }
 
-fn compare(base: &str, rope: &Rope) -> Vec<LineHunk> {
-    diff::line_hunks(base, &rope.to_string())
+fn compare(base: &str, rope: &Rope, indent_heuristic: bool) -> Vec<LineHunk> {
+    diff::line_hunks_with(base, &rope.to_string(), indent_heuristic)
 }
 
 /// 将 `doc` 的第 `lines` 行（含换行符）替换为 `inserted`，作为一步可撤销的编辑；光标不变。

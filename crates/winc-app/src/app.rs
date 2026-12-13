@@ -51,10 +51,10 @@ pub(crate) use editor::sticky::{place_sticky_rows, sticky_limit};
 pub(crate) use git::branch::picker::{GitAnchor, PickerPart};
 pub(crate) use git::changes::{ChangeTarget, MARK_W, mark_x, ruler_rows};
 pub(crate) use git::commit::{
-    ActionStrip, COMMIT_ROW, CardState, CommitGroup, CommitLabels, CommitName, CommitOverflow,
-    CommitParts, CommitRow, CommitRows, CommitScope, CommitSort, CommitTarget, DRAWER_TOP,
-    HistoryLine, HistoryTarget, MESSAGE_LINE, MESSAGE_PAD, OtherGroup, OtherRow, PeekView,
-    StashLine, SyncState, WorktreeLine,
+    ActionStrip, COMMIT_ROW, CardState, CommitDrawer, CommitGroup, CommitLabels, CommitName,
+    CommitOverflow, CommitParts, CommitRow, CommitRows, CommitScope, CommitSort, CommitTarget,
+    DRAWER_TOP, HistoryLine, HistoryTarget, MESSAGE_LINE, MESSAGE_PAD, OtherGroup, OtherRow,
+    PeekView, StashLine, SyncState, WorktreeLine,
 };
 pub use hover::Hover;
 pub(crate) use input::context_menu::{
@@ -74,7 +74,7 @@ pub(crate) use lifecycle::backup::{
 };
 pub use lifecycle::closing::{CloseRequest, SaveChoice, SavePrompt};
 pub(crate) use lifecycle::notice::NoticeHit;
-pub use lifecycle::notice::{Notice, NoticeAction, NoticeKey, NoticeKind};
+pub use lifecycle::notice::{Notice, NoticeAction, NoticeButton, NoticeKey, NoticeKind};
 pub(crate) use lifecycle::title_bar::resize_cursor;
 pub use lifecycle::title_bar::{WindowControl, WindowControls};
 pub(crate) use lifecycle::wallpaper::Layer as WallpaperLayer;
@@ -158,6 +158,8 @@ pub enum UserEvent {
     Lsp(u64),
     /// 后台完成服务器查找、项目估算或进程采样。
     LspTask(Box<lsp::Background>),
+    /// 终端安装结束后，在原主机重新检查语言服务器。
+    LspInstallChecked(lsp::Installed),
 
     /// 打开或另存为面板已关闭；取消时路径为 `None`。
     Picked(Pick, Option<PathBuf>),
@@ -482,10 +484,12 @@ pub enum UserEvent {
     RunConfigsLoaded,
     /// 后台读好了远端目录的项目配置。
     ProjectConfigRead,
+    /// 后台检查完刚打开的配置文档。
+    ConfigChecked(DocumentId, Box<settings::diagnostics::Checked>),
     /// 后台读好了恢复标签要用的备份和文件信息。
     TabsPrepared,
-    /// 后台读写完了状态文件：第几次请求，和文件里现在的状态。
-    StateStored(u64, Box<State>),
+    /// 状态文件读写完毕：本窗口请求号、状态及成功时的共享许可序号。
+    StateStored(u64, Box<State>, Option<u64>),
     /// 后台已检查或重读被其他程序修改的文件。
     Reread,
     /// 后台已重读文件树中被其他程序修改的目录。
@@ -577,6 +581,8 @@ pub enum Focus {
     Dialog,
     /// 插件运行时输入对话框。
     PluginInput,
+    /// 文件标签页上的内联重命名输入框。
+    TabRename,
 }
 
 impl Focus {
@@ -713,6 +719,12 @@ enum Drag {
         start: f32,
         size: f32,
     },
+    /// 拖动提交视图中工作树或储藏区域的上沿分隔线：区域、按下时纵坐标、区域当时的高度（逻辑像素）。
+    CommitDrawerDivider {
+        drawer: git::commit::CommitDrawer,
+        start: f32,
+        size: f32,
+    },
     /// 拖动分栏预览中间的分隔线：按下时的坐标（左右分栏为横坐标，上下分栏为纵坐标）、在前的
     /// 一边（左边或上边）当时的宽度或高度（逻辑像素）。
     SplitDivider {
@@ -759,6 +771,11 @@ enum Drag {
     },
     /// 拖动日志列表里作者一列的左边缘：按下时的横坐标、作者一列当时的宽度。
     LogColumn {
+        start_x: f32,
+        start_width: f32,
+    },
+    /// 拖动日志列表里独立分支列的左边缘：按下时的横坐标、独立分支列当时的宽度。
+    LogRefsColumn {
         start_x: f32,
         start_width: f32,
     },
@@ -1190,6 +1207,11 @@ impl App {
         } else {
             self.pointer.modifiers.control_key()
         }
+    }
+
+    /// 是否按住了「临时在新窗口打开」的修饰键（`⌘`/`Ctrl` 或 `⌥`/`Alt`）。
+    pub(crate) fn new_window_held(&self) -> bool {
+        self.command_held() || self.pointer.modifiers.alt_key()
     }
 
     /// 设置悬停目标。

@@ -70,6 +70,7 @@ impl Setting {
             Setting::Minimap => Some(t!("settings-minimap-desc")),
             Setting::UnsavedChanges => Some(t!("settings-unsaved-changes-desc")),
             Setting::RenderLineEndings => Some(t!("settings-render-line-endings-desc")),
+            Setting::RenderControlCharacters => Some(t!("settings-render-control-characters-desc")),
             Setting::ColorDecorators => Some(t!("settings-color-decorators-desc")),
             Setting::InlineDiagnostics => Some(t!("settings-inline-diagnostics-desc")),
             Setting::HoverAbove => Some(t!("settings-hover-above-desc")),
@@ -81,13 +82,16 @@ impl Setting {
             Setting::LineNumbers => Some(t!("settings-line-numbers-desc")),
             Setting::DiffInline => Some(t!("settings-diff-inline-desc")),
             Setting::DiffCollapse => Some(t!("settings-diff-collapse-desc")),
+            Setting::DiffIndentHeuristic => Some(t!("settings-diff-indent-heuristic-desc")),
             Setting::RenderWhitespace => Some(t!("settings-render-whitespace-desc")),
+            Setting::BracketColorization => Some(t!("settings-bracket-colorization-desc")),
             Setting::BracketGuides => Some(t!("settings-bracket-guides-desc")),
             Setting::BracketGuidesHorizontal => Some(t!("settings-bracket-guides-horizontal-desc")),
             Setting::HighlightActiveBracketPair => {
                 Some(t!("settings-highlight-active-bracket-pair-desc"))
             }
             Setting::EditorRulers => Some(t!("settings-editor-rulers-desc")),
+            Setting::WordSeparators => Some(t!("settings-editor-word-separators-desc")),
             Setting::StatusBar => Some(t!("settings-status-bar-desc")),
             Setting::FullTabNames => Some(t!("settings-full-tab-names-desc")),
             Setting::CloseTabOnDoubleClick => Some(t!("settings-close-tab-on-double-click-desc")),
@@ -155,6 +159,7 @@ impl Setting {
             Setting::GitCommitHistory => Some(t!("settings-git-commit-history-desc")),
             Setting::GitLineCounts => Some(t!("settings-git-line-counts-desc")),
             Setting::GitAutoFetch => Some(t!("settings-git-auto-fetch-desc")),
+            Setting::GitLogAllBranches => Some(t!("settings-git-log-all-branches-desc")),
             Setting::GitTree => Some(t!("settings-git-tree-desc")),
             Setting::GitStagingArea => Some(t!("settings-git-staging-area-desc")),
             Setting::GitConfirmCommitAll => Some(t!("settings-git-confirm-commit-all-desc")),

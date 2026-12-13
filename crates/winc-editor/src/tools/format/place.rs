@@ -38,7 +38,8 @@ impl ToolPlace {
     }
 
     /// 是否与 `other` 是同一位置：发行版名称不区分大小写。
-    pub(super) fn same(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Wsl(a), Self::Wsl(b)) => a.eq_ignore_ascii_case(b),
             _ => self == other,
@@ -276,7 +277,11 @@ impl Formatter {
 
     /// 在 `place` 依次查找程序 `names`，返回各自的路径：本机在 `PATH` 中找，必要时通过 xcrun；
     /// WSL 发行版和远端主机各启动一次查询。无法查询时返回 `None`。需在后台线程调用。
-    fn search(&self, place: &ToolPlace, names: &[String]) -> Option<Vec<Option<PathBuf>>> {
+    pub(super) fn search(
+        &self,
+        place: &ToolPlace,
+        names: &[String],
+    ) -> Option<Vec<Option<PathBuf>>> {
         match place {
             ToolPlace::Local => {
                 let found = |name: &String| self.in_path(name).or_else(|| self.xcrun(name));

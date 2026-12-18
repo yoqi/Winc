@@ -195,16 +195,19 @@ impl App {
     ///
     /// 触控板的手势阶段 `phase` 用于区分两次手势：调整字号与滚动的方向都在手势开始时确定。
     pub(in crate::app) fn on_wheel_event(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        if self.drop_x11_wheel_release(delta) {
+            return;
+        }
         let fresh = self.note_wheel_gesture(delta, phase);
         let (x, y) = self.pointer.mouse;
         // 可以滚动的语言提示卡片在鼠标下：滚动卡片，卡片保持显示。触控板的手势只在开始于卡片上时
         // 滚动卡片：开始于别处的手势（含惯性滚动）途中，卡片可能出现在指针下。
-        let pixels = matches!(delta, MouseScrollDelta::PixelDelta(_));
+        let touchpad = self.scroll.wheel.precise;
         let over_tip = !self.covered_by_overlay(x, y) && self.lsp_tip_scrolls_at(x, y);
         if fresh {
             self.scroll.wheel.on_tip = over_tip;
         }
-        if over_tip && (!pixels || self.scroll.wheel.on_tip) && self.lsp_tip_wheel(delta) {
+        if over_tip && (!touchpad || self.scroll.wheel.on_tip) && self.lsp_tip_wheel(delta) {
             return;
         }
         self.dismiss_hover_card();
@@ -226,23 +229,41 @@ impl App {
         let search =
             self.search_dialog_part_at(x, y).is_some() || self.docked_part_at(x, y).is_some();
         if search && !self.covered_by_overlay(x, y) {
-            let (dx, dy) = match delta {
+            let (raw_x, raw_y) = match delta {
                 MouseScrollDelta::LineDelta(cols, lines) => {
-                    let line = 3.0 * crate::app::PICKER_ROW;
-                    (cols * line, -lines * line)
+                    let (step_x, _) = self.wheel_step();
+                    (cols * step_x, lines * 3.0 * crate::app::PICKER_ROW)
                 }
                 MouseScrollDelta::PixelDelta(p) => {
                     let scale =
                         (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
-                    (p.x as f32 / scale, -(p.y as f32) / scale)
+                    (p.x as f32 / scale, p.y as f32 / scale)
                 }
             };
-            // 预览的代码上横向滚动（鼠标滚轮按住 `Shift`）滚动代码，其余滚动结果列表。
+            let (dx, up_y) = if touchpad {
+                let now = Instant::now();
+                self.scroll
+                    .wheel
+                    .choose_axis(raw_x, raw_y, now)
+                    .keep(raw_x, raw_y)
+            } else {
+                (raw_x, raw_y)
+            };
+            let dy = -up_y;
+            // 预览的代码及其底部水平滚动栏上横向滚动（鼠标滚轮按住 `Shift` 或直接指向水平滚动栏）
+            // 滚动代码，其余滚动结果列表；横向滑动到底时不串入列表的纵向滚动。
             let on_code = (self.hits.search_preview).is_some_and(|p| p.area.contains(x, y));
-            let line = matches!(delta, MouseScrollDelta::LineDelta(..));
-            let shifted = on_code && self.pointer.modifiers.shift_key() && line && dx == 0.0;
-            let (dx, dy) = if shifted { (-dy, 0.0) } else { (dx, dy) };
-            if !(on_code && dx.abs() > dy.abs() && self.scroll_search_preview(dx)) {
+            let on_bar = self.hovered_scrollbar() == Some(crate::app::ScrollArea::SearchPreview);
+            let shifted =
+                on_bar || (on_code && self.pointer.modifiers.shift_key() && !touchpad && dx == 0.0);
+            let (dx, dy) = if shifted && dx == 0.0 {
+                (-dy, 0.0)
+            } else {
+                (dx, dy)
+            };
+            if on_bar || (on_code && dx.abs() > dy.abs()) {
+                self.scroll_search_preview(dx);
+            } else if dy != 0.0 {
                 self.scroll_search_dialog(dy);
             }
             return;
@@ -293,7 +314,7 @@ impl App {
             _ => None,
         };
         let amount = match delta {
-            MouseScrollDelta::LineDelta(_, y) => {
+            MouseScrollDelta::LineDelta(_, y) if !self.scroll.wheel.precise => {
                 if !held || zoomed.is_none() {
                     self.scroll.wheel.zoom = 0.0;
                     return false;
@@ -304,6 +325,19 @@ impl App {
                 } else {
                     y
                 }
+            }
+            MouseScrollDelta::LineDelta(_, y) => {
+                if fresh {
+                    self.scroll.wheel.zooming = held && zoomed.is_some();
+                    self.scroll.wheel.zoom = 0.0;
+                }
+                if !self.scroll.wheel.zooming {
+                    return false;
+                }
+                if !held {
+                    return true;
+                }
+                y * self.wheel_step().1 / ZOOM_WHEEL_PIXELS
             }
             MouseScrollDelta::PixelDelta(delta) => {
                 if fresh {

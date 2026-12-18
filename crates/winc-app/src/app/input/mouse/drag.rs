@@ -402,6 +402,26 @@ impl App {
                 self.request_redraw();
             }
             Drag::Scrollbar {
+                bar: Scrollbar::SearchPreview,
+                grab,
+            } => {
+                if let Some(preview) = self.hits.search_preview.filter(|p| p.max > 0.0)
+                    && let Some(thumb) =
+                        hscrollbar_thumb(preview.area, preview.scroll, preview.area.w + preview.max)
+                {
+                    let to = scroll_for_thumb(
+                        preview.area.x,
+                        preview.area.w,
+                        thumb.w,
+                        x,
+                        grab,
+                        preview.max,
+                    );
+                    self.search_dialog.preview_x = Some(to);
+                    self.request_redraw();
+                }
+            }
+            Drag::Scrollbar {
                 bar: bar @ (Scrollbar::Picker | Scrollbar::SearchResults),
                 grab,
             } => self.drag_list_scrollbar(bar, y, grab),
@@ -536,6 +556,18 @@ impl App {
                     let max = self.preview.pdf.max_scroll();
                     self.preview.pdf.scroll =
                         scroll_for_thumb(area.y, area.h, thumb.h, y, grab, max);
+                    self.request_redraw();
+                }
+            }
+            Drag::Scrollbar {
+                bar: Scrollbar::PdfHorizontal,
+                grab,
+            } => {
+                let (htrack, hcontent) = self.preview.pdf.htrack();
+                if let Some(thumb) = hscrollbar_thumb(htrack, self.preview.pdf.scroll_x, hcontent) {
+                    let max = self.preview.pdf.max_scroll_x();
+                    self.preview.pdf.scroll_x =
+                        scroll_for_thumb(htrack.x, htrack.w, thumb.w, x, grab, max);
                     self.request_redraw();
                 }
             }

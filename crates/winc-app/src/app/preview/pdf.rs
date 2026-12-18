@@ -414,10 +414,29 @@ impl PdfPreview {
         (self.height - self.area.h).max(0.0)
     }
 
+    /// 最大横向滚动位置（逻辑像素）。
+    pub(crate) fn max_scroll_x(&self) -> f32 {
+        (self.width - self.body().w).max(0.0)
+    }
+
     /// 正文所在的区域：预览区域去掉缩略图栏。
-    fn body(&self) -> Rect {
+    pub(crate) fn body(&self) -> Rect {
         let (area, left) = (self.area, self.strip.w);
         Rect::new(area.x + left, area.y, area.w - left, area.h)
+    }
+
+    /// 返回水平滚动条的轨道（让出右端竖直滚动条）及其对应内容宽度（逻辑像素）。
+    pub(crate) fn htrack(&self) -> (Rect, f32) {
+        let body = self.body();
+        let track = Rect::new(
+            body.x,
+            body.y,
+            (body.w - crate::theme::SCROLLBAR_HIT).max(0.0),
+            body.h,
+        );
+        let max_x = self.max_scroll_x();
+        let content = if max_x > 0.0 { track.w + max_x } else { 0.0 };
+        (track, content)
     }
 
     /// 排出各页在倍数 `zoom` 下的位置，记下内容的宽度和高度，并限制滚动范围；`width` 为正文

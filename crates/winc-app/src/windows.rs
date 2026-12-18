@@ -48,9 +48,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// 系统设置中鼠标滚轮一格滚动的行数（竖直）和字符数（横向）。
 ///
-/// 行数设置为一次滚动一屏时为 `None`；读取失败时取系统默认值 3。
+/// 设置为一次滚动一屏时为 `None`；读取失败时取系统默认值 3。
 #[allow(unsafe_code)] // SystemParametersInfoW
-pub fn wheel_scroll_amounts() -> (Option<u32>, u32) {
+pub fn wheel_scroll_amounts() -> (Option<u32>, Option<u32>) {
     /// `WHEEL_PAGESCROLL`（`<winuser.h>`）：一次滚动一屏。
     const PAGE: u32 = u32::MAX;
     let read = |action| {
@@ -60,9 +60,10 @@ pub fn wheel_scroll_amounts() -> (Option<u32>, u32) {
         if ok != 0 { value } else { 3 }
     };
     let lines = read(SPI_GETWHEELSCROLLLINES);
+    let chars = read(SPI_GETWHEELSCROLLCHARS);
     (
         (lines != PAGE).then_some(lines),
-        read(SPI_GETWHEELSCROLLCHARS),
+        (chars != PAGE).then_some(chars),
     )
 }
 

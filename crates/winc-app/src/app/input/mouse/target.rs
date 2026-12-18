@@ -537,6 +537,7 @@ impl App {
         // 在文件中查找的对话框浮在编辑区和侧栏之上。
         if let Some(part) = self.search_dialog_part_at(x, y) {
             return (self.list_scrollbar_at(Scrollbar::SearchResults, x, y))
+                .or_else(|| self.search_preview_scrollbar_at(x, y))
                 .unwrap_or(Target::SearchDialog(part));
         }
         // Git 面板最大化时盖在侧栏、编辑区和终端上面：先于它们判断。
@@ -715,6 +716,7 @@ impl App {
         }
         if let Some(part) = self.docked_part_at(x, y) {
             return (self.list_scrollbar_at(Scrollbar::SearchResults, x, y))
+                .or_else(|| self.search_preview_scrollbar_at(x, y))
                 .unwrap_or(Target::SearchDock(part));
         }
         if self.terminal_contains(x, y) {
@@ -868,6 +870,12 @@ impl App {
     /// 鼠标在结果列表 `bar` 的滚动条上时返回它，见 [`Self::list_scrollbar_grab`]。
     fn list_scrollbar_at(&self, bar: Scrollbar, x: f32, y: f32) -> Option<Target> {
         (self.list_scrollbar_grab(bar, x, y)).map(|grab| Target::Scrollbar(bar, grab))
+    }
+
+    /// 鼠标在「在文件中查找」预览区的水平滚动条上时返回它。
+    fn search_preview_scrollbar_at(&self, x: f32, y: f32) -> Option<Target> {
+        (self.search_preview_scrollbar_grab(x, y))
+            .map(|grab| Target::Scrollbar(Scrollbar::SearchPreview, grab))
     }
 
     /// 返回鼠标所在的可点击滚动条，以及此时按下后抓住滑块的位置。
@@ -1032,11 +1040,20 @@ impl App {
         }
         let pdf = self.preview.pdf.area;
         if pdf.contains(x, y) {
-            if x < pdf.right() - SCROLLBAR_HIT {
-                return None;
+            if x >= pdf.right() - SCROLLBAR_HIT
+                && let Some(thumb) =
+                    scrollbar_thumb(pdf, self.preview.pdf.scroll, self.preview.pdf.height)
+            {
+                return Some((Scrollbar::Pdf, grab(y, thumb.y, thumb.h)));
             }
-            let thumb = scrollbar_thumb(pdf, self.preview.pdf.scroll, self.preview.pdf.height)?;
-            return Some((Scrollbar::Pdf, grab(y, thumb.y, thumb.h)));
+            let (htrack, hcontent) = self.preview.pdf.htrack();
+            if htrack.contains(x, y)
+                && y >= htrack.bottom() - SCROLLBAR_HIT
+                && let Some(thumb) = hscrollbar_thumb(htrack, self.preview.pdf.scroll_x, hcontent)
+            {
+                return Some((Scrollbar::PdfHorizontal, grab(x, thumb.x, thumb.w)));
+            }
+            return None;
         }
 
         let editor = self.scroll_track();

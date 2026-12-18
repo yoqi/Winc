@@ -140,6 +140,17 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let owner = app.editor.active().map_or(0, |doc| doc.id.0);
     let bar = crate::view::ScrollArea::Pdf;
     crate::view::draw_scrollbar(app, frame, bar, owner, area, scroll, height);
+    let (htrack, hcontent) = app.preview.pdf.htrack();
+    let hthumb = crate::layout::hscrollbar_thumb(htrack, scroll_x, hcontent);
+    let hlook = app.scrollbar_look(
+        crate::view::ScrollArea::PdfHorizontal,
+        owner,
+        scroll_x,
+        hthumb.map(|_| htrack),
+    );
+    if let Some(thumb) = hthumb {
+        crate::view::draw_thumb(frame, &app.palette, thumb, hlook);
+    }
 }
 
 /// 画缩略图栏，返回这一帧需要的缩略图：（页号，位图宽度，位图高度）。

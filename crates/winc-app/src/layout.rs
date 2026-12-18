@@ -567,6 +567,8 @@ pub enum Scrollbar {
     MarkdownTable,
     /// PDF 预览的竖直滚动条。
     Pdf,
+    /// PDF 预览的水平滚动条。
+    PdfHorizontal,
     /// PDF 预览缩略图栏的竖直滚动条。
     PdfStrip,
     /// Markdown 预览左侧展开的标题列表的竖直滚动条。
@@ -579,6 +581,8 @@ pub enum Scrollbar {
     Settings,
     /// 设置浮层的分类列表滚动条。
     SettingsNav,
+    /// 「在文件中查找」预览区中代码的水平滚动条。
+    SearchPreview,
 }
 
 /// 返回缩略图最上方显示的行：`total` 行超出 `shown` 行时，随滚动位置 `scroll`（最大为 `max`）

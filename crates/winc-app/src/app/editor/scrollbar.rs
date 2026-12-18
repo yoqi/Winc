@@ -67,6 +67,8 @@ pub(crate) enum ScrollArea {
     MarkdownTable,
     /// PDF 预览。
     Pdf,
+    /// PDF 预览的水平滚动条。
+    PdfHorizontal,
     /// PDF 预览的缩略图栏。
     PdfStrip,
     /// Markdown 预览左侧展开的标题列表。
@@ -89,9 +91,10 @@ pub(crate) enum ScrollArea {
 
 impl ScrollArea {
     /// 全部区域，遍历时用。浮在其他区域之上的选择面板和查找对话框排在前面，悬停时先匹配。
-    const ALL: [ScrollArea; 29] = [
+    const ALL: [ScrollArea; 30] = [
         ScrollArea::Picker,
         ScrollArea::SearchResults,
+        ScrollArea::SearchPreview,
         ScrollArea::Editor,
         ScrollArea::EditorHorizontal,
         ScrollArea::DiffLeftHorizontal,
@@ -110,6 +113,7 @@ impl ScrollArea {
         ScrollArea::Markdown,
         ScrollArea::MarkdownTable,
         ScrollArea::Pdf,
+        ScrollArea::PdfHorizontal,
         ScrollArea::PdfStrip,
         ScrollArea::MarkdownToc,
         ScrollArea::Table,
@@ -118,7 +122,6 @@ impl ScrollArea {
         ScrollArea::LspTip,
         ScrollArea::LspHint,
         ScrollArea::LspDoc,
-        ScrollArea::SearchPreview,
     ];
 
     /// 该区域可以拖动的滚动条；不能拖动时为 `None`。
@@ -133,6 +136,7 @@ impl ScrollArea {
             ScrollArea::Panel => Some(Scrollbar::Panel),
             ScrollArea::Picker => Some(Scrollbar::Picker),
             ScrollArea::SearchResults => Some(Scrollbar::SearchResults),
+            ScrollArea::SearchPreview => Some(Scrollbar::SearchPreview),
             ScrollArea::Commit => Some(Scrollbar::Commit),
             ScrollArea::CommitHistory => Some(Scrollbar::CommitHistory),
             ScrollArea::GitPanel => Some(Scrollbar::GitPanel),
@@ -144,19 +148,18 @@ impl ScrollArea {
             ScrollArea::Markdown => Some(Scrollbar::Markdown),
             ScrollArea::MarkdownTable => Some(Scrollbar::MarkdownTable),
             ScrollArea::Pdf => Some(Scrollbar::Pdf),
+            ScrollArea::PdfHorizontal => Some(Scrollbar::PdfHorizontal),
             ScrollArea::PdfStrip => Some(Scrollbar::PdfStrip),
             ScrollArea::MarkdownToc => Some(Scrollbar::MarkdownToc),
             ScrollArea::Table => Some(Scrollbar::Table),
             ScrollArea::TableHorizontal => Some(Scrollbar::TableHorizontal),
-            ScrollArea::Suggest
-            | ScrollArea::LspTip
-            | ScrollArea::LspHint
-            | ScrollArea::LspDoc
-            | ScrollArea::SearchPreview => None,
+            ScrollArea::Suggest | ScrollArea::LspTip | ScrollArea::LspHint | ScrollArea::LspDoc => {
+                None
+            }
         }
     }
 
-    fn horizontal(self) -> bool {
+    pub(in crate::app) fn horizontal(self) -> bool {
         matches!(
             self,
             ScrollArea::EditorHorizontal
@@ -164,6 +167,7 @@ impl ScrollArea {
                 | ScrollArea::DiffRightHorizontal
                 | ScrollArea::TreeHorizontal
                 | ScrollArea::MarkdownTable
+                | ScrollArea::PdfHorizontal
                 | ScrollArea::TableHorizontal
                 | ScrollArea::SearchPreview
         )
@@ -210,7 +214,7 @@ struct Reveal {
 }
 
 /// 编辑区窗格里的滚动条：拆分后每个窗格各有一份显示状态。
-pub(crate) const PANE_AREAS: [ScrollArea; 11] = [
+pub(crate) const PANE_AREAS: [ScrollArea; 12] = [
     ScrollArea::Editor,
     ScrollArea::EditorHorizontal,
     ScrollArea::DiffLeftHorizontal,
@@ -218,6 +222,7 @@ pub(crate) const PANE_AREAS: [ScrollArea; 11] = [
     ScrollArea::Markdown,
     ScrollArea::MarkdownTable,
     ScrollArea::Pdf,
+    ScrollArea::PdfHorizontal,
     ScrollArea::PdfStrip,
     ScrollArea::MarkdownToc,
     ScrollArea::Table,
@@ -378,6 +383,29 @@ impl App {
             self.scroll.bars.hovered = hovered;
             self.request_redraw();
         }
+    }
+
+    /// 返回当前指针所悬停的可见滚动条区域；不在滚动条可点击范围内或该区域无需滚动时返回 `None`。
+    pub(in crate::app) fn hovered_scrollbar(&self) -> Option<ScrollArea> {
+        self.scroll
+            .bars
+            .hovered
+            .filter(|&area| self.scroll.bars.reveals[area as usize].area.is_some())
+    }
+
+    /// 鼠标在「在文件中查找」预览区的水平滚动条上时，返回按下后抓住滑块的位置。
+    pub(in crate::app) fn search_preview_scrollbar_grab(&self, x: f32, y: f32) -> Option<f32> {
+        let preview = self.hits.search_preview.filter(|p| p.max > 0.0)?;
+        let track = preview.area;
+        if !track.contains(x, y) || y < track.bottom() - SCROLLBAR_HIT {
+            return None;
+        }
+        let thumb = crate::layout::hscrollbar_thumb(track, preview.scroll, track.w + preview.max)?;
+        Some(if (thumb.x..thumb.right()).contains(&x) {
+            x - thumb.x
+        } else {
+            thumb.w / 2.0
+        })
     }
 
     /// 返回结果列表 `bar`（[`Scrollbar::Picker`] 或 [`Scrollbar::SearchResults`]）的区域、

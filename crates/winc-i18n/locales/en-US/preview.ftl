@@ -2,7 +2,7 @@
 
 ## Preview mode
 
-preview-mode-unsupported = Only SVG, Markdown, CSV, and TSV files can be previewed
+preview-mode-unsupported = Only SVG, Markdown, LaTeX, Mermaid, CSV, and TSV files can be previewed
 preview-mode-source = Source
 preview-mode-split = Split
 preview-mode-preview = Preview
@@ -58,6 +58,8 @@ preview-markdown-image-alt = Image
 preview-markdown-diagram-expand = Show All
 preview-markdown-diagram-collapse = Show Less
 preview-markdown-copied = Copied
+preview-markdown-code-wrap-on = Enable Word Wrap
+preview-markdown-code-wrap-off = Disable Word Wrap
 preview-markdown-link-hint = { $key }-click to open
 preview-markdown-heading-not-found = This heading isn’t in the document
 preview-markdown-toc-pin = Pin Heading List
@@ -80,6 +82,8 @@ preview-table-delete = Delete Table
 
 ## Table preview
 preview-table-invalid = Not a valid xlsx file
+preview-sqlite-invalid = Not a valid SQLite 3 database
+preview-sqlite-no-tables = The database has no tables to show
 preview-table-unsupported = Encrypted and zip64 xlsx files aren’t supported
 preview-office-damaged = The file is damaged ({ $part })
 preview-table-too-large = The file is too large
@@ -95,11 +99,13 @@ preview-table-filter-reset = Reset
 preview-table-filter-blanks = (Blanks)
 preview-table-filter-empty = No matching values
 preview-table-filter-truncated = Showing first { $limit } unique values
-preview-table-filter-summary = { $shown } / { $total } rows
+preview-table-filter-summary = { $shown } / { $total ->
+        [one] { $total } row
+       *[other] { $total } rows
+    }
 preview-table-filter-clear-all = Clear Filters
 
 ## Open in browser
-preview-browser-open = Open in Browser
 preview-browser-unsaved = Opened in the browser. It shows the last saved version; you have unsaved changes.
 preview-browser-failed = Couldn’t open the browser: { $error }
 preview-browser-none = No default browser is set
@@ -116,6 +122,15 @@ preview-docx-chart-series = { $count } series: { $names }
 preview-docx-chart-category = Category
 preview-docx-image-unsupported = The image “{ $name }” is in { $format } format and can’t be previewed
 
+## PowerPoint presentation preview
+
+preview-pptx-invalid = Not a valid pptx file
+preview-pptx-unsupported = Encrypted and zip64 pptx files aren’t supported
+preview-pptx-too-large = The file is too large
+preview-pptx-no-slides = The presentation has no slides to show
+preview-pptx-slide = Slide { $number }
+preview-pptx-slide-titled = Slide { $number }: { $title }
+
 ## EPUB book preview
 
 preview-epub-invalid = Not a valid EPUB file
@@ -131,6 +146,8 @@ preview-pdf-invalid = Not a valid PDF file
 preview-pdf-zoom = PDF zoom { $zoom }%
 preview-pdf-page = Page { $page } of { $total }
 preview-picture-zoom = Image zoom { $zoom }%
+preview-gif-play = Play GIF
+preview-gif-pause = Pause GIF
 preview-pdf-encrypted = Encrypted PDFs can’t be previewed
 preview-pdf-empty = The PDF has no pages
 preview-pdf-too-large = The file is too large

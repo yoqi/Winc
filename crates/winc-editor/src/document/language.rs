@@ -37,6 +37,7 @@ impl Document {
             self.set_preview_mode(PreviewMode::Source);
         }
         self.highlighter = highlighter;
+        self.plugin_changed();
         self.lookup_defaults();
         // 文件内容即使不变，列对齐、折叠和粘滞滚动的缓存也依赖所选语言。
         self.revision += 1;
@@ -91,6 +92,7 @@ impl Document {
             .as_deref()
             .and_then(crate::file_name)
             .map(std::borrow::Cow::into_owned)
+            .or_else(|| self.untitled_name.clone())
         else {
             return false;
         };
@@ -119,10 +121,9 @@ impl Document {
             .chars()
             .take(SHEBANG_CHARS)
             .collect();
-        let language = associations.map_or_else(
-            || winc_syntax::detect_with_first_line(name, &first),
-            |types| types.detect(name, &first),
-        );
+        let language = associations
+            .unwrap_or(FileAssociations::empty())
+            .detect(name, &first);
         let changed = !self.matches_language(language, associations);
         if changed || force {
             self.language_chosen = false;

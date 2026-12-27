@@ -39,7 +39,7 @@ pub enum NoticeAction {
     },
     /// 启用提示中列出的服务器。
     EnableLsp(crate::app::lsp::ServerKey),
-    /// 在目标主机的终端中安装内置语言服务器。
+    /// 在目标主机的终端中安装语言服务器。
     InstallLsp {
         install: Box<crate::app::lsp::Install>,
         label: String,
@@ -57,8 +57,16 @@ pub enum NoticeAction {
     GitOutput,
     /// 「信任此仓库…」：操作因这个仓库的配置不可信而被拒绝，再次询问是否信任。
     TrustGitRepository(PathBuf),
+    /// 「建立索引」：为本地大型仓库运行 `git commit-graph write` 以加速日志加载。
+    WriteCommitGraph(PathBuf),
+    /// 「取消」：取消正在后台进行的 Git `commit-graph` 索引建立。
+    CancelCommitGraph,
     /// 「重新连接」：重新连接远端主机并回到其上的目录。
     Reconnect(PathBuf),
+    /// 查看连接失败时收到的诊断。
+    ConnectionError(String),
+    /// 「手动导入…」：选择手动下载好的远端服务程序（参数为目标系统，如 `Linux-x86_64`）。
+    ImportRemoteServer(String),
     /// 「取消」：取消正在进行的到远端主机的连接。
     CancelConnect,
     /// 「取消」：取消文件树里正在进行的复制。
@@ -79,21 +87,28 @@ pub enum NoticeAction {
     NewTerminal,
     /// 「安装方法」：在浏览器中打开插件为需要的程序给出的 `https://` 页面。
     OpenUrl(String),
-    /// 「允许」：允许当前项目开启用户已关闭的插件，参数为记录决定的键。
-    AllowProjectPlugin(std::path::PathBuf),
+    /// 「允许」：允许当前项目开启用户已关闭的插件；实例只在这轮请求中有效。
+    AllowProjectPlugin(std::sync::Arc<crate::app::plugins::ProjectPluginPrompt>),
     /// 「允许」：授予开发中的插件新声明的权限。
-    GrantPluginPermissions(
-        Box<(
-            crate::app::plugins::PluginApproval,
-            Vec<winc_config::plugin::Permission>,
-        )>,
-    ),
+    GrantPluginPermissions(std::sync::Arc<crate::app::plugins::PermissionPrompt>),
     /// 「查看输出」：在只读标签中打开该插件后台命令的输出记录，参数为插件标识。
     PluginLog(String),
     /// 「查看跳过项」：在只读标签中打开导入快捷键时跳过的项列表。
     ShowSkippedKeymap(String),
+    /// 将已脱离进程的页面恢复文本打开为未命名文档。
+    RecoverPage(DocumentId),
+    /// 仅确认指定视图当前待恢复的版本。
+    RevertAnnotations(DocumentId, u64, u64),
     /// 「打开设置」：打开插件设置页并定位到该设置，参数为插件标识和设置的键。
     ShowPluginSetting(Box<(String, String)>),
+    /// 「安装」：安装提供语言服务器或调试适配器的官方插件，参数为插件标识。
+    InstallLanguagePlugin(&'static str),
+    /// 「安装」：运行插件为需要的程序给出的安装命令，参数为命令的完整标识和 `https://` 页面。
+    /// 有页面时第二个按钮在浏览器中打开它。
+    InstallRequired {
+        command: String,
+        url: Option<String>,
+    },
 }
 
 /// 提示的种类，决定提示条左侧的图标和颜色。
@@ -113,7 +128,12 @@ pub enum NoticeKind {
 impl NoticeAction {
     /// 是否这条提示说明的事情正在进行：提示条上显示转动的图标，而不是提醒图标。
     pub fn in_progress(&self) -> bool {
-        matches!(self, NoticeAction::CancelConnect | NoticeAction::CancelCopy)
+        matches!(
+            self,
+            NoticeAction::CancelConnect
+                | NoticeAction::CancelCopy
+                | NoticeAction::CancelCommitGraph
+        )
     }
 
     /// 第二个按钮的文字，没有此按钮时返回空值。
@@ -121,6 +141,7 @@ impl NoticeAction {
         match self {
             Self::LspFailure { .. } => Some(t!("lsp-retry")),
             Self::OpenConfig(..) => Some(t!("config-details")),
+            Self::InstallRequired { url: Some(_), .. } => Some(t!("workspace-notice-install")),
             _ => None,
         }
     }
@@ -130,12 +151,17 @@ impl NoticeAction {
         match self {
             NoticeAction::LspFailure { .. } => t!("lsp-show-log"),
             NoticeAction::OpenConfig(..) => t!("config-open"),
+            NoticeAction::RevertAnnotations(..) => t!("plugin-ink-revert"),
+            NoticeAction::RecoverPage(_) => t!("plugin-page-open-recovery"),
             NoticeAction::EnableLsp(_) => t!("lsp-enable"),
             NoticeAction::InstallLsp { label, .. } => label,
             NoticeAction::ShowOutput(_) | NoticeAction::GitOutput | NoticeAction::PluginLog(_) => {
                 t!("workspace-notice-show-output")
             }
             NoticeAction::ShowSkippedKeymap(_) => t!("settings-keys-view-skipped"),
+            NoticeAction::InstallRequired { .. } | NoticeAction::InstallLanguagePlugin(_) => {
+                t!("settings-plugin-required-install")
+            }
             NoticeAction::Install { .. } | NoticeAction::OpenUrl(_) => {
                 t!("workspace-notice-install")
             }
@@ -146,14 +172,17 @@ impl NoticeAction {
                 t!("workspace-notice-open-settings")
             }
             NoticeAction::Reconnect(_) => t!("workspace-notice-reconnect"),
-            NoticeAction::CancelConnect | NoticeAction::CancelCopy => {
-                t!("workspace-notice-cancel")
-            }
+            NoticeAction::ConnectionError(_) => t!("common-dialog-error-details"),
+            NoticeAction::ImportRemoteServer(_) => t!("workspace-remote-import-action"),
+            NoticeAction::CancelConnect
+            | NoticeAction::CancelCopy
+            | NoticeAction::CancelCommitGraph => t!("workspace-notice-cancel"),
             NoticeAction::ReleaseNotes(_) => t!("workspace-notice-release-notes"),
             NoticeAction::Reveal(_) => crate::system::reveal_label(),
             NoticeAction::SaveAsAdmin(_) => t!("workspace-save-admin"),
             NoticeAction::OpenProject(_) => t!("workspace-notice-open-project"),
             NoticeAction::TrustGitRepository(_) => t!("workspace-notice-trust-repository"),
+            NoticeAction::WriteCommitGraph(_) => t!("git-commit-graph-build"),
             NoticeAction::NewTerminal => t!("cmd-new-terminal"),
             NoticeAction::GrantPluginPermissions(_) | NoticeAction::AllowProjectPlugin(_) => {
                 t!("settings-plugin-allow")
@@ -223,11 +252,8 @@ impl App {
         if let Some(message) = &self.status.message {
             return Some(Cow::Borrowed(message));
         }
-        let format = self.format_in_progress().map(|task| match task {
-            winc_editor::format::Task::Format => t!("workspace-status-formatting"),
-            winc_editor::format::Task::Fix => t!("workspace-status-fixing"),
-        });
-        let busy = format.or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
+        let busy = (self.format_in_progress())
+            .or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
         busy.map(Cow::Borrowed)
     }
 
@@ -394,6 +420,11 @@ impl App {
         ) {
             self.notices.hold(now);
         }
+        // 创建动画时钟会查询窗口所在显示器的刷新率，只在有提示到期时查询。
+        let due = self.notices.next_due()?;
+        if now < due {
+            return Some(due);
+        }
         let clock = self.clock(POPUP_OUT);
         if self.notices.expire(now, clock) {
             self.request_redraw();
@@ -419,6 +450,10 @@ impl App {
                 self.lsp_failure_action(&key, wake, true);
             }
             Some(NoticeAction::OpenConfig(..)) => self.show_config_problems(),
+            Some(NoticeAction::InstallRequired { url: Some(url), .. }) => {
+                let url = url.clone();
+                self.perform_notice_action(NoticeAction::OpenUrl(url));
+            }
             _ => {}
         }
         self.request_redraw();
@@ -427,7 +462,7 @@ impl App {
     /// 在编辑器的只读标签页中打开输出文本；在独立设置窗口中触发时转发到编辑窗口。
     pub(crate) fn show_output_tab(&mut self, title: &str, text: &str) {
         if self.is_settings_window() {
-            self.link.shared.request(crate::winc::Request::ShowOutput(
+            self.hand_to_editor(crate::winc::EditorRequest::Output(
                 title.to_owned(),
                 text.to_owned(),
             ));
@@ -475,8 +510,14 @@ impl App {
             }
             NoticeAction::GitOutput => self.show_git_output(),
             NoticeAction::TrustGitRepository(root) => self.review_git_trust(&root),
+            NoticeAction::WriteCommitGraph(root) => self.build_git_commit_graph(root),
+            NoticeAction::CancelCommitGraph => self.cancel_git_commit_graph(),
             NoticeAction::Reconnect(folder) => {
                 self.reopen_remote(&folder);
+            }
+            NoticeAction::ConnectionError(error) => self.show_connection_error(error),
+            NoticeAction::ImportRemoteServer(system) => {
+                self.pick(crate::app::Pick::RemoteServer(system));
             }
             NoticeAction::CancelConnect => self.cancel_remote(),
             NoticeAction::CancelCopy => self.cancel_copies(),
@@ -488,17 +529,24 @@ impl App {
             NoticeAction::OpenProject(file) => self.open_project_file(&file),
             NoticeAction::VimKey(c) => self.show_setting(Setting::VimKey(c)),
             NoticeAction::ShowSetting(setting) => self.show_setting(setting),
+            NoticeAction::InstallLanguagePlugin(id) => self.install_language_plugin(id, false),
             NoticeAction::NewTerminal => self.new_terminal_tab(),
-            NoticeAction::AllowProjectPlugin(key) => self.allow_project_plugin(key),
-            NoticeAction::GrantPluginPermissions(grant) => {
-                let (approval, added) = *grant;
-                self.grant_plugin_permissions(approval, added);
+            NoticeAction::AllowProjectPlugin(prompt) => self.accept_project_plugin_prompt(prompt),
+            NoticeAction::GrantPluginPermissions(grant) => self.grant_plugin_permissions(grant),
+            NoticeAction::RevertAnnotations(doc, view, nonce) => {
+                self.confirm_revert(doc, view, nonce)
+            }
+            NoticeAction::RecoverPage(id) => {
+                if let Some(text) = self.plugin_page(id).and_then(|page| page.recovery_text()) {
+                    self.new_file_with_text(text, None);
+                }
             }
             NoticeAction::PluginLog(plugin) => self.show_plugin_log(&plugin),
             NoticeAction::ShowPluginSetting(setting) => {
                 let (plugin, key) = *setting;
                 self.show_plugin_setting(&plugin, &key);
             }
+            NoticeAction::InstallRequired { command, .. } => self.run_install_command(&command),
         }
         self.request_redraw();
     }

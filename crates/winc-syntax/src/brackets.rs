@@ -315,7 +315,7 @@ impl Brackets {
         {
             return false;
         }
-        cache.prepare(self.language, text, suffix - 1);
+        cache.prepare(self.language.rules(), text, suffix - 1);
         let Some(range) = cache
             .repaired_range()
             .filter(|range| range.len() <= context.budget)
@@ -413,7 +413,7 @@ impl Brackets {
             let exact_end = limn_cache::document_exact_end(text, line_count)
                 .max(cache.exact_end().min(line_count));
             start = if first < exact_end.max(self.exact_end) {
-                limn_cache::invalidated_line(self.language, first)
+                limn_cache::invalidated_line(self.language.rules(), first)
             } else {
                 limn_cache::window_start(first, width)
             };
@@ -466,9 +466,9 @@ impl Brackets {
         let mut analyzed = 0;
         let end = self.checked.saturating_add(budget).min(self.limn_end);
         if let Some(cache) = &mut highlighter.cache {
-            cache.prepare_exact_range(self.language, text, self.checked..end);
+            cache.prepare_exact_range(self.language.rules(), text, self.checked..end);
             for line in self.checked..end {
-                cache.prepare(self.language, text, line);
+                cache.prepare(self.language.rules(), text, line);
                 let record = &mut self.lines[line];
                 if record.valid && cache.literals_match(line, record) {
                     continue;
@@ -526,10 +526,23 @@ impl Brackets {
     }
 
     /// 返回第 `line` 行上所有参与配对的括号，按列升序交出 `(行内字符列, 嵌套深度, 是否配对)`。
+    ///
+    /// 正确的代码中也会单独出现的括号没有配对时不交出：Shell 的 `case` 分支以 `)` 结尾，LaTeX 与
+    /// Typst 的正文可以含有 `[0, 1)` 这样的区间（花括号不在其列）。
     pub fn line_brackets(&self, line: usize) -> impl Iterator<Item = (usize, u32, bool)> + '_ {
         let (start, end) = self.line_range(line);
+        let (arms, prose) = match self.language.id {
+            "shell" | "dockerfile" | "makefile" | "justfile" => (true, false),
+            "latex" | "typst" => (false, true),
+            _ => (false, false),
+        };
         self.brackets[start..end]
             .iter()
+            .filter(move |b| {
+                let closes_arm = arms && !b.open && PAIRS[b.ty as usize].1 == ')';
+                let interval = prose && PAIRS[b.ty as usize].0 != '{';
+                b.partner != NONE || !(interval || closes_arm)
+            })
             .map(|b| (b.col as usize, b.level, b.partner != NONE))
     }
 
@@ -925,6 +938,25 @@ fn detect(line: &str, tokens: &[Token], tab_width: usize) -> (Box<[RawBracket]>,
         cells += behind.cells(c, cells, tab_width);
     }
     (out.into_boxed_slice(), excluded.into_boxed_slice())
+}
+
+impl Highlighter {
+    /// 返回一个函数，判断第几行第几列的括号是否位于注释或字符串中，所在的行按需分析。
+    pub fn quoted_brackets<'a>(
+        &'a mut self,
+        text: &'a impl Lines,
+    ) -> impl FnMut(usize, usize) -> bool + 'a {
+        let mut tokens = Vec::new();
+        let mut read = None;
+        move |line, col| {
+            if read != Some(line) {
+                self.tokens_for(text, line, &mut tokens, limn_cache::Read::Brackets);
+                read = Some(line);
+            }
+            let at = tokens.partition_point(|token| token.end <= col);
+            (tokens.get(at)).is_some_and(|token| token.start <= col && is_quoted(token.kind))
+        }
+    }
 }
 
 /// 类别为 `kind` 的 token 中的括号不参与配对。

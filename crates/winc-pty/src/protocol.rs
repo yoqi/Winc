@@ -19,7 +19,7 @@ pub const MAGIC: [u8; 8] = *b"winc-pty";
 /// 协议版本号。
 ///
 /// 消息的格式每变化一次加一。
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 15;
 /// 一条消息的长度上限（字节，64 MiB）。
 ///
 /// 超过上限的消息视为对方出错并断开连接，避免一个错误的长度使对端分配数 GB 内存。
@@ -409,6 +409,158 @@ pub enum Event {
         /// 列号，从 1 起；未指定时为 0。
         col: u64,
     },
+    /// Kitty 图形协议事件（传图、放置、删除）。
+    Graphics(GraphicsEvent),
+}
+
+/// Kitty 图形协议传输的像素格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImageFormat {
+    /// 24 位 RGB（`f=24`）。
+    Rgb = 0,
+    /// 32 位 RGBA（`f=32`）。
+    Rgba = 1,
+    /// PNG 编码（`f=100`）。
+    Png = 2,
+}
+
+/// 终端内一张图片的放置位置与裁剪参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePlacement {
+    /// 图片编号。
+    pub image_id: u32,
+    /// 放置编号（0 表示匿名放置）。
+    pub placement_id: u32,
+    /// 是否放置在备用屏上。
+    pub alt: bool,
+    /// 主屏上是绝对行号（同 [`Frame::history`]），备用屏上是屏幕行号。
+    pub line: u64,
+    /// 起始列（从 0 起）。
+    pub col: u16,
+    /// 显示宽度（格）；0 表示按图片像素和单元格尺寸计算。
+    pub cols: u16,
+    /// 显示高度（行）；0 表示按图片像素和单元格尺寸计算。
+    pub rows: u16,
+    /// 是否按 `cols × rows` 格区域缩放（客户端显式指定了 `c` 或 `r` 时为真，否则按原始像素绘制）。
+    pub fit_cells: bool,
+    /// 源图裁剪左上角 X（像素）。
+    pub src_x: u32,
+    /// 源图裁剪左上角 Y（像素）。
+    pub src_y: u32,
+    /// 源图裁剪宽度（像素，0 表示到右边缘）。
+    pub src_w: u32,
+    /// 源图裁剪高度（像素，0 表示到底边缘）。
+    pub src_h: u32,
+    /// 格内 X 偏移（物理像素）。
+    pub cell_x: u16,
+    /// 格内 Y 偏移（物理像素）。
+    pub cell_y: u16,
+    /// 层级（小于 0 画在文字下方，否则画在文字上方）。
+    pub z: i32,
+}
+
+/// 删除图片或放置的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDelete {
+    /// 删除当前屏幕的全部放置（`d=a`/`A`）。
+    All {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 大写命令时同时释放不再被引用的图片像素数据。
+        free: bool,
+    },
+    /// 按图片编号（以及可选的放置编号）删除（`d=i`/`I`）。
+    ById {
+        /// 图片编号。
+        id: u32,
+        /// 放置编号，0 表示该图片的所有放置。
+        placement_id: u32,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 删除覆盖光标所在格的放置（`d=c`/`C`）。
+    AtCursor {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 光标行号（主屏为绝对行号，备用屏为屏幕行号）。
+        line: u64,
+        /// 光标列号。
+        col: u16,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 删除覆盖指定格的放置（`d=p`/`P`，带 `z` 时为 `d=q`/`Q`）。
+    AtCell {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 目标行号。
+        line: u64,
+        /// 目标列号。
+        col: u16,
+        /// 指定时仅删除该层级的放置。
+        z: Option<i32>,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 删除覆盖指定列的放置（`d=x`/`X`）。
+    ByCol {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 目标列号。
+        col: u16,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 删除覆盖指定行的放置（`d=y`/`Y`）。
+    ByRow {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 目标行号。
+        line: u64,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 删除指定层级的放置（`d=z`/`Z`）。
+    ByZ {
+        /// 是否作用于备用屏。
+        alt: bool,
+        /// 目标层级。
+        z: i32,
+        /// 是否同时释放图片数据。
+        free: bool,
+    },
+    /// 清屏或切换备用屏时清空对应屏幕的全部放置。
+    ClearScreen {
+        /// 是否作用于备用屏。
+        alt: bool,
+    },
+}
+
+/// Kitty 图形协议事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphicsEvent {
+    /// 传输图片数据，可选附带一次立即放置（`a=t` / `a=T`）。
+    Transmit {
+        /// 图片编号。
+        id: u32,
+        /// 像素格式。
+        format: ImageFormat,
+        /// 数据是否经 zlib 压缩（`o=z`）。
+        compressed: bool,
+        /// 像素宽（`f=24`/`32` 时必填；`f=100` 时可为 0）。
+        width: u32,
+        /// 像素高（`f=24`/`32` 时必填；`f=100` 时可为 0）。
+        height: u32,
+        /// 已解开 base64 的原始字节。
+        data: Vec<u8>,
+        /// `a=T` 时附带的放置信息。
+        placement: Option<ImagePlacement>,
+    },
+    /// 放置已传输的图片（`a=p`）。
+    Place(ImagePlacement),
+    /// 删除图片或放置（`a=d` 或清屏）。
+    Delete(ImageDelete),
 }
 
 /// 是否为打开请求接受的远端路径：绝对路径，不含 `..` 段和控制字符。
@@ -627,6 +779,63 @@ pub enum ToHelper {
         /// 标签号。
         tab: u16,
     },
+    /// 新建一个程序在远端主机上运行的终端：辅助进程不打开伪终端，输入和输出由主程序传送，见
+    /// [`RemoteRequest`] 和 [`RemoteEvent`]。其余的字段同 [`ToHelper::Spawn`]。
+    SpawnRemote {
+        /// 标签号。
+        tab: u16,
+        /// 在远端运行的命令，其中的 [`REMOTE_NONCE`](crate::scripts::REMOTE_NONCE) 由辅助进程换成
+        /// 随机数。
+        command: Vec<u8>,
+        /// 回滚缓冲最多多少行。
+        scrollback: u32,
+        /// 尺寸。
+        size: Size,
+        /// 命令运行前先写进终端的内容。
+        banner: Vec<u8>,
+        /// 上次的输出。
+        replay: Vec<u8>,
+        /// 保存最近输出的文件。
+        record: Option<Vec<u8>>,
+    },
+    /// 远端的终端有了变化。终端已经关闭时忽略。
+    Remote {
+        /// 标签号。
+        tab: u16,
+        /// 变化。
+        event: RemoteEvent,
+    },
+}
+
+/// 主程序转告的远端终端的变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteEvent {
+    /// 输出。处理完以后以 [`RemoteRequest::Read`] 回答。
+    Output(Vec<u8>),
+    /// 又有这么多字节的输入写进了远端的伪终端。
+    Written(u32),
+    /// 命令以这个退出码结束，或与远端的连接已断开（`None`）。此前的输出都已发出。
+    End(Option<i32>),
+}
+
+/// 辅助进程请主程序对远端的终端做的事。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteRequest {
+    /// 打开终端并运行命令，是每个终端的第一个请求。
+    Start {
+        /// 命令。
+        command: Vec<u8>,
+        /// 尺寸。
+        size: Size,
+    },
+    /// 写进伪终端的字节。
+    Input(Vec<u8>),
+    /// 修改尺寸。
+    Resize(Size),
+    /// 又处理完了这么多字节的输出。
+    Read(u32),
+    /// 结束命令，是每个终端的最后一个请求。命令已经结束时没有效果。
+    Close,
 }
 
 /// 辅助进程发给主程序的消息。
@@ -698,8 +907,11 @@ pub enum FromHelper {
         tab: u16,
         /// 退出码；被信号终止时为 128 加信号编号。
         code: i32,
+        /// 终止程序的信号编号。不是被信号终止、或平台没有信号时为 `None`。
+        signal: Option<u8>,
     },
-    /// 伪终端断开了，shell 还在运行：输入到不了程序，也不会再有新的输出。
+    /// 伪终端断开了，shell 还在运行：输入到不了程序，也不会再有新的输出。远端的终端在连接断开时
+    /// 也发送该消息，其中的程序随连接结束。
     ///
     /// 终端的内容仍然保留，可以继续获取回滚。其中的进程不会自动结束，直到主程序发送
     /// [`ToHelper::Close`]；shell 在此之前退出时随后还会发 [`FromHelper::Exited`]。
@@ -717,6 +929,13 @@ pub enum FromHelper {
         program: String,
         /// 系统给出的错误说明；[`StartFailure::NotFound`] 时为空。
         error: String,
+    },
+    /// 对远端终端的请求，见 [`ToHelper::SpawnRemote`]。
+    Remote {
+        /// 标签号。
+        tab: u16,
+        /// 请求。
+        request: RemoteRequest,
     },
 }
 

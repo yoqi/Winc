@@ -74,7 +74,7 @@ fn folder_icon(name: &str, is_dir: bool) -> Option<Snapshot> {
         if is_dir {
             return Some(tint(&icons.folder, icons.folder_color));
         }
-        let (glyph, [dark, light]) = crate::theme::file_kind(name);
+        let (glyph, [dark, light]) = winc_theme::file_kind(name);
         let image = &icons.files.iter().find(|(g, _)| *g == glyph)?.1;
         Some(tint(
             image,
@@ -157,18 +157,6 @@ pub fn folder_entries(dir: &Path, current: &Path) -> Vec<FolderEntry> {
         )));
     }
     entries
-}
-
-/// 返回点击路径中 `crumb` 一段时应列出的目录。
-///
-/// 目录段列出该目录自身，当前文件段（`crumb == current`）列出该文件所在的目录；文件没有
-/// 上级目录时返回 `None`。
-fn crumb_folder<'a>(crumb: &'a Path, current: &Path) -> Option<&'a Path> {
-    if crumb == current {
-        crumb.parent()
-    } else {
-        Some(crumb)
-    }
 }
 
 /// 等目录读好后要弹出的系统目录菜单：点的是路径的第几段、它的目录、当前文件和弹出的位置。
@@ -267,13 +255,25 @@ pub(in crate::app) fn macos_folder_items(
 }
 
 impl App {
-    /// 返回状态栏路径所对应的文件。差异标签优先使用右侧文件，其次使用左侧文件。
+    /// 返回状态栏路径所对应的文件。差异标签优先使用右侧文件，其次使用左侧文件，插件页面使用它
+    /// 所示的文件。
+    ///
+    /// 插件页面的文件在已打开的目录之外，并且插件设置了标题时返回 `None`，状态栏显示标题。
     fn crumb_path(&self) -> Option<&Path> {
         let doc = self.editor.active()?;
-        doc.path.as_deref().or_else(|| {
-            let diff = doc.diff.as_deref()?;
-            diff.new.path.as_deref().or(diff.old.path.as_deref())
-        })
+        let diff = doc.diff.as_deref();
+        (doc.path.as_deref())
+            .or_else(|| diff?.new.path.as_deref().or(diff?.old.path.as_deref()))
+            .or_else(|| {
+                let file = self.plugin_page_file(doc.id)?;
+                // 插件没有设置标题时，标签标题是文件名。
+                let titled = doc.name() != winc_editor::display_name(file);
+                let inside = self.editor.workspace.as_ref().is_some_and(|ws| {
+                    let mut folders = std::iter::once(&ws.root).chain(ws.extra_folders());
+                    folders.any(|folder| file.starts_with(folder))
+                });
+                (!titled || inside).then_some(file)
+            })
     }
 
     /// 返回当前文件在状态栏上显示的路径段；没有活动文档时返回空列表。
@@ -288,8 +288,11 @@ impl App {
         match (self.crumb_path(), &self.editor.workspace) {
             (Some(path), Some(ws)) if path.starts_with(&ws.root) => {
                 let mut at = ws.root.clone();
+                // 远程目录在状态栏左侧已有独立的主机胶囊，面包屑首段只写目录名，避免重复显示主机标记。
+                let root_name = crate::app::git::worktree::remote_folder_name(&ws.root)
+                    .unwrap_or_else(|| ws.name.clone());
                 let mut crumbs = vec![Crumb {
-                    name: ws.name.clone(),
+                    name: root_name,
                     path: Some(at.clone()),
                 }];
                 for part in path.strip_prefix(&ws.root).into_iter().flat_map(Path::iter) {
@@ -396,18 +399,29 @@ impl App {
     /// [`UserEvent::FolderItem`]，没有系统菜单时（macOS 以外的平台、远端的目录，以及没有窗口的
     /// 测试中）在窗口中画出同样的菜单（`PopupRow::Entry`）。
     pub(in crate::app) fn open_crumb_menu(&mut self, index: usize) {
-        let Some(current) = self.crumb_path().map(Path::to_path_buf) else {
-            return;
-        };
-        let Some(path) = self.crumbs().into_iter().nth(index).and_then(|c| c.path) else {
-            return;
-        };
-        let Some(dir) = crumb_folder(&path, &current) else {
-            return;
-        };
         let Some(&(rect, _)) = self.hits.crumbs.iter().find(|&&(_, i)| i == index) else {
             return;
         };
+        let Some(crumb) = self.crumbs().into_iter().nth(index) else {
+            return;
+        };
+        let current = self.crumb_path().map(Path::to_path_buf);
+        // 点击当前文件项（含未命名文件）时展示当前文件的大纲菜单；点击上级目录项时列出目录内容。
+        if crumb.path.is_none() || crumb.path == current {
+            self.ensure_outline_ready();
+            self.open_button_menu(
+                MenuButton::Crumb(index),
+                crate::app::input::context_menu::MenuTarget::FileOutline,
+                (rect.x - MENU_TITLE_INSET, rect.y),
+            );
+            let bar = self.layout.status;
+            self.align_popup(rect.x, Some((bar.y, bar.bottom())));
+            return;
+        }
+        let (Some(current), Some(path)) = (current, crumb.path) else {
+            return;
+        };
+        let dir = path.as_path();
 
         // 远端的目录在后台读取，系统菜单打开期间无法换上内容：在窗口中画出菜单。
         let own = winc_backend::is_remote(dir) || self.window.handle.is_none();
@@ -416,10 +430,13 @@ impl App {
             popup.levels[0] = folder_level(dir);
             popup.current = Some(current);
             self.overlays.context_menu = Some(ContextMenu {
+                providers: None,
                 target: crate::app::input::context_menu::MenuTarget::Folder,
+                log_root: None,
                 entries: Vec::new(),
                 branches: Vec::new(),
                 stashes: Vec::new(),
+                tags: Vec::new(),
                 recent: Vec::new(),
                 popup: Some(popup),
             });
@@ -460,8 +477,8 @@ impl App {
         let _ = (dir, rect);
     }
 
-    /// 后台读好了目录 `listed`：其中有等着弹出的系统目录菜单的那一级时弹出它，菜单关闭后才
-    /// 返回；返回其余的目录。期间换了当前文件时不弹出。
+    /// 后台读好了目录 `listed`：其中有等着弹出的系统目录菜单的那一级时安排弹出它（菜单在下一轮
+    /// 主运行循环中弹出），返回其余的目录。期间换了当前文件时不弹出。
     #[cfg(target_os = "macos")]
     pub(in crate::app) fn show_crumb_menu(
         &mut self,
@@ -488,7 +505,31 @@ impl App {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner))
             .push(top);
-            crate::macos::popup_folder_menu(&window, &pending.dir, &pending.current, pending.at);
+            let id = self.overlays.begin_native_menu();
+            let proxy = self.link.proxy.clone();
+            let shown = crate::macos::popup_folder_menu(
+                &window,
+                &pending.dir,
+                &pending.current,
+                pending.at,
+                move || {
+                    FOLDER_ICONS.set(None);
+                    MENU_SESSION.fetch_add(1, Relaxed);
+                    (PREFETCHED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner))
+                    .clear();
+                    if let Some(proxy) = &proxy {
+                        let _ = proxy.send_event(UserEvent::NativeMenuClosed(id));
+                    }
+                },
+            );
+            if shown {
+                return listed;
+            }
+            if self.overlays.native_menu == Some(id) {
+                self.overlays.native_menu = None;
+            }
             FOLDER_ICONS.set(None);
             MENU_SESSION.fetch_add(1, Relaxed);
             (PREFETCHED

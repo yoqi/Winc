@@ -127,6 +127,12 @@ fn line_commands_run_once_per_group_of_lines() {
     run(&mut d, Command::DeleteLine);
     assert_eq!(text(&d), "3");
     assert!(!d.has_cursors());
+
+    // 最后一个光标在空行上时，空行也随整块移动。
+    let mut d = doc("x\r\n\r\ny", &[0, 3]);
+    run(&mut d, Command::MoveLines { down: true });
+    assert_eq!(text(&d), "y\r\nx\r\n");
+    assert_eq!(heads(&d), [3, 6]);
 }
 
 #[test]
@@ -217,4 +223,19 @@ fn assigning_the_selection_drops_the_other_cursors() {
     let t = winc_core::edit::replace_selection(&d.text, Selection::point(4), "x", EditKind::Other);
     d.apply(t);
     assert!(!d.has_cursors());
+}
+
+#[test]
+fn vertical_motion_and_rectangles_follow_wide_character_boundaries() {
+    let mut d = doc("中文\nabcd", &[2]);
+    d.set_advance(winc_core::text::Advance::measured(77., 64., 1.));
+    d.move_vertically(1, false, 4);
+    assert_eq!(d.selection.head, 5);
+    d.move_vertically(-1, false, 4);
+    assert_eq!(d.selection.head, 2);
+    d.select_columns_units((0, 77), (1, 154), 4);
+    assert_eq!(
+        d.selections().0,
+        [Selection::new(1, 2), Selection::new(4, 5)]
+    );
 }

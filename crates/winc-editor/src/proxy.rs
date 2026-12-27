@@ -20,17 +20,33 @@ use crate::tools::shell::process;
 struct Settings {
     follow: bool,
     custom: Option<String>,
+    git: bool,
+    ai: bool,
 }
 
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
     follow: true,
     custom: None,
+    git: true,
+    ai: true,
 });
+
+/// 可以单独关闭代理的联网命令。
+#[derive(Clone, Copy)]
+pub enum Scope {
+    /// 用户自己的 `git` 命令。
+    Git,
+    /// AI 请求。
+    Ai,
+}
 
 /// 采用新的代理设置。系统代理只在后台准备联网命令时读取。
 pub fn configure(config: &Config) {
     *SETTINGS.lock().unwrap_or_else(PoisonError::into_inner) = Settings::from_config(config);
 }
+
+/// 不经过代理的本机地址。
+const LOOPBACK: &str = "localhost,127.0.0.1,::1";
 
 /// 系统的代理设置中联网的命令用得上的部分。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -76,7 +92,12 @@ impl SystemProxy {
 /// `*.example.com`、`*example.com` 去掉通配符成为后缀；地址前缀 `10.*`、`192.168.*` 和不完整的
 /// 网段 `169.254/16` 补成完整的网段（见 [`network`]）。写不成 `no_proxy` 的条目（`172.2*`、
 /// Windows 的 `<local>`）略去，这些地址仍经过代理。
+///
+/// 系统的列表通常不列出本机地址，这里总是加上。Windows 的列表含有 `<-loopback>` 时表示本机地址
+/// 也经过代理，此时不加。
 fn no_proxy(bypass: &[String]) -> String {
+    let through = bypass.iter().any(|entry| entry.trim() == "<-loopback>");
+    let loopback = (!through).then(|| LOOPBACK.to_owned());
     let hosts = bypass.iter().filter_map(|entry| {
         let entry = entry.trim();
         if let Some(network) = network(entry) {
@@ -86,7 +107,11 @@ fn no_proxy(bypass: &[String]) -> String {
         let plain = !host.is_empty() && !host.contains(['*', '/', '<']);
         plain.then(|| host.to_owned())
     });
-    hosts.collect::<Vec<_>>().join(",")
+    loopback
+        .into_iter()
+        .chain(hosts)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// 把写成地址前缀的例外换成网段：`10.*` 是 `10.0.0.0/8`，`192.168.*` 是 `192.168.0.0/16`，
@@ -261,6 +286,25 @@ pub fn apply(command: &mut Command) {
     settings.apply(command, |var| std::env::var_os(var));
 }
 
+/// 为 `command` 设置代理。`scope` 的开关关闭时不设代理，并去掉命令上的代理变量。
+pub fn apply_for(command: &mut Command, scope: Scope) {
+    let settings = SETTINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let on = match scope {
+        Scope::Git => settings.git,
+        Scope::Ai => settings.ai,
+    };
+    if on {
+        settings.apply(command, |var| std::env::var_os(var));
+    } else {
+        for name in PROXY_VARS {
+            command.env_remove(name);
+        }
+    }
+}
+
 impl Settings {
     fn from_config(config: &Config) -> Self {
         let custom = config
@@ -270,6 +314,8 @@ impl Settings {
         Self {
             follow: config.system_proxy != Some(false),
             custom: custom.map(std::borrow::Cow::into_owned),
+            git: config.network_proxy_git != Some(false),
+            ai: config.network_proxy_ai != Some(false),
         }
     }
 
@@ -309,12 +355,26 @@ fn configured_with(command: &Command, inherited: impl Fn(&str) -> Option<OsStrin
         .any(|name| variable(command, name, &inherited).is_some_and(|value| !value.is_empty()))
 }
 
-/// 系统代理只补充没有代理变量的命令。
+/// 系统代理只补充没有代理变量的命令，已有的例外列表接在系统的例外之后。
 fn apply_system(command: &mut Command, inherited: impl Fn(&str) -> Option<OsString>) {
-    if !configured_with(command, inherited) {
-        for (name, value) in cached_proxy().vars() {
-            command.env(name, value);
+    if configured_with(command, &inherited) {
+        return;
+    }
+    let own = variable(command, "no_proxy", &inherited)
+        .or_else(|| variable(command, "NO_PROXY", &inherited))
+        .filter(|own| !own.is_empty());
+    for (name, value) in cached_proxy().vars() {
+        let mut value = OsString::from(value);
+        if let Some(own) = own.as_ref().filter(|_| name == "no_proxy") {
+            // 单独的 `*` 表示全部地址，和其他条目写在一起时不起作用。
+            if own == "*" {
+                value.clear();
+            } else {
+                value.push(",");
+            }
+            value.push(own);
         }
+        command.env(name, value);
     }
 }
 
@@ -330,8 +390,7 @@ fn apply_custom(
         }
     }
     if variable(command, "no_proxy", &inherited).is_none() {
-        let bypass = variable(command, "NO_PROXY", &inherited)
-            .unwrap_or_else(|| "localhost,127.0.0.1,::1".into());
+        let bypass = variable(command, "NO_PROXY", &inherited).unwrap_or_else(|| LOOPBACK.into());
         command.env("no_proxy", bypass);
     }
 }

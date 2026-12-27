@@ -78,16 +78,21 @@ impl App {
         let tree = self.git.log.tree.as_ref()?;
         self.editor.document(self.git.log.preview?)?;
         let source = &tree.source;
-        let (old, new) = match &view.compare {
-            Some(compare) => (Some(compare.from.as_str()), compare.to.as_str()),
+        let (old, new, worktree) = match &view.compare {
+            Some(compare) => (
+                Some(compare.from.as_str()),
+                compare.to.as_str(),
+                compare.worktree,
+            ),
             None => {
                 let details = view.details.as_ref()?;
-                (details.base.as_deref(), details.oid.as_str())
+                (details.base.as_deref(), details.oid.as_str(), false)
             }
         };
-        let same = view.root.as_deref() == Some(source.root.as_path())
+        let same = view.selected_root() == Some(source.root.as_path())
             && source.old.as_deref() == old
-            && source.new == new;
+            && source.new == new
+            && source.worktree == worktree;
         same.then_some(tree.selected)
     }
 
@@ -127,6 +132,7 @@ impl App {
         let shape = self.diff_files_shape();
         let key = RowsKey {
             panel: true,
+            root: Some(source.root.clone()),
             id: source.id(),
             len: source.files.len(),
             shape,
@@ -190,7 +196,10 @@ impl App {
 
     /// 文件栏是否平铺：切换过时按这里记下的，否则同提交视图。
     pub(crate) fn diff_files_flat(&self) -> bool {
-        !self.state.diff_files_tree.unwrap_or(self.state.commit_tree)
+        !self
+            .state
+            .diff_files_tree
+            .unwrap_or_else(|| self.git_commit_tree_on())
     }
 
     /// 在平铺与树之间切换文件栏，记进状态文件；正在看的文件保持露出。

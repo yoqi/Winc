@@ -3,6 +3,7 @@
 use super::*;
 use winc_pty::width::{char_width, is_emoji_tail};
 
+use crate::view::editor::ligature_at;
 use crate::view::shaped::{self, SHAPED_RUN};
 
 /// 一段文字绘制用的颜色（见 [`Colors::style`]）。
@@ -25,10 +26,66 @@ pub(super) fn is_shape(c: char) -> bool {
     matches!(c, '\u{2500}'..='\u{259f}' | '\u{e0b0}'..='\u{e0d7}')
 }
 
+/// 字符 `c` 是否是可向右侧空格借宽的 Unicode 私有区图标（Nerd Font 等），不含拼接图形。
+fn is_private_use(c: char) -> bool {
+    !is_shape(c)
+        && matches!(
+            c,
+            '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}'
+        )
+}
+
+/// 私有区图标占据 1 格且紧邻的下一格为空格、背景与选区一致时，允许向右侧借用 1 格宽度。
+#[allow(clippy::too_many_arguments)]
+fn spare_cell(
+    c: char,
+    w: usize,
+    col: usize,
+    part_idx: usize,
+    after: &str,
+    parts: &[Segment<'_>],
+    styles: &[Paint],
+    marks: &[(usize, usize, Color)],
+    cell: f32,
+    row_width: f32,
+) -> usize {
+    if w != 1 || !is_private_use(c) {
+        return 0;
+    }
+    let next = col + 1;
+    if (next as f32 + 1.0) * cell > row_width + 0.5 {
+        return 0;
+    }
+    if marks
+        .iter()
+        .any(|&(s, e, _)| (s..e).contains(&col) != (s..e).contains(&next))
+    {
+        return 0;
+    }
+    if let Some((next_ch, _)) = cells(after).find(|&(_, w)| w > 0) {
+        return usize::from(next_ch == ' ');
+    }
+    let current_bg = styles[part_idx].bg;
+    if let Some((next_part, next_style)) = parts.get(part_idx + 1).zip(styles.get(part_idx + 1))
+        && next_part.start == next
+    {
+        let clean = next_style.bg == current_bg
+            && next_part.style.attrs.underline() == Underline::None
+            && !next_part.style.attrs.has(Attrs::STRIKE);
+        return usize::from(
+            clean
+                && cells(next_part.text)
+                    .find(|&(_, w)| w > 0)
+                    .is_some_and(|(ch, _)| ch == ' '),
+        );
+    }
+    usize::from(current_bg.is_none())
+}
+
 /// 把终端的颜色换成界面颜色。
 pub(super) struct Colors<'a> {
     /// 绘制用的配色。
-    pub(super) p: &'a crate::theme::Palette,
+    pub(super) p: &'a winc_theme::Palette,
     /// 整屏反色（DECSCNM）。
     pub(super) reverse: bool,
     /// 对比度保护的最低对比度（0 表示关）。
@@ -40,17 +97,17 @@ pub(super) struct Colors<'a> {
 impl Colors<'_> {
     fn default_fg(&self) -> Color {
         if self.reverse {
-            self.p.editor_bg
+            self.p.terminal_bg
         } else {
-            self.p.syntax_text
+            self.p.terminal_fg
         }
     }
 
     pub(super) fn default_bg(&self) -> Color {
         if self.reverse {
-            self.p.syntax_text
+            self.p.terminal_fg
         } else {
-            self.p.editor_bg
+            self.p.terminal_bg
         }
     }
 
@@ -205,7 +262,9 @@ pub(super) fn draw_line(
         frame.rect_clipped(rect, 0.0, color, clip);
     }
 
-    for (part, &Paint { fg, shape, .. }) in parts.iter().zip(&styles) {
+    let ligatures = app.config.editor_font_ligatures == Some(true);
+    let mut chars: Vec<char> = Vec::new();
+    for (part_idx, (part, &Paint { fg, shape, .. })) in parts.iter().zip(&styles).enumerate() {
         let attrs = part.style.attrs;
         let mut font = Font::new(TERMINAL_FONT, size);
         if attrs.has(Attrs::BOLD) {
@@ -218,46 +277,92 @@ pub(super) fn draw_line(
         // 当前字符在 `part.text` 中的字节偏移。emoji 序列随首字符整体绘制；
         // `joined` 之前的字符已经绘制。
         let (mut offset, mut joined) = (0, 0);
+        // 当前字符在 `part.text` 中的字符序号。
+        let mut index = 0;
         if !attrs.has(Attrs::HIDDEN) {
-            for (c, w) in cells(part.text) {
-                let rest = &part.text[offset..];
-                offset += c.len_utf8();
-                if offset <= joined {
-                    col += w;
-                    continue;
+            if !part.text.is_empty()
+                && part.text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                && (!ligatures || !part.text.bytes().any(|b| b.is_ascii_punctuation()))
+            {
+                frame.cell_ascii_run(
+                    font,
+                    (x_of(part.start), baseline),
+                    cell,
+                    part.text,
+                    fg,
+                    clip,
+                );
+            } else {
+                if ligatures {
+                    chars.clear();
+                    chars.extend(part.text.chars());
                 }
-                if w == 0 {
-                    if !is_emoji_tail(c) {
-                        let at = base.map(|(at, cells)| (x_of(at), cells));
-                        draw_mark(frame, (font, cell), (at, x_of(col), baseline), c, fg, clip);
+                for (c, w) in cells(part.text) {
+                    index += 1;
+                    let rest = &part.text[offset..];
+                    offset += c.len_utf8();
+                    if offset <= joined {
+                        col += w;
+                        continue;
                     }
-                    continue;
-                }
-                base = Some((col, w));
-                let at = Rect::new(x_of(col), row.y, w as f32 * cell, row.h);
-                let fg = if is_shape(c) { shape } else { fg };
-                let start = (x_of(col), baseline);
-                if let Some(drawn) = draw_shaped(frame, (font, cell), start, rest, true, fg, clip) {
-                    joined = offset - c.len_utf8() + drawn;
+                    if w == 0 {
+                        if !is_emoji_tail(c) {
+                            let at = base.map(|(at, cells)| (x_of(at), cells));
+                            draw_mark(frame, (font, cell), (at, x_of(col), baseline), c, fg, clip);
+                        }
+                        continue;
+                    }
+                    base = Some((col, w));
+                    let at = Rect::new(x_of(col), row.y, w as f32 * cell, row.h);
+                    let fg = if is_shape(c) { shape } else { fg };
+                    let start = (x_of(col), baseline);
+                    // 连字只含单格的 ASCII 符号，字节数、字符数和格数相同，且不越出本段的样式。
+                    if ligatures
+                        && let Some(end) =
+                            ligature_at(&chars, index - 1, (chars.len(), chars.len()))
+                    {
+                        let len = end - (index - 1);
+                        if frame.cell_ligatures(font, start, cell, &rest[..len], fg, clip) {
+                            joined = offset - c.len_utf8() + len;
+                            base = Some((col + len - 1, 1));
+                            col += w;
+                            continue;
+                        }
+                    }
+                    if let Some(drawn) =
+                        draw_shaped(frame, (font, cell), start, rest, true, fg, clip)
+                    {
+                        joined = offset - c.len_utf8() + drawn;
+                        col += w;
+                        continue;
+                    }
+                    // 序列占其中各字符的格数之和：国旗的两个区域指示符各占一格。
+                    let whole = sequence_prefix(rest).filter(|unit| {
+                        let span = cells(unit).map(|(_, w)| w).sum();
+                        let x = x_of(col);
+                        frame.cell_sequence(size, (x, baseline), cell, span, unit, fg, clip)
+                    });
+                    if let Some(unit) = whole {
+                        joined = offset - c.len_utf8() + unit.len();
+                    } else if c != ' ' && !draw_cell_graphic(frame, c, at, fg, clip) {
+                        let at = (x_of(col), baseline);
+                        let spare = spare_cell(
+                            c,
+                            w,
+                            col,
+                            part_idx,
+                            &part.text[offset..],
+                            &parts,
+                            &styles,
+                            marks,
+                            cell,
+                            row.w,
+                        );
+                        let span = cpui_render::CellSpan::new(w).with_spare(spare);
+                        frame.cell_char_in(font, at, cell, span, c, fg, clip);
+                    }
                     col += w;
-                    continue;
                 }
-                // 序列占其中各字符的格数之和：国旗的两个区域指示符各占一格。
-                let whole = sequence_prefix(rest).filter(|unit| {
-                    let span = cells(unit).map(|(_, w)| w).sum();
-                    let x = x_of(col);
-                    frame.cell_sequence(size, (x, baseline), cell, span, unit, fg, clip)
-                });
-                if let Some(unit) = whole {
-                    joined = offset - c.len_utf8() + unit.len();
-                } else if c != ' '
-                    && !draw_block_element(frame, c, at, fg, clip)
-                    && !super::powerline::draw_powerline(frame, c, at, fg, clip)
-                {
-                    let at = (x_of(col), baseline);
-                    frame.cell_char(font, at, cell, w, c, fg, clip);
-                }
-                col += w;
             }
         }
         let span = |y: f32, h: f32| {
@@ -398,6 +503,13 @@ pub(super) fn block_parts(c: char, mut part: impl FnMut([f32; 4], f32)) -> bool 
     true
 }
 
+/// 按矢量方式绘制制表符、方块元素或 Powerline 分隔符；普通文字字符返回假。
+fn draw_cell_graphic(frame: &mut Frame<'_>, c: char, at: Rect, color: Color, clip: Rect) -> bool {
+    super::box_drawing::draw_box_drawing(frame, c, at, color, clip)
+        || draw_block_element(frame, c, at, color, clip)
+        || super::powerline::draw_powerline(frame, c, at, color, clip)
+}
+
 /// 在格子 `at` 内绘制方块元素 `c`，相邻格子之间没有缝隙；其他字符不绘制并返回假。
 ///
 /// 字体的字形通常低于行高，直接绘制时上下两行之间会露出底色。
@@ -485,7 +597,7 @@ pub(super) fn draw_cursor(
     let (caret, ink) = if colors.reverse {
         (colors.default_fg(), colors.default_bg())
     } else {
-        (app.palette.caret, app.palette.editor_bg)
+        (colors.p.terminal_cursor, colors.p.terminal_cursor_text)
     };
     let (ascent, descent) = (app.metrics.terminal.ascent, app.metrics.terminal.descent);
     let baseline = baseline_in(at, ascent, descent);
@@ -583,7 +695,7 @@ fn draw_cluster(
     clip: Rect,
 ) {
     let attrs = cluster.style.attrs;
-    if attrs.has(Attrs::HIDDEN) || draw_block_element(frame, cluster.base, at, color, clip) {
+    if attrs.has(Attrs::HIDDEN) || draw_cell_graphic(frame, cluster.base, at, color, clip) {
         return;
     }
     let (cell, size) = (app.metrics.terminal_cell, app.fonts.terminal);
@@ -668,7 +780,7 @@ pub(super) fn draw_preedit(
     frame.surface_clipped(
         Rect::new(x, y, width, app.fonts.terminal_line_height),
         0.0,
-        p.editor_bg,
+        p.terminal_bg,
         clip,
     );
     let mut px = x;
@@ -679,7 +791,15 @@ pub(super) fn draw_preedit(
         if col >= joined {
             let at = (px, baseline);
             let drawn = crate::view::editor::draw_grid_char;
-            joined = col + drawn(frame, font, at, (&chars, col), p.text, clip);
+            joined = col
+                + drawn(
+                    frame,
+                    (font.0, cell, width as f32 * cell),
+                    at,
+                    (&chars, col),
+                    p.terminal_preedit,
+                    clip,
+                );
         }
         px += width as f32 * cell;
     }
@@ -693,7 +813,209 @@ pub(super) fn draw_preedit(
     if app.blink.visible {
         let lh = app.fonts.terminal_line_height;
         let bar = Rect::new(at.round(), y + 1.0, 2.0, lh - 2.0);
-        frame.rect_clipped(bar, 1.0, p.caret, clip);
+        frame.rect_clipped(bar, 1.0, p.terminal_cursor, clip);
     }
     Some(at)
+}
+
+/// 绘制终端内联图片（Kitty 图形协议）。
+///
+/// `below_text` 为真时只画 `z < 0` 的图片（位于文字下方），为假时只画 `z >= 0` 的图片（位于文字上方）。
+pub(super) fn draw_images(
+    frame: &mut Frame<'_>,
+    tab: &TermTab,
+    grid: Rect,
+    clip: Rect,
+    (cell, lh): (f32, f32),
+    (first, origin): (u64, f32),
+    below_text: bool,
+) {
+    let alt = tab.modes.has(Modes::ALT_SCREEN);
+    let scale = frame.scale().max(1.0);
+    for (placement, img) in tab.images.iter_visible(alt, below_text) {
+        let anchor = if placement.alt {
+            tab.history.1 + placement.line
+        } else {
+            placement.line
+        };
+        let display_row = tab.display_of(anchor);
+        if matches!(tab.row_at(display_row), Some(ViewRow::Fold(..))) {
+            continue;
+        }
+        let x = grid.x + f32::from(placement.col) * cell + f32::from(placement.cell_x) / scale;
+        let y = origin
+            + (display_row as i64 - first as i64) as f32 * lh
+            + f32::from(placement.cell_y) / scale;
+        let box_w = f32::from(placement.cols.max(1)) * cell;
+        let box_h = f32::from(placement.rows.max(1)) * lh;
+
+        let (orig_w, orig_h) = img.original;
+        let sx = placement.src_x.min(orig_w);
+        let sy = placement.src_y.min(orig_h);
+        let sw = if placement.src_w > 0 {
+            placement.src_w.min(orig_w.saturating_sub(sx))
+        } else {
+            orig_w.saturating_sub(sx)
+        };
+        let sh = if placement.src_h > 0 {
+            placement.src_h.min(orig_h.saturating_sub(sy))
+        } else {
+            orig_h.saturating_sub(sy)
+        };
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+
+        // 显式指定了 `c`/`r` 时在占格矩形内等比缩放；未指定时按 1:1 物理像素绘制（不放大模糊小图）。
+        let (draw_w, draw_h) = if placement.fit_cells {
+            let aspect = sw as f32 / sh as f32;
+            if box_w / box_h > aspect {
+                (box_h * aspect, box_h)
+            } else {
+                (box_w, box_w / aspect)
+            }
+        } else {
+            let nat_w = sw as f32 / scale;
+            let nat_h = sh as f32 / scale;
+            if nat_w <= box_w && nat_h <= box_h {
+                (nat_w, nat_h)
+            } else {
+                let s = (box_w / nat_w).min(box_h / nat_h);
+                (nat_w * s, nat_h * s)
+            }
+        };
+        let rect = Rect::new(x, y, draw_w, draw_h);
+        let visible = rect.intersect(clip);
+        if visible.w <= 0.0 || visible.h <= 0.0 {
+            continue;
+        }
+
+        let px = &img.pixels;
+        let full_source = sx == 0 && sy == 0 && sw == orig_w && sh == orig_h;
+        if full_source {
+            let phys_w = (rect.w * scale).round().max(1.0) as u32;
+            let phys_h = (rect.h * scale).round().max(1.0) as u32;
+            img.blit_scaled(phys_w, phys_h, |src| {
+                if phys_w == src.width && phys_h == src.height {
+                    frame.pixels((rect.x, rect.y), src.width, src.height, &src.rgba, clip);
+                } else {
+                    frame.pixels_scaled(rect, src.width, src.height, &src.rgba, clip);
+                }
+            });
+        } else {
+            let map = |v: u32, orig: u32, cur: u32| -> u32 {
+                if orig == 0 {
+                    0
+                } else {
+                    ((u64::from(v) * u64::from(cur)) / u64::from(orig)) as u32
+                }
+            };
+            let cx = map(sx, orig_w, px.width).min(px.width.saturating_sub(1));
+            let cy = map(sy, orig_h, px.height).min(px.height.saturating_sub(1));
+            let cw = map(sw, orig_w, px.width)
+                .max(1)
+                .min(px.width.saturating_sub(cx));
+            let ch = map(sh, orig_h, px.height)
+                .max(1)
+                .min(px.height.saturating_sub(cy));
+            let stride = px.width as usize * 4;
+            let mut crop = Vec::with_capacity(cw as usize * ch as usize * 4);
+            for row_i in cy..cy + ch {
+                let start = row_i as usize * stride + cx as usize * 4;
+                crop.extend_from_slice(&px.rgba[start..start + cw as usize * 4]);
+            }
+            frame.pixels_scaled(rect, cw, ch, &crop, clip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_pty::Style;
+
+    fn paint(bg: Option<Color>) -> Paint {
+        Paint {
+            fg: Color::hex(0xffffff),
+            shape: Color::hex(0xffffff),
+            bg,
+        }
+    }
+
+    #[test]
+    fn pua_icons_borrow_only_compatible_trailing_space() {
+        let icon = '\u{f179}'; // Nerd Font Apple icon
+        let style = Style::default();
+        let seg = |start, end, text, style| Segment {
+            start,
+            end,
+            text,
+            style,
+        };
+
+        // 1. Same segment with trailing space -> borrows 1 cell.
+        let parts = [seg(0, 2, "\u{f179} ", style)];
+        let styles = [paint(None)];
+        assert_eq!(
+            spare_cell(icon, 1, 0, 0, " ", &parts, &styles, &[], 10.0, 100.0),
+            1
+        );
+
+        // 2. Non-space next char -> does not borrow.
+        let parts_tight = [seg(0, 2, "\u{f179}a", style)];
+        assert_eq!(
+            spare_cell(icon, 1, 0, 0, "a", &parts_tight, &styles, &[], 10.0, 100.0),
+            0
+        );
+
+        // 3. Next segment starts with space & same bg -> borrows; different bg -> does not.
+        let parts_split = [seg(0, 1, "\u{f179}", style), seg(1, 2, " ", style)];
+        assert_eq!(
+            spare_cell(
+                icon,
+                1,
+                0,
+                0,
+                "",
+                &parts_split,
+                &[paint(None), paint(None)],
+                &[],
+                10.0,
+                100.0,
+            ),
+            1
+        );
+        assert_eq!(
+            spare_cell(
+                icon,
+                1,
+                0,
+                0,
+                "",
+                &parts_split,
+                &[paint(None), paint(Some(Color::hex(0x222222)))],
+                &[],
+                10.0,
+                100.0,
+            ),
+            0
+        );
+
+        // 4. Selection mark boundary between col 0 and col 1 -> does not borrow.
+        let mark = [(1, 2, Color::hex(0x336699))];
+        assert_eq!(
+            spare_cell(icon, 1, 0, 0, " ", &parts, &styles, &mark, 10.0, 100.0),
+            0
+        );
+
+        // 5. Powerline shape and last column of row -> do not borrow.
+        assert_eq!(
+            spare_cell('\u{e0b0}', 1, 0, 0, " ", &parts, &styles, &[], 10.0, 100.0),
+            0
+        );
+        assert_eq!(
+            spare_cell(icon, 1, 0, 0, " ", &parts, &styles, &[], 10.0, 10.0),
+            0
+        );
+    }
 }

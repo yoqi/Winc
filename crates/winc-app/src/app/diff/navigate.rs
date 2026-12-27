@@ -20,8 +20,10 @@ impl App {
         let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) else {
             return false;
         };
-        let on_file = view.new.path.is_some()
-            && (view.editing || view.read_caret().is_some_and(|(side, _)| side == RIGHT));
+        let on_file = view
+            .editing
+            .or_else(|| view.read_caret().map(|(side, _)| side))
+            .is_some_and(|side| view.editable_path(side).is_some());
         let run = |app: &mut App| match references {
             true => app.find_references(),
             false => app.go_to_definition(),
@@ -50,16 +52,12 @@ impl App {
     ) -> Option<R> {
         let index = self.editor.active?;
         let id = self.editor.documents[index].id;
+        self.edit_at_read_caret();
         let path = self.editor.documents[index]
             .diff
             .as_deref()?
-            .new
-            .path
-            .clone()?;
-        self.edit_at_read_caret();
-        if !self.editor.documents[index].diff.as_deref()?.editing {
-            return None;
-        }
+            .editing_path()?
+            .to_owned();
         let source = self.diff_source(&path, true)?;
         let source_id = self.editor.documents[source].id;
         self.editor.active = Some(source);
@@ -95,7 +93,7 @@ impl App {
     }
 
     /// 当前标签的差异：普通的差异标签，或「未提交的更改」的当前段（该段还没比较好时没有）。
-    fn active_diff_view(&self) -> Option<&DiffView> {
+    pub(in crate::app) fn active_diff_view(&self) -> Option<&DiffView> {
         if let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) {
             return Some(view);
         }
@@ -108,9 +106,7 @@ impl App {
 
     /// 差异的光标在右侧文件中时，返回该文件的文档（不为此打开文件）。
     pub(in crate::app) fn diff_navigation_doc(&self) -> Option<&Document> {
-        let view = self.active_diff_view().filter(|view| view.editing)?;
-        let path = view.new.path.as_deref()?;
-        (self.editor.documents.iter()).find(|doc| doc.path.as_deref() == Some(path))
+        self.diff_editing_doc(self.active_diff_view()?)
     }
 
     /// 导航的结果到达时核对的当前位置：（文档，光标）。差异的光标在右侧文件中时取该文件的文档，
@@ -128,18 +124,14 @@ impl App {
     pub(crate) fn diff_caret_point(&self) -> Option<(f32, f32)> {
         let doc = self.editor.active()?;
         let view = doc.diff.as_deref()?;
-        let (side, line, col) = match view.read_caret() {
-            _ if view.editing => {
-                let source = self.diff_navigation_doc()?;
-                let (line, col) = source.text().pos_to_line_col(source.selection.head);
-                (RIGHT, line, col)
-            }
-            Some((side, pos)) => {
-                let text = &view.side(side).text;
-                let line = text.char_to_line(pos);
-                (side, line, pos - text.line_to_char(line))
-            }
-            None => return None,
+        let (side, line, col) = if let Some(side) = view.editing {
+            let source = self.diff_editing_doc(view)?;
+            let (line, col) = source.text().pos_to_line_col(source.selection.head);
+            (side, line, col)
+        } else {
+            let (side, pos) = view.read_caret()?;
+            let (line, col) = view.side(side).text.pos_to_line_col(pos);
+            (side, line, col)
         };
         let parts = self.diff_parts(view);
         let lh = self.fonts.line_height;
@@ -153,18 +145,10 @@ impl App {
             row - view.side_scroll(side, pos, f64::from(parts.body.h / lh))
         };
         let y = parts.body.y + top as f32 * lh;
-        let text = &view.side(side).text;
-        let cell = match view.is_wrapping() {
-            true => 0,
-            false => winc_core::text::col_to_cell(
-                text.line(line),
-                col,
-                view.cell_rule(self.editor.tab_width),
-            ),
-        };
+        let units = view.row_x_units(side, line, col, self.editor.active_tab_width());
         let x = parts.panes[side].text.x + DIFF_TEXT_PAD - doc.scroll_x;
         let shown = y >= parts.body.y && y + lh <= parts.body.bottom();
-        shown.then_some((x + cell as f32 * self.metrics.cell, y))
+        shown.then_some((self.metrics.text_x(x).x(units), y))
     }
 
     /// 当前标签是否为右侧显示文件 `path` 的差异。
@@ -178,10 +162,10 @@ impl App {
     pub(in crate::app) fn diff_caret_place(&self) -> Option<(usize, usize)> {
         let index = self.editor.active?;
         let view = self.editor.documents[index].diff.as_deref()?;
-        if view.editing
+        if let Some(side) = view.editing
             && let Some(line) = self.diff_caret_line(index)
         {
-            return Some((RIGHT, line));
+            return Some((side, line));
         }
         if let Some((side, pos)) = view.read_caret() {
             return Some((side, view.side(side).text.char_to_line(pos)));
@@ -207,11 +191,11 @@ impl App {
         };
         let text = &view.side(side).text;
         let line = line.min(text.len_lines().saturating_sub(1));
-        let start = text.line_to_char(line) + col;
+        let start = (text.line_to_char(line) + col).min(text.len_chars());
         let range = (start, (start + len).min(text.len_chars()));
-        view.editing = false;
+        view.editing = None;
         view.read_selection = Some(ReadSelection { side, range });
-        if side == RIGHT
+        if view.editable_path(side).is_some()
             && self
                 .in_diff_navigation(|app| app.jump_to(line, col, len))
                 .is_some()

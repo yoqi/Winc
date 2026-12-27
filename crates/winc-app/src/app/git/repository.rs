@@ -11,7 +11,7 @@ use super::form::{FormKind, FormPlan};
 use super::log::LogConfirmed;
 use crate::app::editor::find::ref_name_field;
 use crate::app::{App, TextField};
-use crate::layout::DialogPart;
+use winc_layout::DialogPart;
 
 impl App {
     /// 在当前目录中初始化仓库，完成后重新查找仓库。
@@ -59,19 +59,22 @@ impl App {
             None => (first.trim(), second.trim()),
         };
         let exists = editing.is_none() && self.git.remote_list.iter().any(|r| r.name == name);
-        let problem = if name.starts_with('-') {
-            Some(t!("git-form-name-leading-dash"))
+        let (problem, problem_in) = if name.starts_with('-') {
+            (Some(t!("git-form-name-leading-dash")), None)
         } else if exists {
-            Some(t!("git-remote-name-exists"))
+            (Some(t!("git-remote-name-exists")), None)
         } else if url.starts_with('-') {
-            Some(t!("git-remote-url-invalid"))
+            (
+                Some(t!("git-remote-url-invalid")),
+                editing.is_none().then_some(DialogPart::Second),
+            )
         } else {
-            None
+            (None, None)
         };
         FormPlan {
             enabled: !name.is_empty() && !url.is_empty() && problem.is_none(),
             problem: problem.map(str::to_owned),
-            problem_in: None,
+            problem_in,
             confirm: if editing.is_some() {
                 t!("git-remote-save-button")
             } else {
@@ -127,7 +130,12 @@ impl App {
     /// 对标签 `name` 执行 `op`；删除前先确认。
     pub(in crate::app) fn run_tag_op(&mut self, op: TagOp, name: String) {
         match op {
-            TagOp::NewBranch => self.open_branch_dialog(Some(name), None),
+            TagOp::NewBranch => {
+                // 与分支同名时写明是标签，否则按分支处理。
+                let shared = self.git.branches.iter().any(|b| b.name == name);
+                let from = if shared { format!("tags/{name}") } else { name };
+                self.open_branch_dialog(Some(from), None);
+            }
             TagOp::Merge => self.git_operate(
                 t!("git-op-merge", name = name.as_str()),
                 move |git, root| {

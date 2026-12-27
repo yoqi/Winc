@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://winc.si"><img alt="Website" src="https://img.shields.io/badge/Website-winc.si-black" /></a>
-  <a href="https://discord.gg/ZKHnRwAW6a"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865f2?logo=discord&logoColor=white" /></a>
+  <a href="https://discord.gg/6jd567tUkH"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865f2?logo=discord&logoColor=white" /></a>
   <a href="https://winc.si/sponsor"><img alt="Sponsor" src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
   <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
@@ -48,21 +48,29 @@ Measured on macOS; results vary with hardware and system load.
 
 | Area | Capabilities |
 | --- | --- |
-| Editing | Multiple cursors, find and replace, split panes, native input methods, smooth scrolling in gigabyte-sized files, and a Vim mode that also works in previews, the file tree, and Git logs |
+| Editing | Multiple cursors, find and replace, split panes, native input methods, smooth scrolling in gigabyte-sized files, interactive color picker, and a Vim mode that also works in previews, the file tree, and Git logs |
 | Syntax | Highlighting for common programming, markup, data, and configuration languages, with lightweight go-to-definition and find usages that need no language server |
+| LSP | Language Server Protocol support with completions, hover, diagnostics, inlay hints, go-to-definition, find references, rename, and code actions, using built-in or project-selected servers |
 | Formatting | Whole-file formatting through rustfmt, Prettier, Black, Ruff, gofmt, and other external tools |
-| Preview | Markdown with math and Mermaid diagrams, images, SVG, PDF and LaTeX (macOS and Windows, and PDF on Linux with poppler-utils), Word documents, and spreadsheets, with the source one click away |
-| Git | Side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging by hunk, committing selected lines, push, a commit graph, and blame |
-| Project | A file tree, quick open, and project search that follows `.gitignore`, in the sidebar or a dialog, with results as a list or a tree |
-| Terminal | An integrated terminal with split panes and tab groups that loads project Python environments automatically; save run configurations in `.winc/run.json`, or run the current Python or shell script in the terminal |
+| Preview | Live-editable Markdown with outline, math, and Mermaid diagrams, plus images, SVG, PDF and LaTeX (macOS and Windows, and PDF on Linux with poppler-utils), Word documents, and spreadsheets, with the source one click away |
+| Git | Multi-repository support, worktrees, side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging area or checkbox commits, hunk staging, push, commit graph with branch tree and working-tree comparison, and blame |
+| Project | A file tree, quick open, and project search that follows `.gitignore` and `files.exclude`, in the sidebar or a dialog, with results as a list or a tree |
+| Terminal | An integrated terminal with split panes, tab groups, independent light/dark theme, and automatic project Python environments; save run configurations in `.winc/run.json`, or run the current Python or shell script in the terminal |
 | Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions |
-| Interface | Sixteen built-in light and dark themes, your own themes from JSON files, and a complete interface in English and Simplified Chinese |
-| Modules | Git, the terminal, and SSH remote can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |
+| Plugins | Extensible plugin system for custom commands, themes, languages, and language servers |
+| Interface | Built-in light and dark themes, custom themes from JSON files, and a complete interface in English, Simplified Chinese, and Traditional Chinese |
+| Modules | Git, the terminal, SSH remote, LSP, and plugins can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |
 | Updates | Signed in-app updates on all three platforms, with the release notes shown after each update |
 
 On touchscreens, tap to press buttons and place the caret, double-tap to select a word, swipe to scroll, drag scrollbars and dividers, and hold for 500 ms to open the context menu. On Windows, the title bar and window edges also respond to touch, with the same snapping as the mouse.
 
 Image, SVG, and PDF previews zoom with Ctrl (⌘ on macOS) and the wheel, a pinch, or Ctrl/⌘ with `+`, `-`, and `0`, keeping the point under the pointer in place. Scroll or drag to pan, and double-click to fit the window again.
+
+To use Pyright for Python in one project, put `{"lsp":{"select":{"python":"pyright-langserver"}}}` in that folder’s `.winc/config.json`. Choose a program name from the language’s configured commands, or from its built-in servers if no commands are configured. To use the server installed in the project’s own environment (`.venv`, `node_modules/.bin`, and similar), use `"environment"` as the value. Winc asks for confirmation before starting the selected server. If the name isn’t recognised, Winc falls back to the default server and shows a warning.
+
+Open **Settings › Plugins › Browse** to get the official Winc plugin list. Winc downloads the listed commit from GitHub, verifies the selected plugin’s files, and installs only that plugin. Updates follow the versions in the list.
+
+For manual installation, choose **Add Plugin** and select a Git URL, a folder or a ZIP archive. A repository keeps its plugins in `plugins/<directory>/plugin.json`. You can select the repository, its `plugins/` folder or an individual plugin folder. GitHub source ZIPs are also supported. When a source contains several plugins, choose which ones to install. Plugins installed from a Git URL check for updates on the repository’s default branch. Folder and ZIP installations are updated by installing a new copy.
 
 ## Platforms
 
@@ -107,6 +115,7 @@ The portable ZIP keeps settings and state in the `data` folder beside `winc.exe`
 winc .                  # open the current folder
 winc -a .               # add the current folder to the current window
 winc file.rs:12:5       # open a file at a line and column
+winc file.rs 12 5       # line and column as separate arguments (existing paths take priority)
 winc --wait file        # wait until the tab closes, for example as the Git editor
 cargo build 2>&1 | winc -   # read standard input
 ```
@@ -145,8 +154,11 @@ The workspace is split into crates by responsibility:
 | Crate | Responsibility |
 | --- | --- |
 | `winc-core` | Text, editing, undo, and diffing, independent of the interface |
-| `winc-syntax` | Syntax highlighting: language definitions compiled ahead of time into DFA tables |
-| `winc-editor` | Editor logic: documents, file tree, search, Git, and formatting |
+| `winc-syntax` | Syntax highlighting: built-in `limn` grammars and runtime hybrid-DFA language definitions |
+| `winc-search` | Project search, `.gitignore` and `files.exclude` filtering, and background search workers |
+| `winc-lsp` | Language Server Protocol client, server lifecycle, and protocol types |
+| `winc-editor` | Editor logic: documents, file tree, Git, and formatting |
+| `winc-emoji` | Emoji metadata and lookup tables |
 | `winc-vim` | Vim mode without the interface: key notation, the command table, parsing, and evaluation |
 | `winc-backend` | File system access for local paths and for paths on remote hosts |
 | `winc-server` | The server process that runs on a remote host and serves file operations over SSH |
@@ -196,6 +208,7 @@ Want to be listed as a sponsor? Email [support@deeix.com](mailto:support@deeix.c
 - Website: [winc.si](https://winc.si)
 - Email: [support@deeix.com](mailto:support@deeix.com)
 - Telegram: [t.me/deeix_chat](https://t.me/deeix_chat)
+- Discord: [discord.gg/6jd567tUkH](https://discord.gg/6jd567tUkH)
 - QQ group: 260867503
 - X: [@DEEIX_AI](https://x.com/DEEIX_AI)
 

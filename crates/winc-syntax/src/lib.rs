@@ -20,7 +20,7 @@ mod limn_tokens;
 pub mod runtime;
 pub use runtime::{LanguageRegistry, LanguageStatus};
 
-pub use limn_cache::highlight_block;
+pub use limn_cache::{highlight_block, highlight_typst_code};
 
 use std::borrow::Cow;
 
@@ -30,8 +30,9 @@ use winc_core::text::Lines;
 pub use winc_core::text::MAX_LINE_CHARS;
 
 pub use lang::{
-    FileAssociations, Language, LanguageDefinition, by_id, detect, detect_with_first_line, fence,
-    find, languages, set_extension_languages, unrecognized_extension,
+    FileAssociations, FileNames, Language, LanguageDefinition, by_id, detect,
+    detect_with_first_line, fence, find, languages, set_extension_languages,
+    unrecognized_extension,
 };
 pub use lexer::{Token, TokenKind};
 
@@ -39,6 +40,7 @@ pub use lexer::{Token, TokenKind};
 #[derive(Debug, Clone)]
 pub struct Highlighter {
     language: &'static Language,
+    rules: &'static Language,
     cache: Option<Box<limn_cache::Cache>>,
     runtime: Option<Box<Runtime>>,
 }
@@ -46,6 +48,13 @@ pub struct Highlighter {
 /// 已分析的行所用的词法上下文，供同一文档版本内的显示缓存使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenContext(usize, u64);
+
+impl TokenContext {
+    /// 该行是否从文件开头起逐行分析得到，而不是在远处的窗口中近似分析的。
+    pub fn is_exact(self) -> bool {
+        self.0 == 0
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Runtime {
@@ -58,17 +67,19 @@ struct Runtime {
 impl Highlighter {
     /// 创建指定语言的文档词法缓存。
     pub fn new(language: &'static Language) -> Self {
-        let cache = language.limn.map(|_| Box::default());
-        let runtime = runtime::has_builtin_rules(language.id).then(|| {
+        let rules = language.rules();
+        let cache = rules.limn.map(|_| Box::default());
+        let runtime = runtime::has_builtin_rules(rules.id).then(|| {
             Box::new(Runtime {
                 registry: runtime::builtin().clone(),
-                id: language.id.to_owned(),
+                id: rules.id.to_owned(),
                 generation: None,
                 pending: false,
             })
         });
         Self {
             language,
+            rules,
             cache,
             runtime,
         }
@@ -78,6 +89,7 @@ impl Highlighter {
     pub fn with_runtime(language: &'static Language, registry: LanguageRegistry, id: &str) -> Self {
         Self {
             language,
+            rules: language,
             cache: None,
             runtime: Some(Box::new(Runtime {
                 registry,
@@ -142,7 +154,7 @@ impl Highlighter {
         self.refresh_runtime();
         if let Some(cache) = &mut self.cache {
             cache.prepare(
-                self.language,
+                self.rules,
                 text,
                 line.min(text.line_count().saturating_sub(1)),
             );
@@ -175,7 +187,7 @@ impl Highlighter {
             {
                 return false;
             }
-            return cache.closes_quote(self.language, text, line, at, budget);
+            return cache.closes_quote(self.rules, text, line, at, budget);
         }
         if bytes[at] != b'"' {
             return false;
@@ -198,7 +210,7 @@ impl Highlighter {
     ) -> bool {
         self.refresh_runtime();
         if let Some(cache) = &mut self.cache {
-            cache.prepare_exact_range(self.language, text, range);
+            cache.prepare_exact_range(self.rules, text, range);
         }
         !self.runtime_pending()
     }
@@ -267,7 +279,7 @@ impl Highlighter {
     /// 在第 `line` 行发生编辑后，丢弃可能受影响的状态与着色范围。
     pub fn invalidate_from(&mut self, line: usize) {
         if let Some(cache) = &mut self.cache {
-            cache.invalidate_from(self.language, line);
+            cache.invalidate_from(self.rules, line);
         }
     }
 
@@ -280,8 +292,43 @@ impl Highlighter {
         new_suffix: usize,
     ) {
         if let Some(cache) = &mut self.cache {
-            cache.invalidate_edit(self.language, text, line, old_suffix, new_suffix);
+            cache.invalidate_edit(self.rules, text, line, old_suffix, new_suffix);
         }
+    }
+
+    /// 为 `lines`（升序）各行依次调用 [`Self::comment_scope`] 之前预先分析文档，之后的调用不再各自
+    /// 从头分析。返回这些调用应使用的 `budget`：超出它的行推算不出嵌入代码的语言。
+    ///
+    /// 语言不含嵌入代码，或者只有一两行的语言尚未在缓存中时不分析，返回原来的 `budget`。
+    pub fn prepare_comment_scopes(
+        &mut self,
+        text: &impl Lines,
+        lines: &[usize],
+        budget: usize,
+    ) -> usize {
+        let Some(&last) = lines.last() else {
+            return budget;
+        };
+        if !limn_tokens::markup::embeds(self.rules) {
+            return budget;
+        }
+        let cache = self.current_cache();
+        let cached =
+            |line: usize| cache.is_some_and(|c| c.comment_language(self.rules, line).is_some());
+        if lines.iter().filter(|&&line| !cached(line)).nth(2).is_none() {
+            return budget;
+        }
+        let (reach, short) = limn_tokens::markup::reach(text, last.min(budget));
+        // 词法缓存在超长行之后重新开始，与 `language_at` 推算的语言可能不同，此时不预先分析。
+        let known = |line: usize| {
+            let end = text.line_byte_end(line);
+            line <= reach && end.is_some_and(|end| end < limn_cache::EXACT_LIMIT)
+        };
+        if short && let Some(&line) = lines.iter().rfind(|&&line| known(line)) {
+            self.prepare(text, line);
+        }
+        // frontmatter 按原来的 `budget` 查找。
+        if self.rules.first_line { budget } else { reach }
     }
 
     /// 返回切换注释时处理的选区和注释所用的语言（选区第一行所在那段代码的语言）。
@@ -295,12 +342,13 @@ impl Highlighter {
         sel: Selection,
         budget: usize,
     ) -> (Option<Selection>, &'static Language) {
-        let language = self.language();
+        let language = self.language;
+        let rules = self.rules;
         let (first, last) = winc_core::edit::selected_lines(text, sel);
         if let Some(cache) = self.current_cache()
-            && limn_tokens::markup::embeds(language)
+            && limn_tokens::markup::embeds(rules)
         {
-            if language.first_line
+            if rules.first_line
                 && let Some((start, end)) =
                     limn_tokens::markup::frontmatter(text, first, last, budget)
             {
@@ -317,11 +365,26 @@ impl Highlighter {
                 );
             }
             let code = cache
-                .comment_language(language, first)
-                .unwrap_or_else(|| limn_tokens::markup::language_at(language, text, first, budget));
-            return (Some(sel), code);
+                .comment_language(rules, first)
+                .unwrap_or_else(|| limn_tokens::markup::language_at(rules, text, first, budget));
+            return (
+                Some(sel),
+                if std::ptr::eq(code, rules) {
+                    language
+                } else {
+                    code
+                },
+            );
         }
         (Some(sel), language)
+    }
+
+    /// 切换第 `line` 行起的行注释时，返回代替文档语言的注释写法所属的语言。
+    ///
+    /// JSX 标签之间的 `//` 会显示为文字，该处只能使用 `{/* */}`，与 MDX 相同。其余位置返回 `None`。
+    pub fn jsx_comment_language(&self, line: usize) -> Option<&'static Language> {
+        let jsx = self.current_cache()?.in_jsx_text(line);
+        jsx.then(|| by_id("mdx")).flatten()
     }
 }
 

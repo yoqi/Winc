@@ -1,15 +1,23 @@
 //! 各区域的点击：全局搜索面板、设置浮层、快速打开、输入框、文件树、编辑区。
 
 use super::*;
-use crate::layout::PanelButton;
+use crate::app::diff::SelectUnit;
+use crate::app::editor::definition::PlacesKind;
+use winc_layout::PanelButton;
 
 impl App {
-    /// 返回侧栏顶部切换按钮、搜索面板和大纲（含编辑区右侧的大纲）中的悬停目标；不在这些位置
-    /// 时返回 `None`。
+    /// 返回侧栏顶部切换按钮、搜索面板、大纲（含编辑区右侧的大纲）、调试面板和问题面板中的
+    /// 悬停目标。不在这些位置时返回 `None`。
     pub(super) fn panel_hover_at(&self, x: f32, y: f32) -> Option<Hover> {
         let sidebar = self.layout.sidebar;
         if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
             return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
+        }
+        if self.debug_tab_shown() && self.debug_parts().body.contains(x, y) {
+            return Some(hit(&self.hits.debug, x, y).map_or(Hover::None, Hover::Debug));
+        }
+        if self.problems_tab_shown() && self.problems_list().contains(x, y) {
+            return Some(hit(&self.hits.problems, x, y).map_or(Hover::None, Hover::Problem));
         }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
@@ -17,12 +25,20 @@ impl App {
             return None;
         }
 
-        if let Some(view) = hit(&self.sidebar_tabs(), x, y) {
+        if let Some(view) = self.sidebar_tab_at(x, y) {
             return Some(Hover::ViewTab(view));
         }
         // 第二行的项目和分支，三个视图都一样。
         if self.hits.project.contains(x, y) {
             return Some(Hover::ProjectName);
+        }
+
+        // 文件视图顶部的「已打开的编辑器」：分隔条由 `Target::Splitter` 处理。
+        if self.layout.open_editors.contains(x, y) {
+            if self.panels.sidebar.visible && self.layout.splitter.contains(x, y) {
+                return None;
+            }
+            return Some(hit(&self.hits.open_editors, x, y).map_or(Hover::None, Hover::OpenEditor));
         }
 
         // 文件视图底部的大纲：按绘制时记下的位置找；分隔条由 `Target::Splitter` 处理。
@@ -31,6 +47,10 @@ impl App {
                 return None;
             }
             return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
+        }
+
+        if let Some(index) = self.section_header_at(x, y) {
+            return Some(Hover::Section(index));
         }
 
         // 提交视图：输入框之外按绘制时记下的位置找。
@@ -134,17 +154,13 @@ impl App {
         self.request_redraw();
     }
 
-    /// 按指针所在的设置控件更新光标形状。
-    pub(super) fn update_settings_cursor(&mut self, x: f32, y: f32) {
-        let part = self.settings_part_at(x, y);
-        self.set_settings_cursor(part);
-    }
-
     pub(super) fn set_settings_cursor(&mut self, part: Option<SettingsPart>) {
         let editing = self.settings.editing.as_ref().map(|(s, _)| *s);
         let icon = match part {
             Some(SettingsPart::Field(s))
-                if s.control() == SettingControl::Font || editing == Some(s) =>
+                if s.control() == SettingControl::Font
+                    || s.is_font_weight()
+                    || editing == Some(s) =>
             {
                 CursorIcon::Text
             }
@@ -153,8 +169,20 @@ impl App {
             ) => CursorIcon::Text,
             Some(
                 SettingsPart::Link(_)
+                | SettingsPart::RequiredInstall(_)
+                | SettingsPart::Switch(_)
+                | SettingsPart::Action(_)
                 | SettingsPart::PluginBack
-                | SettingsPart::Action(crate::layout::Setting::Plugin(_))
+                | SettingsPart::PluginMenu(_)
+                | SettingsPart::PluginDoc(..)
+                | SettingsPart::PluginUpdate(_)
+                | SettingsPart::PluginTab(_)
+                | SettingsPart::PluginSelect(_)
+                | SettingsPart::CommunityMenu(_)
+                | SettingsPart::CommunitySelect(_)
+                | SettingsPart::CommunityUrl(_)
+                | SettingsPart::MarketDetailTab(_)
+                | SettingsPart::InstalledDetailTab(_)
                 | SettingsPart::PluginSearchHit(_)
                 | SettingsPart::Browse(_),
             ) => CursorIcon::Pointer,
@@ -240,14 +268,14 @@ impl App {
                 self.settings_adjust(setting, true);
             }
             Some(SettingsPart::Theme(choice)) => {
-                self.settings.selected = crate::layout::Setting::Theme;
+                self.settings.selected = winc_layout::Setting::Theme;
                 self.set_theme_choice(choice);
             }
             Some(SettingsPart::NamedTheme(dark, index)) => {
                 self.settings.selected = if dark {
-                    crate::layout::Setting::DarkTheme
+                    winc_layout::Setting::DarkTheme
                 } else {
-                    crate::layout::Setting::LightTheme
+                    winc_layout::Setting::LightTheme
                 };
                 self.set_named_theme(dark, index);
             }
@@ -260,7 +288,7 @@ impl App {
                 self.toggle_plugin_check(setting, index);
             }
             Some(SettingsPart::Action(setting)) => {
-                if setting.page() == crate::layout::SettingsPage::Plugins {
+                if setting.page() == winc_layout::SettingsPage::Plugins {
                     self.settings.selected = setting;
                 }
                 self.settings_open_menu(setting);
@@ -268,6 +296,49 @@ impl App {
             Some(part @ SettingsPart::PluginMenu(_)) => {
                 self.pointer.settings_plugin_pressed = Some(part);
             }
+            Some(SettingsPart::PluginTab(tab)) => {
+                if self.settings.listed.plugin_tab != tab {
+                    self.show_plugin_tab(tab);
+                }
+            }
+            Some(SettingsPart::MarketDetailTab(tab)) => {
+                let prev = self.settings.listed.market_detail_tab;
+                if prev != tab {
+                    self.settings.listed.market_detail_tab = tab;
+                    self.switch_plugin_detail_tab(SettingsPart::MarketDetailTab(prev));
+                    let sel = self.settings.listed.selected_community;
+                    self.ensure_community_inline_readme(sel);
+                }
+            }
+            Some(SettingsPart::InstalledDetailTab(tab)) => {
+                let prev = self.settings.listed.installed_detail_tab;
+                if prev != tab {
+                    self.settings_leave_field();
+                    self.settings.listed.installed_detail_tab = tab;
+                    self.switch_plugin_detail_tab(SettingsPart::InstalledDetailTab(prev));
+                    let sel = self.settings.listed.selected_installed;
+                    self.prepare_installed_plugin_detail(sel);
+                }
+            }
+            Some(SettingsPart::PluginSelect(index)) => {
+                if self.settings.listed.selected_installed != index {
+                    self.settings_leave_field();
+                    self.settings.listed.selected_installed = index;
+                    self.reset_plugin_detail();
+                }
+                self.settings.selected = winc_layout::Setting::Plugin(index);
+                self.prepare_installed_plugin_detail(index);
+            }
+            Some(SettingsPart::CommunitySelect(index)) => {
+                if self.settings.listed.selected_community != index {
+                    self.settings.listed.selected_community = index;
+                    self.settings.listed.market_detail_tab = winc_layout::MarketDetailTab::Readme;
+                    self.reset_plugin_detail();
+                }
+                self.settings.selected = winc_layout::Setting::CommunityPlugin(index);
+                self.ensure_community_inline_readme(index);
+            }
+            Some(SettingsPart::CommunityUrl(index)) => self.open_community_plugin_url(index),
             Some(SettingsPart::PluginBack) => {
                 self.close_plugin_settings();
             }
@@ -294,7 +365,7 @@ impl App {
                 self.click_field(x, y);
             }
             Some(SettingsPart::PluginSearch) => {
-                self.settings.selected = crate::layout::Setting::PluginSearch;
+                self.settings.selected = winc_layout::Setting::PluginSearch;
                 self.set_focus(Focus::PluginSearch);
                 self.click_field(x, y);
             }
@@ -306,7 +377,8 @@ impl App {
             }
             Some(SettingsPart::Copy(setting)) => self.settings_copy_value(setting),
             Some(SettingsPart::Link(setting)) => self.settings_open_link(setting),
-            Some(SettingsPart::Install(crate::layout::Setting::LspCommand(id, slot))) => {
+            Some(SettingsPart::RequiredInstall(setting)) => self.run_required_install(setting),
+            Some(SettingsPart::Install(winc_layout::Setting::LspCommand(id, slot))) => {
                 self.settings_install_lsp(id, slot);
             }
             Some(SettingsPart::Install(id)) => {
@@ -338,7 +410,7 @@ impl App {
             && self.settings_part_at(x, y) == Some(part)
             && let SettingsPart::PluginMenu(index) = part
         {
-            self.settings.selected = crate::layout::Setting::PluginActions(index);
+            self.settings.selected = winc_layout::Setting::PluginActions(index);
             self.open_plugin_menu(index);
         }
         self.request_redraw();
@@ -377,7 +449,7 @@ impl App {
         if parts.bar.contains(x, y) {
             self.set_focus(Focus::Picker);
             // 位置浮窗的标题行没有输入框：筛选文字直接打字输入。
-            if self.overlays.picker.places.is_none() {
+            if self.overlays.picker.places().is_none() {
                 self.click_field(x, y);
             }
             return true;
@@ -391,6 +463,11 @@ impl App {
             // 分组标题点击没有反应。
             if self.picker_row_selectable(index) {
                 self.overlays.picker.selected = index;
+                // 位置浮窗中单击一项按设置在旁边窗格打开，跳转历史仍回到原来的窗格。
+                let beside = self.config.open_places_beside != Some(false);
+                if let Some(places) = self.overlays.picker.places_mut() {
+                    places.beside |= beside && places.kind != PlacesKind::JumpHistory;
+                }
                 self.picker_accept();
             }
         }
@@ -431,11 +508,20 @@ impl App {
         self.request_redraw();
     }
 
-    /// 是否已处理对侧栏顶部切换按钮、搜索面板或大纲（含编辑区右侧的大纲）的点击。
+    /// 是否已处理对侧栏顶部切换按钮、搜索面板、大纲（含编辑区右侧的大纲）、调试面板或问题
+    /// 面板的点击。
     pub(super) fn click_panel(&mut self, x: f32, y: f32) -> bool {
         let sidebar = self.layout.sidebar;
         if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
             self.click_outline(x, y);
+            return true;
+        }
+        if self.debug_tab_shown() && self.debug_parts().body.contains(x, y) {
+            self.press_debug(x, y);
+            return true;
+        }
+        if self.problems_tab_shown() && self.problems_list().contains(x, y) {
+            self.press_problem(x, y);
             return true;
         }
 
@@ -445,17 +531,28 @@ impl App {
         }
 
         // 点击切换按钮：已在该页时也把焦点交给它（文件树或搜索输入框）。
-        if let Some(view) = hit(&self.sidebar_tabs(), x, y) {
+        if let Some(view) = self.sidebar_tab_at(x, y) {
             match view {
                 SidebarView::Files => self.show_files(),
                 SidebarView::Search => self.show_global_search(false, None),
                 SidebarView::Commit => self.show_commit(),
+                SidebarView::Plugin(id) => self.show_plugin_view(id),
             }
 
             return true;
         }
         if self.hits.project.contains(x, y) {
             self.open_project_menu();
+            return true;
+        }
+
+        if self.layout.open_editors.contains(x, y) {
+            if self.panels.sidebar.visible && self.layout.splitter.contains(x, y) {
+                return false;
+            }
+            if let Some(target) = hit(&self.hits.open_editors, x, y) {
+                self.press_open_editors(target);
+            }
             return true;
         }
 
@@ -466,6 +563,10 @@ impl App {
             self.click_outline(x, y);
             return true;
         }
+        if let Some(index) = self.section_header_at(x, y) {
+            self.toggle_section(index);
+            return true;
+        }
 
         if self.commit_shown() && y >= self.panel_rect().y {
             if self.on_sidebar_splitter(x, y) {
@@ -474,7 +575,9 @@ impl App {
             if let Some(focus) = self.field_at(x, y) {
                 self.set_focus(focus);
                 self.click_field(x, y);
-            } else if let Some(target) = hit(&self.hits.commit, x, y) {
+            } else if let Some(target) = hit(&self.hits.commit, x, y)
+                && !self.begin_commit_drag(target)
+            {
                 self.press_commit(target);
             }
             self.request_redraw();
@@ -540,10 +643,18 @@ impl App {
                             && hit.tab.contains(x, y)
                     })
             } else {
+                use crate::app::terminal::HeaderHit;
                 self.hits.terminal.iter().any(|(rect, hit)| {
-                    matches!(hit, crate::app::terminal::HeaderHit::Tab(index)
-                        if rect.contains(x, y)
-                            && self.terminal.tabs.get(*index).is_some_and(|tab| tab.id == *id))
+                    rect.contains(x, y)
+                        && match *hit {
+                            HeaderHit::Tab(index) => {
+                                self.terminal.tabs.get(index).is_some_and(|t| t.id == *id)
+                            }
+                            HeaderHit::TerminalPicker => {
+                                self.terminal.tab().is_some_and(|t| t.id == *id)
+                            }
+                            _ => false,
+                        }
                 })
             };
             (Focus::TerminalRename, shown, field)
@@ -676,6 +787,10 @@ impl App {
         if self.click_diff(x, y) {
             return;
         }
+        if self.click_merge_side(x, y) {
+            return;
+        }
+        self.clear_merge_side_selection();
         if self.hex_active() {
             return self.hex_press(x, y);
         }
@@ -701,25 +816,45 @@ impl App {
         let count = self.click_count(x, y);
 
         // `⌘` 单击打开链接或转到定义，其他平台上为 `Ctrl` 单击。
-        let jump = if cfg!(target_os = "macos") {
-            self.pointer.modifiers.super_key()
-        } else {
-            self.pointer.modifiers.control_key()
-        };
+        let jump = self.command_held();
+        // 搜索结果标签页：结果行支持双击或 `⌘`/`Ctrl` 单击跳回原始行列，文件分组标题支持
+        // `⌘`/`Ctrl` 单击打开文件（保留标题行双击选词）。
+        if !l.gutter.contains(x, y) && (count == 2 || jump) {
+            let on_row = self
+                .editor
+                .active()
+                .map(|doc| ((y - l.text.y) / self.fonts.line_height) as f64 + doc.scroll_line)
+                .is_some_and(|row| row >= 0.0 && (row.floor() as usize) < self.row_count());
+            if on_row
+                && let Some((path, line, col)) = self.search_result_target_at(pos)
+                && (jump || line.is_some())
+            {
+                self.set_focus(Focus::Editor);
+                self.ime.preedit.clear();
+                self.open_search_result_target(&path, line, col);
+                return;
+            }
+        }
         // 内联提示：`⌘` 单击转到提示所指的位置，双击把提示写进代码。
         if !l.gutter.contains(x, y) && self.click_lsp_inlay((x, y), jump, count) {
             return;
         }
-        if jump && count == 1 && !l.gutter.contains(x, y) {
+        if jump && !l.gutter.contains(x, y) {
+            let beside = self.pointer.modifiers.alt_key();
             self.select(pos, pos);
-            // 链接先于名字：不在链接上时转到定义。
+            // 链接先于名字：不在链接上时转到定义；按住 Alt/Option 时在旁边窗格打开定义。
             if !self.open_link_at_caret() {
-                self.go_to_definition();
+                if beside {
+                    self.go_to_definition_beside();
+                } else {
+                    self.go_to_definition();
+                }
             }
             return;
         }
 
-        // `⇧⌥` 单击框出列或添加选区，按下拖动框出一列；`⌥` 单击添加或移除一个光标，按住拖动则添加一个选区。
+        // `⇧⌥` 单击框出列或添加选区，按下拖动框出一列。`⌥` 单击添加或移除一个光标，按住拖动则添加
+        // 一个选区，IDEA 方案中改为框出一列。
         let (shift, alt) = (
             self.pointer.modifiers.shift_key(),
             self.pointer.modifiers.alt_key(),
@@ -727,14 +862,31 @@ impl App {
         if alt && !l.gutter.contains(x, y) {
             if shift {
                 self.start_column_select(x, y);
-            } else if count == 1 {
-                let before = self.editor.active().map(|d| d.selections().0.len());
-                self.toggle_cursor(pos);
-                // 点在已有的光标上是移除，不继续拖动。
-                let added = self.editor.active().map(|d| d.selections().0.len()) > before;
-                if added {
-                    self.start_text_drag(Drag::AddSelect { origin: pos });
-                }
+                return;
+            }
+            if count > 1 {
+                self.add_selection_at(pos, SelectUnit::of(count));
+                return;
+            }
+            // 添加光标可能滚动视图，按下处的行列在此之前换算。
+            let columns = Self::alt_drag_selects_columns()
+                .then(|| self.line_at_units(x.max(l.text.x), y))
+                .flatten();
+            let before = self.editor.active().map(|d| d.selections().0.len());
+            self.toggle_cursor(pos);
+            // 点在已有的光标上是移除，不继续拖动。
+            let added = self.editor.active().map(|d| d.selections().0.len()) > before;
+            if added && columns.is_none() {
+                self.start_text_drag(Drag::AddSelect {
+                    unit: SelectUnit::Char,
+                    origin: (pos, pos),
+                });
+            }
+            if let Some(anchor) = columns {
+                self.start_text_drag(Drag::ColumnClick {
+                    origin: (x, y),
+                    anchor,
+                });
             }
             return;
         }
@@ -777,10 +929,18 @@ impl App {
             _ => {
                 let anchor = if shift { doc.selection.anchor } else { pos };
                 doc.selection = Selection::new(anchor, pos);
-                self.start_text_drag(Drag::Select {
-                    by_word: false,
-                    origin: (anchor, anchor),
-                });
+                let units = self.line_at_units(x.max(self.layout.text.x), y);
+                match units.filter(|_| !shift) {
+                    Some(units) => self.start_text_drag(Drag::SelectSwitch {
+                        origin: pos,
+                        units,
+                        columns: false,
+                    }),
+                    None => self.start_text_drag(Drag::Select {
+                        by_word: false,
+                        origin: (anchor, anchor),
+                    }),
+                }
             }
         }
     }
@@ -790,7 +950,7 @@ impl App {
         self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
         let x = x.max(self.layout.text.x);
-        if let Some(anchor) = self.line_cell_at(x, y) {
+        if let Some(anchor) = self.line_at_units(x, y) {
             if let Some(doc) = self.editor.active_mut() {
                 doc.record_cursors();
             }
@@ -805,16 +965,16 @@ impl App {
         self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
         let text_x = x.max(self.layout.text.x);
-        let Some(press) = self.line_cell_at(text_x, y) else {
+        let Some(press) = self.line_at_units(text_x, y) else {
             return;
         };
         let tab_width = self.editor.active_tab_width();
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
-        let anchor = doc.column_anchor(tab_width);
+        let anchor = doc.column_anchor_units(tab_width);
         doc.record_cursors();
-        doc.select_columns(anchor, press, tab_width);
+        doc.select_columns_units(anchor, press, tab_width);
         self.cursors_changed();
         self.start_text_drag(Drag::ColumnClick {
             origin: (x, y),

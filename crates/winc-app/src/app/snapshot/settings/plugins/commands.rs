@@ -30,7 +30,12 @@ fn enable_with(app: &mut App, dir: &Path, contributes: &str) {
 }
 
 fn finish(app: &mut App, stdout: &str) {
-    let run = app.plugin_command_runs.background.pop_front().unwrap();
+    let run = app
+        .plugin_runtime
+        .command_runs
+        .background
+        .pop_front()
+        .unwrap();
     let done = run.command.finish(
         run.entry.config.name,
         run.problems.as_ref(),
@@ -66,7 +71,7 @@ fn replace_selection_is_one_undo_step_and_drops_output_when_the_document_changes
     assert!(app.run_plugin_command(0));
     assert_eq!(winc_backend::fs::read_to_string(&path).unwrap(), "a café z");
     assert_eq!(
-        app.plugin_command_runs.background[0].command.input,
+        app.plugin_runtime.command_runs.background[0].command.input,
         "café".as_bytes()
     );
     finish(&mut app, "tea\r\n");
@@ -88,6 +93,44 @@ fn replace_selection_is_one_undo_step_and_drops_output_when_the_document_changes
     app.run(winc_editor::Command::Insert("cake".to_owned()));
     finish(&mut app, "discard this\n");
     assert_eq!(text(&app), "a cake z");
+    delete_for_test(&dir).unwrap();
+}
+
+#[test]
+fn popup_output_is_dropped_when_the_selection_moved_before_it_arrived() {
+    let dir = search_folder("plugin-popup-output");
+    let path = dir.join("lookup.txt");
+    winc_backend::fs::write(&path, "hello world").unwrap();
+    let mut app = app_with(&path, false);
+    enable(
+        &mut app,
+        &dir,
+        r#"[
+        {"id":"look","title":"Look","command":"tool","in":"background","output":"popup"}
+    ]"#,
+    );
+    let select = |app: &mut App, from, to| {
+        app.editor.active_mut().unwrap().selection = winc_core::Selection::new(from, to);
+    };
+
+    select(&mut app, 0, 5);
+    assert!(app.run_plugin_command(0));
+    select(&mut app, 6, 11);
+    finish(&mut app, "late\n");
+    assert!(app.lsp_hover_card().is_none());
+
+    select(&mut app, 0, 5);
+    assert!(app.run_plugin_command(0));
+    app.focus = Focus::Tree;
+    finish(&mut app, "unfocused\n");
+    assert!(app.lsp_hover_card().is_none());
+    app.focus = Focus::Editor;
+
+    select(&mut app, 0, 5);
+    assert!(app.run_plugin_command(0));
+    finish(&mut app, "found\n");
+    let (at, lines) = app.lsp_hover_card().unwrap();
+    assert_eq!((at, lines[0].text.as_str()), (5, "found"));
     delete_for_test(&dir).unwrap();
 }
 
@@ -114,25 +157,34 @@ fn save_commands_coalesce_per_file_and_use_the_saved_document() {
         assert!(app.save_document(first_id, None));
     }
     assert!(app.save_document(second_id, None));
-    assert_eq!(app.plugin_command_runs.background.len(), 2);
+    assert_eq!(app.plugin_runtime.command_runs.background.len(), 2);
     assert_eq!(
-        app.plugin_command_runs.background[0].entry.config.args,
+        app.plugin_runtime.command_runs.background[0]
+            .entry
+            .config
+            .args,
         ["short.rs", "1"]
     );
     assert_eq!(
-        app.plugin_command_runs.background[1].entry.config.args,
+        app.plugin_runtime.command_runs.background[1]
+            .entry
+            .config
+            .args,
         ["other.rs", "1"]
     );
 
     finish(&mut app, "");
-    assert_eq!(app.plugin_command_runs.background.len(), 2);
+    assert_eq!(app.plugin_runtime.command_runs.background.len(), 2);
     assert_eq!(
-        app.plugin_command_runs.background[1].entry.config.args,
+        app.plugin_runtime.command_runs.background[1]
+            .entry
+            .config
+            .args,
         ["short.rs", "1"]
     );
     finish(&mut app, "");
     finish(&mut app, "");
-    assert!(app.plugin_command_runs.background.is_empty());
+    assert!(app.plugin_runtime.command_runs.background.is_empty());
     delete_for_test(&dir).unwrap();
 }
 
@@ -151,9 +203,9 @@ fn a_saving_command_in_run_on_save_runs_once() {
     app.run(winc_editor::Command::Insert("x".to_owned()));
     assert!(app.run_plugin_command(0));
     assert!(!app.editor.active().unwrap().is_dirty());
-    assert_eq!(app.plugin_command_runs.background.len(), 1);
+    assert_eq!(app.plugin_runtime.command_runs.background.len(), 1);
     finish(&mut app, "");
-    assert!(app.plugin_command_runs.background.is_empty());
+    assert!(app.plugin_runtime.command_runs.background.is_empty());
     delete_for_test(&dir).unwrap();
 }
 
@@ -172,7 +224,10 @@ fn background_commands_use_posix_quoting_whatever_the_terminal_shell() {
     );
     assert!(app.run_plugin_command(0));
     assert_eq!(
-        app.plugin_command_runs.background[0].entry.config.command,
+        app.plugin_runtime.command_runs.background[0]
+            .entry
+            .config
+            .command,
         r"tool 'it'\''s.txt'"
     );
     delete_for_test(&dir).unwrap();
@@ -197,12 +252,12 @@ fn nearest_markers_are_looked_up_above_the_file_before_the_command_runs() {
             "in":"background"}]"#,
     );
     assert!(app.run_plugin_command(0));
-    let config = &app.plugin_command_runs.background[0].entry.config;
+    let config = &app.plugin_runtime.command_runs.background[0].entry.config;
     assert_eq!(config.args, [dir.join("pkg").to_str().unwrap()]);
     assert_eq!(config.cwd.as_deref(), dir.to_str());
     assert!(!app.run_plugin_command(1));
     assert!(app.notices.take_text().unwrap().contains("deno.json"));
-    assert_eq!(app.plugin_command_runs.background.len(), 1);
+    assert_eq!(app.plugin_runtime.command_runs.background.len(), 1);
     delete_for_test(&dir).unwrap();
 }
 
@@ -255,8 +310,8 @@ fn queued_terminal_runs_survive_setting_changes_and_report_removal() {
 
 #[test]
 fn a_printed_folder_opens_here_or_in_a_new_window_and_only_inside_the_working_directory() {
-    use crate::layout::PluginInputPart;
     use crate::winc::{Request, Winc};
+    use winc_layout::PluginInputPart;
 
     let dir = search_folder("plugin-open-folder");
     let parent = dir.join("clones");
@@ -284,7 +339,10 @@ fn a_printed_folder_opens_here_or_in_a_new_window_and_only_inside_the_working_di
             app.plugin_input_field_changed();
             app.submit_plugin_input();
         }
-        let cwd = &app.plugin_command_runs.background[0].entry.config.cwd;
+        let cwd = &app.plugin_runtime.command_runs.background[0]
+            .entry
+            .config
+            .cwd;
         assert_eq!(cwd.as_deref(), parent.to_str());
         app.notices.take_text();
         finish(app, stdout);

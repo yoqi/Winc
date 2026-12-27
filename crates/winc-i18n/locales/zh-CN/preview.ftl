@@ -2,7 +2,7 @@
 
 ## 预览模式
 
-preview-mode-unsupported = 仅支持预览 SVG、Markdown、CSV 和 TSV 文件
+preview-mode-unsupported = 仅支持预览 SVG、Markdown、LaTeX、Mermaid、CSV 和 TSV 文件
 preview-mode-source = 代码
 preview-mode-split = 分栏
 preview-mode-preview = 预览
@@ -58,6 +58,8 @@ preview-markdown-image-alt = 图片
 preview-markdown-diagram-expand = 展开全部
 preview-markdown-diagram-collapse = 收起
 preview-markdown-copied = 已复制
+preview-markdown-code-wrap-on = 启用自动换行
+preview-markdown-code-wrap-off = 禁用自动换行
 preview-markdown-link-hint = { $key } 单击打开
 preview-markdown-heading-not-found = 未在文档中找到此标题
 preview-markdown-toc-pin = 钉住标题列表
@@ -80,6 +82,8 @@ preview-table-delete = 删除表格
 
 ## 表格预览
 preview-table-invalid = 不是有效的 xlsx 文件
+preview-sqlite-invalid = 不是有效的 SQLite 3 数据库
+preview-sqlite-no-tables = 数据库中无可显示的数据表
 preview-table-unsupported = 不支持加密或 zip64 格式的 xlsx 文件
 preview-office-damaged = 文件已损坏（{ $part }）
 preview-table-too-large = 文件过大
@@ -99,7 +103,6 @@ preview-table-filter-summary = 显示 { $shown } / { $total } 行
 preview-table-filter-clear-all = 清除筛选
 
 ## 在浏览器中打开
-preview-browser-open = 在浏览器中打开
 preview-browser-unsaved = 已在浏览器中打开；浏览器显示上次保存的内容，不含未保存的修改
 preview-browser-failed = 无法打开浏览器：{ $error }
 preview-browser-none = 未设置默认浏览器
@@ -116,6 +119,15 @@ preview-docx-chart-series = { $count } 组数据：{ $names }
 preview-docx-chart-category = 类别
 preview-docx-image-unsupported = 图片「{ $name }」为 { $format } 格式，无法预览
 
+## PowerPoint 演示文稿预览
+
+preview-pptx-invalid = 不是有效的 pptx 文件
+preview-pptx-unsupported = 不支持加密或 zip64 格式的 pptx 文件
+preview-pptx-too-large = 文件过大
+preview-pptx-no-slides = 演示文稿中无可显示的幻灯片
+preview-pptx-slide = 第 { $number } 页
+preview-pptx-slide-titled = 第 { $number } 页：{ $title }
+
 ## EPUB 电子书预览
 
 preview-epub-invalid = 不是有效的 EPUB 文件
@@ -131,6 +143,8 @@ preview-pdf-invalid = 不是有效的 PDF 文件
 preview-pdf-zoom = PDF 缩放 { $zoom }%
 preview-pdf-page = 第 { $page } / { $total } 页
 preview-picture-zoom = 图片缩放 { $zoom }%
+preview-gif-play = 播放 GIF
+preview-gif-pause = 暂停 GIF
 preview-pdf-encrypted = 不支持预览加密的 PDF
 preview-pdf-empty = PDF 中无页面
 preview-pdf-too-large = 文件过大

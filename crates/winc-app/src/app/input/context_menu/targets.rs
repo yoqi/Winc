@@ -6,14 +6,14 @@ impl App {
     /// 返回右键点击的最近列表条目。
     pub(super) fn recent_context_target(&self, x: f32, y: f32) -> Option<MenuTarget> {
         let entry = if self.overlays.picker.open {
-            if !self.overlays.picker.folders {
+            if !self.overlays.picker.folders() {
                 return self.snippet_context_target(x, y);
             }
             let parts = crate::app::workspace::picker::picker_parts(self, self.layout.picker);
             if !parts.list.contains(x, y) {
                 return None;
             }
-            let row = parts.row_at(y, crate::layout::drawn_scroll(self.overlays.picker.scroll))?;
+            let row = parts.row_at(y, winc_layout::drawn_scroll(self.overlays.picker.scroll))?;
             self.recent_entry(*self.overlays.picker.hits.get(row)?)?
         } else {
             if self.blocks_context_menu(x, y) {
@@ -55,6 +55,22 @@ impl App {
         self.panels.global.selected.clone()
     }
 
+    /// 右键点在底部面板「搜索」结果列表的一行上：选中这一行，焦点给结果列表，返回行号。
+    pub(super) fn search_dock_context_target(&mut self, x: f32, y: f32) -> Option<usize> {
+        let Some(crate::app::workspace::search_dialog::DialogPart::Row(index)) =
+            self.docked_part_at(x, y)
+        else {
+            return None;
+        };
+        if self.search_dialog.stale {
+            return None;
+        }
+        self.search_dialog.picked = true;
+        self.search_dialog_select(index);
+        self.set_focus(Focus::SearchDock);
+        Some(index)
+    }
+
     /// 右键点在提交视图里的一条储藏上：返回它是第几条储藏。
     pub(super) fn stash_context_target(&self, x: f32, y: f32) -> Option<usize> {
         if !self.commit_shown() || self.git.commit.hits_generation != self.git.generation {
@@ -87,6 +103,40 @@ impl App {
         }
     }
 
+    /// 右键点在提交视图分组标题行上（勾选式下的默认列表或自定义列表，含空列表与其他仓库）：
+    /// 返回所属仓库根目录和分组。
+    pub(super) fn commit_group_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(PathBuf, crate::app::CommitGroup)> {
+        if !self.commit_shown()
+            || self.git.commit.staging()
+            || self.git.commit.hits_generation != self.git.generation
+        {
+            return None;
+        }
+        match hit(&self.hits.commit, x, y)? {
+            CommitTarget::Group(group) | CommitTarget::GroupCheck(group)
+                if matches!(
+                    group,
+                    crate::app::CommitGroup::Changes | crate::app::CommitGroup::Custom(_)
+                ) =>
+            {
+                Some((self.git.root.clone()?, group))
+            }
+            CommitTarget::OtherGroup(repo, group) | CommitTarget::OtherGroupFiles(repo, group) => {
+                let mapped = match group {
+                    crate::app::OtherGroup::Changes => crate::app::CommitGroup::Changes,
+                    crate::app::OtherGroup::Custom(id) => crate::app::CommitGroup::Custom(id),
+                    _ => return None,
+                };
+                Some((self.git.repositories.get(repo)?.clone(), mapped))
+            }
+            _ => None,
+        }
+    }
+
     /// 右键点在提交视图改动列表里的一个文件上：选中它（不打开预览），返回它的路径。
     ///
     /// 点击目录或组标题时选中其下的各个文件，返回第一个文件的路径。
@@ -98,6 +148,11 @@ impl App {
             return None;
         }
         let (index, path) = match hit(&self.hits.commit, x, y)? {
+            target @ (CommitTarget::OtherFile(..)
+            | CommitTarget::OtherStagedFile(..)
+            | CommitTarget::OtherCheck(..)) => {
+                return self.select_other_file(target, true);
+            }
             CommitTarget::File(i) | CommitTarget::Check(i) => {
                 (i, self.git.status.as_ref()?.entries.get(i)?.path.clone())
             }
@@ -113,13 +168,14 @@ impl App {
             }
             // 组标题的处理方式同目录：菜单作用于组内的各个文件，组收起时同样适用。
             CommitTarget::Group(group) | CommitTarget::GroupCheck(group) => {
+                let root = self.git.root.as_deref();
                 let files: Vec<PathBuf> = self
                     .git
                     .status
                     .as_ref()?
                     .entries
                     .iter()
-                    .filter(|e| group.holds(e, self.git.commit.staging()))
+                    .filter(|e| self.git.commit.group_holds(root, group, e))
                     .map(|e| e.path.clone())
                     .collect();
                 let first = files.first()?.clone();
@@ -167,7 +223,8 @@ impl App {
         if !doc.shows_text() {
             return None;
         }
-        if !(doc.selection.from()..=doc.selection.to()).contains(&pos) {
+        let inside = (doc.selections().0.iter()).any(|s| (s.from()..=s.to()).contains(&pos));
+        if !inside {
             doc.selection = Selection::point(pos);
             doc.goal_cell = None;
         }
@@ -181,7 +238,7 @@ impl App {
     /// 右键点在终端的标签上：它成为正在看的标签，返回它的编号。
     pub(super) fn aux_tab_context_target(&self, x: f32, y: f32) -> Option<crate::app::AuxTab> {
         use crate::app::terminal::HeaderHit;
-        match crate::layout::hit(self.terminal_hits_at(x, y), x, y)? {
+        match winc_layout::hit(self.terminal_hits_at(x, y), x, y)? {
             HeaderHit::AuxTab(tab) | HeaderHit::AuxClose(tab) => Some(tab),
             _ => None,
         }
@@ -190,28 +247,35 @@ impl App {
     /// 右键点在文件树下方大纲的标题行上。
     pub(super) fn outline_header_context_target(&self, x: f32, y: f32) -> bool {
         !self.outline_docked()
-            && crate::layout::hit(&self.hits.outline, x, y)
-                == Some(crate::app::OutlineTarget::Header)
+            && winc_layout::hit(&self.hits.outline, x, y) == Some(crate::app::OutlineTarget::Header)
     }
 
-    pub(super) fn terminal_tab_context_target(&mut self, x: f32, y: f32) -> Option<u16> {
+    /// 右键点在终端标签栏的标签上：切换到它，返回它的编号和是否为拆分出的终端那一行。
+    pub(super) fn terminal_tab_context_target(&mut self, x: f32, y: f32) -> Option<(u16, bool)> {
         use crate::app::terminal::HeaderHit;
         // 右键点在正在改名的输入框上：焦点和输入框都不动，也没有标签菜单。
         if self.field_at(x, y) == Some(Focus::TerminalRename) {
             return None;
         }
-        let index = match crate::layout::hit(self.terminal_hits_at(x, y), x, y)? {
-            HeaderHit::Tab(i) | HeaderHit::Close(i) => i,
+        let (index, pane) = match winc_layout::hit(self.terminal_hits_at(x, y), x, y)? {
+            HeaderHit::Tab(i) | HeaderHit::Close(i) => (i, false),
             // 拆分出的终端：先换到前台，菜单作用于它。
             HeaderHit::Pane(i, at) | HeaderHit::ClosePane(i, at) => {
                 self.select_terminal_pane(i, at);
-                i
+                (i, true)
             }
             _ => return None,
         };
         self.activate_terminal_tab(index);
         self.set_focus(Focus::Terminal);
-        self.terminal.tabs.get(index).map(|t| t.id)
+        self.terminal.tabs.get(index).map(|t| (t.id, pane))
+    }
+
+    /// 右键点在终端工具栏的「+」按钮上且存在可选 Shell / SSH 时，弹出 Shell 菜单。
+    pub(super) fn terminal_new_context_target(&mut self, x: f32, y: f32) -> bool {
+        use crate::app::terminal::HeaderHit;
+        winc_layout::hit(self.terminal_hits_at(x, y), x, y) == Some(HeaderHit::New)
+            && self.terminal_menu_shown()
     }
 
     /// 右键点在终端面板的网格上（标签栏以下）：焦点给终端，弹终端的菜单；返回点着的命令块。
@@ -227,4 +291,11 @@ impl App {
         self.set_focus(Focus::Terminal);
         Some((self.terminal.tab()?.id, self.terminal_block_under(x, y)))
     }
+}
+
+/// 页面下拉框和预览提供者菜单的 `count` 个选项。
+pub(super) fn page_options(count: usize) -> Vec<MenuEntry> {
+    (0..count)
+        .map(|i| MenuEntry::Item(MenuCommand::PageOption(i), true))
+        .collect()
 }

@@ -8,8 +8,8 @@ use winc_preview::svg;
 
 use crate::app::preview::images::system_glyphs;
 
-/// 网址图片的下载缓存目录，文件名为网址的哈希。
-const REMOTE_CACHE: &str = "winc-markdown-images";
+/// 网址图片的下载缓存目录，位于用户缓存目录中，文件名为网址的哈希。
+const REMOTE_CACHE: &str = "markdown-images";
 
 /// 下载一张图片的最长等待时间（秒），传给 `curl` 的 `--max-time`。
 const REMOTE_TIMEOUT: &str = "20";
@@ -29,22 +29,44 @@ pub(super) fn is_remote(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
-/// 返回文档 `doc`（未保存过的文档为 `None`）中图片地址 `url` 对应的文件：本地图片见
-/// [`local_target`]；网址的图片为下载的缓存文件，`remote` 为假（不允许联网）时返回 `None`。
+/// 对图片地址计算 FNV-1a 64 位哈希，用作稳定的缓存键。
+fn url_hash(url: &str) -> u64 {
+    url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// 返回文档 `doc`（未保存过的文档为 `None`）中图片地址 `url` 对应的文件：内联 `data:image/...`
+/// 映射为基于内容哈希的虚拟键（未保存文档和关闭远程图片时均可用）；本地图片见 [`local_target`]；
+/// 网址的图片为下载的缓存文件，`remote` 为假（不允许联网）或无法确定用户缓存目录时返回 `None`。
 pub(crate) fn image_path(doc: Option<&Path>, url: &str, remote: bool) -> Option<PathBuf> {
+    if image::is_data_url(url) {
+        return Some(PathBuf::from(format!(
+            "data-image://{hash:016x}",
+            hash = url_hash(url)
+        )));
+    }
     if is_remote(url) {
         // FNV-1a：同一网址在每次启动时都映射到同一个文件，已下载的图片无需重新下载。
-        let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let hash = url_hash(url);
         // 扩展名统一按位图写，读取时按内容判断真实格式。
-        return remote.then(|| {
-            std::env::temp_dir()
-                .join(REMOTE_CACHE)
-                .join(format!("{hash:016x}.png"))
-        });
+        return remote
+            .then(winc_config::files::cache_dir)
+            .flatten()
+            .map(|dir| dir.join(REMOTE_CACHE).join(format!("{hash:016x}.png")));
     }
     local_target(doc?, url)
+}
+
+/// 解码 `data:image/...` 内联图片：SVG 走矢量渲染，其余按位图解码。
+pub(super) fn load_data_image(url: &str) -> Result<Picture, String> {
+    let (is_svg, bytes) =
+        image::decode_data_url(url).ok_or_else(|| "invalid data image url".to_owned())?;
+    if is_svg {
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        return svg::load(text, None, Some(system_glyphs()));
+    }
+    image::load_bytes(&bytes)
 }
 
 /// 缓存图片的最长未使用时间（30 天），超过时删除。
@@ -73,23 +95,38 @@ pub(super) fn download(url: &str, path: &Path) -> Result<(), String> {
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let part = path.with_extension(format!("part{}", std::process::id()));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    // `curl` 写到标准输出，由这里新建的临时文件接收，不按文件名打开，不会跟随预先放置的符号链接。
+    let (part, file) =
+        winc_config::files::create_temporary(dir, name, false).map_err(|e| e.to_string())?;
     let mut command = crate::web::curl();
     command
         .args(["-fsSL", "--proto", "=http,https"])
         .args(["--max-redirs", REMOTE_REDIRECTS])
         .args(["--max-time", REMOTE_TIMEOUT])
-        .args(["--max-filesize", REMOTE_MAX, "-o"])
-        .arg(&part)
+        .args(["--max-filesize", REMOTE_MAX])
         .arg(url)
         .stdin(std::process::Stdio::null())
+        .stdout(file)
         .stderr(std::process::Stdio::null());
-    let status = command.status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&part);
-        return Err(t!("preview-markdown-download-failed").to_owned());
+    let status = command.status();
+    // 先关闭命令持有的临时文件句柄，再改名或删除：Windows 上打开着的文件可能无法改名。
+    drop(command);
+    match status {
+        Ok(status) if status.success() => {
+            winc_config::files::replace_file(&part, path).map_err(|e| e.to_string())
+        }
+        failed => {
+            let _ = std::fs::remove_file(&part);
+            Err(failed.map_or_else(
+                |e| e.to_string(),
+                |_| t!("preview-markdown-download-failed").to_owned(),
+            ))
+        }
     }
-    winc_config::files::replace_file(&part, path).map_err(|e| e.to_string())
 }
 
 /// 删除 `dir` 中超过 [`CACHE_AGE`] 未使用的图片，以及超过一小时未下载完成的临时文件；
@@ -114,7 +151,7 @@ pub(in crate::app) fn clean_cache(dir: &Path, now: std::time::SystemTime) {
         let partial = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.starts_with("part"));
+            .is_some_and(|e| e == "tmp");
         let stale = if partial {
             age > std::time::Duration::from_secs(3600)
         } else {

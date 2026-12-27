@@ -73,10 +73,23 @@ impl App {
         }
     }
 
-    /// 关闭 `ids` 对应的标签之前记下其中各文本的位置。
+    /// 关闭 `ids` 对应的标签之前记下其中各文本及 Markdown 预览的位置。
     pub(in crate::app) fn remember_text_places(&mut self, ids: &[DocumentId]) {
-        let docs = ids.iter().filter_map(|id| self.editor.document(*id));
-        let places: Vec<_> = (docs.filter_map(text_place))
+        let docs: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.editor.document(*id))
+            .collect();
+        let closed_paths: Vec<&std::path::Path> =
+            docs.iter().filter_map(|d| d.path.as_deref()).collect();
+        let views = self
+            .book_places_now()
+            .into_iter()
+            .filter(|(path, _)| closed_paths.contains(&path.as_path()))
+            .map(|(path, view)| (path, PlaceNow::View(view)));
+        let places: Vec<_> = docs
+            .into_iter()
+            .filter_map(text_place)
+            .chain(views)
             .filter(|place| !self.place_known(place))
             .collect();
         if !places.is_empty() {
@@ -110,7 +123,7 @@ impl App {
         set_scroll_line(doc, row as f64);
     }
 
-    /// 启动时调用：命令行上给出的文件已经读好，各自回到上次的位置；指定了行号的不动。
+    /// 启动时调用：已经读好的文件各自回到上次的位置，其余的在读取后恢复。指定了行号的随后跳转。
     pub(crate) fn restore_text_places(&mut self) {
         for index in 0..self.editor.documents.len() {
             self.restore_text_place(index);

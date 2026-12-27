@@ -10,7 +10,7 @@ use cpui_render::{Color, Font, Frame, Rect};
 
 use super::*;
 use crate::app::{EditorOutlineTarget, Hover, OutlineKind, ScrollArea};
-use crate::theme::{Palette, RADIUS_POPUP, RADIUS_ROW, SCROLLBAR_HIT, TOC_HOVER_DELAY};
+use winc_theme::{Palette, RADIUS_POPUP, RADIUS_ROW, SCROLLBAR_HIT, TOC_HOVER_DELAY};
 use crate::view::workspace::outline::symbol_look;
 
 /// 指示条与文本区右边缘、浮层上边界的间距（逻辑像素）。
@@ -89,7 +89,7 @@ pub(super) fn draw_editor_outline(app: &mut App, frame: &mut Frame<'_>) {
         .outline_toc
         .rest
         .is_some_and(|since| since.elapsed() >= TOC_HOVER_DELAY);
-    let on_bar = app.scrollbar_active(crate::layout::Scrollbar::EditorOutline);
+    let on_bar = app.scrollbar_active(winc_layout::Scrollbar::EditorOutline);
     let hovered = rested && (on_bar || matches!(app.pointer.hover, Hover::EditorOutline(_)));
     let pinned = app.state.editor_outline_pinned;
     let closing = app

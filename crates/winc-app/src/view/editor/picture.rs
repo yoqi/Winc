@@ -56,6 +56,10 @@ fn draw_split_content(app: &mut App, frame: &mut Frame<'_>, divider: Rect) {
     let active = app.split_divider_active();
     let line = if active { p.accent } else { p.border };
     frame.rect(divider, line);
+    if let Some(tab) = app.preview_page() {
+        crate::view::plugin_page::draw_panel(app, frame, tab, area);
+        return;
+    }
     if kind == Some(winc_editor::PreviewKind::Latex) {
         crate::view::preview::latex::draw(app, frame, area);
         return;
@@ -110,21 +114,47 @@ pub(super) fn draw_picture(
     let goal = Placed::new(goal, scale, editor);
 
     if picture.transparent {
-        // 底色上隔一格叠一层悬停色；底色不透明，叠好的颜色也不透明，整片一遍填完。
-        let (base, over) = (p.selected_inactive, p.hover);
-        let mix = |b: f32, o: f32| b + (o - b) * over.a;
-        let tinted = Color {
-            r: mix(base.r, over.r),
-            g: mix(base.g, over.g),
-            b: mix(base.b, over.b),
-            a: base.a,
-        };
-        frame.checker(shown.whole(), CHECKER, (tinted, base), editor);
+        picture_checker(frame, p, shown.whole(), editor);
     }
+    let gif_playing = app.gif_playing_for(id, picture);
     match &picture.source {
-        Source::Raster(pixels) => draw_raster(app, frame, (id, picture), pixels, (&shown, &goal)),
+        Source::Raster(pixels) => draw_raster(
+            app,
+            frame,
+            (id, picture),
+            pixels,
+            (&shown, &goal),
+            gif_playing == Some(true),
+        ),
         Source::Vector(_) => draw_vector(app, frame, (id, picture), (&shown, &goal)),
     }
+    if editor == app.layout.editor
+        && let Some(playing) = gif_playing
+    {
+        draw_gif_toolbar(app, frame, editor, playing);
+    }
+}
+
+/// 在图片区域右下角绘制播放与暂停按钮。
+fn draw_gif_toolbar(app: &mut App, frame: &mut Frame<'_>, area: Rect, playing: bool) {
+    let p = &*app.palette;
+    let x = (area.right() - 16.0 - 36.0).round();
+    let y = (area.bottom() - 16.0 - 36.0).round();
+    let bar = Rect::new(x, y, 36.0, 36.0);
+    crate::view::draw_floating_bar(frame, p, bar, area);
+    let button = bar.inset(4.0, 4.0);
+    app.hits.gif_toggle = button.intersect(area);
+    let hovered = app.pointer.hover == Hover::GifToggle;
+    if hovered {
+        frame.rect_clipped(button, winc_theme::RADIUS_POPUP - 4.0, p.hover, area);
+    }
+    let icon = if playing {
+        crate::icons::pause
+    } else {
+        crate::icons::play
+    };
+    let color = if hovered { p.text } else { p.text_muted };
+    icon(frame, (x + 18.0, y + 18.0), color, area);
 }
 
 /// 图片在窗口中的位置，对齐到物理像素。
@@ -215,6 +245,20 @@ fn convert(at: u32, of: u32, to: u32, up: bool) -> u32 {
     (if up { at.ceil() } else { at.floor() } as u32).min(to)
 }
 
+/// 为透明图片绘制随主题变化的背景。
+pub(in crate::view) fn picture_checker(frame: &mut Frame<'_>, p: &Palette, rect: Rect, clip: Rect) {
+    // 底色上隔一格叠一层悬停色；底色不透明，叠好的颜色也不透明，整片一遍填完。
+    let (base, over) = (p.selected_inactive, p.hover);
+    let mix = |b: f32, o: f32| b + (o - b) * over.a;
+    let tinted = Color {
+        r: mix(base.r, over.r),
+        g: mix(base.g, over.g),
+        b: mix(base.b, over.b),
+        a: base.a,
+    };
+    frame.checker(rect, CHECKER, (tinted, base), clip);
+}
+
 /// 把位图 `pixels` 绘制到 `rect`（逻辑像素）：大小相同时逐像素绘制，否则取最近的像素缩放。
 fn blit(frame: &mut Frame<'_>, rect: Rect, size: (u32, u32), pixels: &Pixels, clip: Rect) {
     if size == (pixels.width, pixels.height) {
@@ -237,6 +281,7 @@ fn draw_raster(
     (id, picture): (winc_editor::DocumentId, &Arc<winc_preview::image::Picture>),
     pixels: &Pixels,
     (shown, goal): (&Placed, &Placed),
+    animating: bool,
 ) {
     let size = goal.size;
     let (width, height) = (pixels.width, pixels.height);
@@ -244,7 +289,9 @@ fn draw_raster(
     let enlarged = |size: (u32, u32)| size.0 >= width && size.1 >= height;
     let zoom = PIXEL_ZOOM * goal.scale;
     let inspected = size.0 as f32 >= width as f32 * zoom && size.1 as f32 >= height as f32 * zoom;
-    if size == (width, height) || inspected {
+    // 动画播放期间每帧寿命很短：直接缩放绘制，避免每帧在最近邻与后台双线性缓存之间来回切换
+    // 造成闪烁，同时省去逐帧分配缩放缓存和后台线程开销；暂停后立即恢复高质量插值缓存。
+    if animating || size == (width, height) || inspected {
         app.preview.picture_cache = None;
         return blit(frame, shown.whole(), shown.size, pixels, shown.clip);
     }

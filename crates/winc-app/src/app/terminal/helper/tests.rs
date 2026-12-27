@@ -149,7 +149,7 @@ fn a_folder_on_a_remote_host_opens_ssh_into_it() {
                 "22022",
                 "me@devbox",
                 "--",
-                r"cd '/srv/it'\''s here' && exec $SHELL -l",
+                r"cd '/srv/it'\''s here' && exec env 'COLORTERM=truecolor' $SHELL -l",
             ]
         );
         assert_eq!(cwd, "");
@@ -158,7 +158,14 @@ fn a_folder_on_a_remote_host_opens_ssh_into_it() {
     let plain = winc_backend::Target::new("devbox").unwrap();
     let root = winc_backend::virtual_path(&plain, b"/");
     let (_, args, _) = launched(None, root.to_str().unwrap(), false);
-    assert_eq!(args[3..], ["devbox", "--", "cd '/' && exec $SHELL -l"]);
+    assert_eq!(
+        args[3..],
+        [
+            "devbox",
+            "--",
+            "cd '/' && exec env 'COLORTERM=truecolor' $SHELL -l",
+        ]
+    );
 }
 
 #[test]
@@ -237,7 +244,7 @@ fn a_windows_host_gets_a_command_its_login_shell_understands() {
     );
     assert_eq!(
         command(Shell::PowerShell, None),
-        r"Set-Location -LiteralPath 'C:\Users\me\My App'; & 'powershell.exe' '-NoLogo'"
+        r"$env:COLORTERM = 'truecolor'; Set-Location -ErrorAction Stop -LiteralPath 'C:\Users\me\My App'; & (Get-Process -Id $PID).Path -NoLogo"
     );
     // 含空格的程序路径：cmd 中加双引号，PowerShell 中加单引号并经调用运算符启动。
     let bash = Some(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#);
@@ -247,6 +254,39 @@ fn a_windows_host_gets_a_command_its_login_shell_understands() {
     );
     assert_eq!(
         command(Shell::PowerShell, bash),
-        r"Set-Location -LiteralPath 'C:\Users\me\My App'; & 'C:\Program Files\Git\bin\bash.exe' '--login' '-i'"
+        r"$env:COLORTERM = 'truecolor'; Set-Location -ErrorAction Stop -LiteralPath 'C:\Users\me\My App'; & 'C:\Program Files\Git\bin\bash.exe' '--login' '-i'"
     );
+}
+
+#[test]
+fn a_docker_container_opens_docker_exec_locally_and_over_ssh() {
+    let local = winc_backend::Target::docker("my-dev", None).unwrap();
+    let local_at =
+        winc_backend::locate(&winc_backend::virtual_path(&local, b"/workspace")).unwrap();
+    let launch = remote_launch(&local_at, Integration::Off, None, None, None);
+    assert_eq!(launch.program.as_deref(), Some(&b"docker"[..]));
+    let args: Vec<String> = launch
+        .args
+        .into_iter()
+        .map(|a| String::from_utf8(a).unwrap())
+        .collect();
+    assert_eq!(&args[..5], ["exec", "-it", "my-dev", "sh", "-c"]);
+    assert!(args[5].starts_with("cd '/workspace' && "));
+
+    let host = winc_backend::Target::new("alice@devbox:2222").unwrap();
+    let remote = winc_backend::Target::docker("gpu-box", Some(&host)).unwrap();
+    let remote_at =
+        winc_backend::locate(&winc_backend::virtual_path(&remote, b"/srv/app")).unwrap();
+    let launch = remote_launch(&remote_at, Integration::Off, None, None, None);
+    assert_eq!(launch.program.as_deref(), Some(&b"ssh"[..]));
+    let args: Vec<String> = launch
+        .args
+        .into_iter()
+        .map(|a| String::from_utf8(a).unwrap())
+        .collect();
+    assert!(args.windows(2).any(|w| w == ["-p", "2222"]));
+    assert!(args.contains(&"alice@devbox".to_owned()));
+    let cmd = args.last().unwrap();
+    assert!(cmd.starts_with("docker exec -it 'gpu-box' sh -c "));
+    assert!(cmd.contains("/srv/app"));
 }

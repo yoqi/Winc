@@ -119,7 +119,7 @@ impl App {
     /// 是否不经询问直接启动 `key`：模块开启，项目未设为不再询问，且用户为该项目启用过同一服务器
     /// 或设置为启动所有项目的语言服务器且项目未指定服务器选项。
     ///
-    /// 在插件指定的存放程序的目录中找到的程序来自项目，只在用户为该项目启用过时自动启动。上次
+    /// 由项目选定或在项目目录中找到的程序，只在用户为该项目启用过时自动启动。上次
     /// 启动失败或异常退出的服务器不再自动启动，避免每打开一个文件就重试一次。由用户启动或重新
     /// 启动时再次尝试。
     pub(super) fn auto_starts_lsp(&self, key: &ServerKey) -> bool {
@@ -133,7 +133,7 @@ impl App {
                 .is_some_and(|server| server.client.is_none() && server.error.is_some())
     }
 
-    /// `key` 的程序是否是查找时在插件指定的存放程序的目录里找到的。
+    /// `key` 的程序是否由项目选定或来自项目目录。
     fn project_lsp_program(&self, key: &ServerKey) -> bool {
         self.lsp
             .probes
@@ -185,10 +185,11 @@ impl App {
         policy.excluded_roots().any(|root| path.starts_with(root))
     }
 
-    /// 开关语言服务器模块后更新本窗口。
+    /// 语言服务器变为可用或不可用后更新本窗口。
     ///
-    /// 关闭时停止全部服务器，收起启用提示，并清除查找结果和本窗口服务器的已询问记录。开启时重新
-    /// 查找已打开的文档，无需重新打开文件即可给出启用提示或自动启动。
+    /// 不可用时不再使用各服务器，设置中写明关闭时停止全部服务器。同时收起启用
+    /// 提示，并清除查找结果和本窗口服务器的已询问记录。可用时重新查找已打开的文档，无需重新打开
+    /// 文件即可给出启用提示或自动启动。
     pub(in crate::app) fn lsp_module_changed(&mut self) {
         if self.lsp_enabled() {
             self.link.shared.lsp.borrow_mut().forget_exited();
@@ -199,9 +200,15 @@ impl App {
             self.request_redraw();
             return;
         }
+        self.close_problems_tab();
         self.lsp.projects = Default::default();
         self.lsp.manifests.fixes = Default::default();
-        self.stop_all_lsp();
+        // 设置中写明的关闭用于全部窗口，插件可以只在本窗口的项目中关闭。
+        if self.config.lsp_enabled == Some(false) {
+            self.stop_all_lsp();
+        } else {
+            self.leave_lsp();
+        }
         self.close_lsp_installs(|_| true);
         self.discard_lsp_installs();
         self.reset_lsp_settings();
@@ -247,24 +254,36 @@ impl App {
     /// 只清除指定文档的查找结果，保留其他文档共用的服务器。
     pub(super) fn reprobe_lsp_documents(&mut self, ids: Vec<DocumentId>) {
         let mut unused = std::collections::HashSet::new();
+        let mut waiting = Vec::new();
         for &id in &ids {
             if let Some(probe) = self.lsp.probes.remove(&id) {
                 unused.extend(probe.keys().cloned());
             }
-            self.lsp.pending.remove(&id);
+            let lookup = self.lsp.pending.remove(&id).filter(|lookup| lookup.waiting);
+            waiting.extend(lookup.map(|lookup| (id, lookup.request)));
         }
+        self.sync_lsp_documents();
+        self.release_unused_lsp(unused);
+        // 等待官方插件的查找保留用户启动服务器的要求。
+        for (id, request) in waiting {
+            self.probe_lsp_requested(id, request);
+        }
+        for id in ids {
+            self.probe_lsp(id, false);
+        }
+    }
+
+    /// 退出已失去最后一个关联文档的服务器，收起相应提示并清除工作区符号。
+    pub(super) fn release_unused_lsp(&mut self, mut unused: std::collections::HashSet<ServerKey>) {
         for key in self.lsp.probes.values().flat_map(Probe::keys) {
             unused.remove(key);
         }
         self.close_lsp_offers(|key| unused.contains(key));
-        self.sync_lsp_documents();
         let owner = self.lsp_owner();
         let hub = self.lsp_hub();
         for key in &unused {
+            self.workspace_symbols_detached(key);
             hub.borrow_mut().leave_server(key, owner);
-        }
-        for id in ids {
-            self.probe_lsp(id, false);
         }
     }
 

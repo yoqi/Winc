@@ -77,23 +77,29 @@ pub(super) struct Original {
     /// 扫描到的内容中的换行数（`\n` 的个数）。
     pub(super) newlines: u64,
     /// 检查点，行号和字符偏移均升序。
-    pub(super) checkpoints: Vec<Checkpoint>,
+    pub(super) checkpoints: Arc<Vec<Checkpoint>>,
     /// 超长行内部的位置记录，字符偏移升序；`line` 是所在行的行号。
     ///
     /// 检查点只设在行首，按字符位置查找时最多要从行首读到目标。超长行可达数 MB，
     /// 因此在行内每隔一个读取块（[`CHUNK`]）另记一处，查找时最多读一个读取块。
-    pub(super) marks: Vec<Checkpoint>,
+    pub(super) marks: Arc<Vec<Checkpoint>>,
     /// 内容是否全部是合法的 UTF-8。
     pub(super) utf8: bool,
     /// 内容中第一个换行是否为 `\r\n`。
     pub(super) crlf: bool,
     /// 最长一行的字节数（不含 `\n`）。
     pub(super) longest_line: u64,
+    /// 建索引时内容开头的最多 4 KiB。
+    ///
+    /// `tail` 只能发现末尾未变，当文件被整个重写且新内容的末尾恰好与旧内容相同时，`tail`
+    /// 仍然匹配，但行索引已经失效。同时核对开头可排除这种情况：整个重写后开头通常也不同；
+    /// 文件大于 8 KiB 时开头和末尾合计覆盖 8 KiB，更难以同时伪造。
+    pub(super) head: Vec<u8>,
     /// 建索引时内容末尾的最多 4 KiB。
     ///
     /// 发现外部修改时文件已经改变，`Original` 里只剩当时的行索引。`grow` 用这份记录确认
     /// 原有的末尾没有变动；重新读取文件得到的已是修改后的内容，无法用于比较。
-    pub(super) tail: Vec<u8>,
+    pub(super) tail: Arc<Vec<u8>>,
     /// 最近换算过的字符位置：字符偏移到（字节偏移，所在行号），见 [`MEMO_CAP`]。
     ///
     /// 原文的内容不变，这些位置就一直有效：末尾追加的内容不改变已有字符的位置。
@@ -131,6 +137,7 @@ impl Original {
             mirror: self.mirror.as_ref().map(Mirror::try_clone).transpose()?,
             checkpoints: self.checkpoints.clone(),
             marks: self.marks.clone(),
+            head: self.head.clone(),
             tail: self.tail.clone(),
             memo: Mutex::default(),
             ..*self
@@ -151,6 +158,19 @@ impl Original {
         self.mirror
             .as_ref()
             .map_or(&self.file, |mirror| &mirror.remote)
+    }
+
+    /// 原有内容的开头（最多 4 KiB）是否与建索引时记录的 `head` 相同；远端的原文与远端的文件
+    /// 比较。
+    ///
+    /// 与 [`tail_intact`] 配合使用：仅核对末尾时，整体重写但末尾恰好相同的文件无法发现；
+    /// 同时核对开头，可排除这种情况，避免对失效的行索引继续使用。
+    pub(super) fn head_intact(&self) -> bool {
+        let check = self.head.len();
+        let mut now = vec![0; check];
+        self.source()
+            .read_full(self.base, &mut now)
+            .is_ok_and(|n| n == check && now == self.head)
     }
 
     /// 原有内容的末尾（最多 4 KiB）是否与建索引时记录的 `tail` 相同；远端的原文与远端的文件
@@ -182,12 +202,13 @@ impl Original {
             len: metadata.len.saturating_sub(base),
             chars: 0,
             newlines: 0,
-            checkpoints: Vec::new(),
-            marks: Vec::new(),
+            checkpoints: Arc::default(),
+            marks: Arc::default(),
             utf8: true,
             crlf: false,
             longest_line: 0,
-            tail: Vec::new(),
+            head: Vec::new(),
+            tail: Arc::default(),
             memo: Mutex::default(),
         };
         original.index(workers, progress)?;
@@ -218,7 +239,8 @@ impl Original {
         .collect::<io::Result<Vec<_>>>()?;
 
         let total: usize = segments.iter().map(|s| s.checkpoints.len()).sum();
-        self.checkpoints = Vec::with_capacity(total);
+        let mut checkpoints = Vec::with_capacity(total);
+        let mut marks = Vec::new();
         let (mut line, mut char) = (0, 0);
 
         for segment in &segments {
@@ -227,26 +249,31 @@ impl Original {
                 byte: c.byte,
                 char: char + c.char,
             };
-            self.checkpoints
-                .extend(segment.checkpoints.iter().map(shift));
-            self.marks.extend(segment.marks.iter().map(shift));
+            checkpoints.extend(segment.checkpoints.iter().map(shift));
+            marks.extend(segment.marks.iter().map(shift));
             line += segment.newlines;
             char += segment.chars;
             self.utf8 &= segment.utf8;
             self.longest_line = self.longest_line.max(segment.longest_line);
         }
 
+        self.checkpoints = Arc::new(checkpoints);
+        self.marks = Arc::new(marks);
         self.crlf = segments.iter().find_map(|s| s.first_crlf).unwrap_or(false);
         self.len = segments.last().map_or(0, |s| s.end);
-        // 记录内容末尾的最多 4 KiB，供 `grow` 与文件当前的末尾比较。
+        // 记录内容开头和末尾的最多 4 KiB，供 `grow` 与文件当前的内容比较。
         let check = self.len.min(4 << 10) as usize;
+        let mut head = vec![0; check];
+        if self.file.read_full(self.base, &mut head).is_ok() {
+            self.head = head;
+        }
         let mut tail = vec![0; check];
         if self
             .file
             .read_full(self.base + self.len - check as u64, &mut tail)
             .is_ok()
         {
-            self.tail = tail;
+            self.tail = Arc::new(tail);
         }
         self.newlines = line;
         self.chars = char;
@@ -399,9 +426,11 @@ fn segment_bounds(file: &Handle, base: u64, len: u64, count: u64) -> io::Result<
             at += n as u64;
         }
 
-        if at < len && at > last {
-            bounds.push(at);
+        // 其后没有换行，后面的等分点也找不到。
+        if at >= len {
+            break;
         }
+        bounds.push(at);
     }
 
     bounds.push(len);

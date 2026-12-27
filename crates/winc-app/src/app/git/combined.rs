@@ -28,17 +28,22 @@ mod commit;
 mod find;
 mod scroll;
 mod selection;
+mod sync;
 
 use commit::Arrival;
 pub(crate) use commit::Source;
 
 use find::FindText;
+use sync::read_fully;
 
 /// 同时在后台比较的段数（取自调参）：看得见的段很快出来，又不让许多文件同时读进内存。
 const RUNNING: usize = 2;
 
 /// 段头那一行的高度（逻辑像素），与提交视图的文件行相近。上方的间隔见 [`App::combined_gap`]。
 pub(crate) const SECTION_ROW: f32 = 32.0;
+
+/// 图片段正文的高度（显示行）。绘制时始终按这个高度排版。
+pub(crate) const IMAGE_SECTION_ROWS: f64 = 18.0;
 
 /// 跳到一处更改后，它的第一行离视口顶边几行：与差异标签打开时的位置相同。
 const LEAD: f64 = 3.0;
@@ -49,7 +54,7 @@ pub(crate) enum Body {
     Waiting,
     /// 这个文件的差异，排法见 [`arrange`]。
     Ready(Box<DiffView>),
-    /// 不显示内容的原因：二进制、过大、子模块、无法读取，或文字没有变化。
+    /// 不显示内容的原因：二进制、过大、无法读取，或文字没有变化。
     Skipped(String),
 }
 
@@ -75,7 +80,7 @@ pub(crate) struct Section {
     running: bool,
     /// 比较时编辑器中这个文件的版本号；比较的是磁盘内容时为 `None`。
     revision: Option<u64>,
-    /// 比较磁盘内容时文件的大小和修改时间（读文件之前取）；比较的是编辑器中的内容、远端的文件
+    /// 比较磁盘内容时文件的大小和修改时间（读文件之前取）。比较的是编辑器中的内容、子模块
     /// 或者取不到时为 `None`。
     stamp: Option<FileStamp>,
 }
@@ -86,16 +91,20 @@ pub(super) type FileStamp = (u64, Option<winc_backend::fs::Stamp>);
 
 /// `a` 与 `b` 两侧的内容是否都相同。
 fn same_text(a: &DiffView, b: &DiffView) -> bool {
-    a.old.text == b.old.text && a.new.text == b.new.text
+    let text = a.image.is_none() && b.image.is_none();
+    text && a.new.path == b.new.path && a.old.text == b.old.text && a.new.text == b.new.text
 }
 
-/// 本机文件 `path` 现在的大小和修改时间；远端的文件、取不到时为 `None`（每次都重新比较）。
+/// 本机文件 `path` 现在的大小和修改时间。远端的文件、取不到时为 `None`，不等待远端的应答。
 pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
     if winc_backend::is_remote(path) {
         return None;
     }
-    let meta = winc_backend::fs::metadata(path).ok()?;
-    Some((meta.len, meta.modified))
+    winc_backend::fs::symlink_metadata(path).ok().map(stamp_of)
+}
+
+fn stamp_of(meta: winc_backend::fs::Metadata) -> FileStamp {
+    (meta.len, meta.modified)
 }
 
 impl Section {
@@ -104,6 +113,7 @@ impl Section {
         match &self.body {
             _ if self.folded => 0.0,
             Body::Waiting => 1.0,
+            Body::Ready(view) if view.image.is_some() => IMAGE_SECTION_ROWS,
             Body::Ready(view) => view.scroll_rows() as f64,
             Body::Skipped(_) => 0.0,
         }
@@ -112,7 +122,7 @@ impl Section {
     /// 增删行数；还没比较完、不显示内容时为 `None`。
     pub(crate) fn stats(&self) -> Option<(usize, usize)> {
         match &self.body {
-            Body::Ready(view) => Some(view.stats()),
+            Body::Ready(view) if view.image.is_none() => Some(view.stats()),
             _ => None,
         }
     }
@@ -242,7 +252,7 @@ fn group_kind(entry: &Entry, group: CommitGroup, staging: bool) -> DiffKind {
         _ if entry.conflicted() || !staging => DiffKind::Whole,
         CommitGroup::Staged => DiffKind::Staged,
         CommitGroup::Changes => DiffKind::Unstaged,
-        CommitGroup::Conflicts | CommitGroup::Untracked => DiffKind::Whole,
+        CommitGroup::Conflicts | CommitGroup::Custom(_) | CommitGroup::Untracked => DiffKind::Whole,
     }
 }
 
@@ -385,8 +395,12 @@ impl App {
 
     /// 视口顶边落在第几段、离这一段开头多远：重新排版后据此把这个位置放回原处。
     fn combined_anchor(&self) -> Option<(usize, f64)> {
+        self.combined_anchor_in(&self.combined_starts())
+    }
+
+    /// 同 [`Self::combined_anchor`]，`starts` 是已经算好的各段起始位置。
+    fn combined_anchor_in(&self, starts: &[f64]) -> Option<(usize, f64)> {
         let scroll = self.combined_scroll();
-        let starts = self.combined_starts();
         let i = starts.partition_point(|&s| s <= scroll).checked_sub(1)?;
         (i + 1 < starts.len()).then(|| (i, scroll - starts[i]))
     }
@@ -423,7 +437,7 @@ impl App {
             return;
         };
         let (rows, view) = (self.combined_rows(), self.combined_parts().body.h);
-        let max = crate::layout::editor_max_scroll(rows, view, self.fonts.line_height);
+        let max = winc_layout::editor_max_scroll(rows, view, self.fonts.line_height);
         let row = row.clamp(0.0, max.max(0.0));
         set_scroll_line(&mut self.editor.documents[index], row);
         self.request_redraw();
@@ -519,7 +533,7 @@ impl App {
     /// 切换「合并差异视图」（`git.combinedDiff`）：差异标题栏上的按钮和命令面板，与设置中的
     /// 是同一项；正在看的视图随之切换（见 [`Self::apply_combined_view`]）。
     pub(in crate::app) fn toggle_combined_diff(&mut self) {
-        self.settings_toggle(crate::layout::Setting::GitCombinedDiff);
+        self.settings_toggle(winc_layout::Setting::GitCombinedDiff);
     }
 
     /// 提交视图列出的各个文件：（路径，比较的内容，状态），顺序同列表，收起的组和目录也算。
@@ -561,7 +575,7 @@ impl App {
         let entries = self.combined_entries();
         let oid = self.git.status.as_ref().and_then(|s| s.oid.clone());
         let revisions: Vec<Option<u64>> = (entries.iter())
-            .map(|(path, _, _)| self.editor_revision(path))
+            .map(|(path, _, _)| self.worktree_document(path).map(|d| d.revision))
             .collect();
         // 没在编辑器里打开的文件看磁盘上的大小和修改时间：没变时不重新比较。
         let stamps: Vec<Option<FileStamp>> = (entries.iter().zip(&revisions))
@@ -585,26 +599,41 @@ impl App {
             .filter_map(|(at, hits)| Some((tab.sections.get(at)?.id, hits)))
             .collect();
         let before: Vec<u32> = tab.sections.iter().map(|s| s.id).collect();
-        let mut old = std::mem::take(&mut tab.sections);
+        let mut old: HashMap<_, VecDeque<_>> = HashMap::new(); // 停止跟踪的文件有两段键相同。
+        for s in std::mem::take(&mut tab.sections) {
+            let key = (s.path.clone(), s.kind);
+            old.entry(key).or_default().push_back(s);
+        }
+        // 远端的文件在后台核对，见 `check_remote_sections`。
+        let mut unchecked = Vec::new();
         let entries = entries.into_iter().zip(revisions).zip(stamps);
         for (((path, kind, change), revision), stamp) in entries {
-            let found = old.iter().position(|s| s.path == path && s.kind == kind);
-            let section = match found.map(|i| old.swap_remove(i)) {
+            let same_key = old.get_mut(&(path.clone(), kind));
+            let section = match same_key.and_then(VecDeque::pop_front) {
                 // 提交号和状态都没变，比较的是编辑器里的同一个版本、或者磁盘上没改过的文件：
                 // 内容不会变，不必重新比较。有一侧是暂存区的总是重新比较：暂存区可能在别处改变，
                 // 同差异标签。
                 Some(mut section) => {
+                    // 文档已不在本窗口时，它留下的未保存文本要换成磁盘上的内容。
+                    section.stale |= revision.is_none()
+                        && matches!(&section.body, Body::Ready(view) if view.source.is_some());
                     let unchanged = match revision {
                         Some(_) => section.revision == revision,
                         None => {
                             section.revision.is_none() && stamp.is_some() && section.stamp == stamp
                         }
                     };
-                    let same = !moved
-                        && section.kind == DiffKind::Whole
-                        && section.change == change
-                        && unchanged;
-                    section.stale |= !same;
+                    let same =
+                        !moved && section.kind == DiffKind::Whole && section.change == change;
+                    let remote = revision.is_none()
+                        && section.revision.is_none()
+                        && section.stamp.is_some()
+                        && winc_backend::is_remote(&section.path);
+                    if same && remote && !section.stale {
+                        unchecked.push((section.id, section.path.clone()));
+                    } else {
+                        section.stale |= !(same && unchanged);
+                    }
                     section.change = change;
                     section
                 }
@@ -647,15 +676,8 @@ impl App {
             self.combined_restore((i, offset));
         }
         self.pump_combined();
+        self.check_remote_sections(unchecked);
         self.request_redraw();
-    }
-
-    /// 编辑器中打开着的 `path` 的版本号；没有打开时为 `None`。
-    fn editor_revision(&self, path: &Path) -> Option<u64> {
-        let canonical = self.editor.document_path(path);
-        (self.editor.documents.iter())
-            .find(|d| d.path.as_deref() == Some(canonical.as_path()) && d.holds_file_text())
-            .map(|d| d.revision)
     }
 
     /// 排版时（绘制之前）整理「未提交的更改」：各段跟上编辑器中的修改、按设置断行，标题跟着
@@ -666,44 +688,27 @@ impl App {
         let Some(index) = self.combined_index().filter(|_| self.combined_active()) else {
             return;
         };
-        let anchor = self.combined_anchor();
         let before = self.combined_starts();
-        for i in self.combined_out_of_sync() {
+        let anchor = self.combined_anchor_in(&before);
+        let stale = self.combined_out_of_sync();
+        // 高度没有变化的帧（例如滚动）不再算一遍各段的位置。
+        let mut changed = !stale.is_empty();
+        for i in stale {
             self.draw_combined_section(i, |app| app.sync_diff_source(index));
         }
-        self.sync_combined_wrap();
+        changed |= self.sync_combined_wrap();
         // 折叠的过渡中标签逐帧变短：滚到底时跟着往回收，不在结束时跳一下。
         if self.combined_tab().is_some_and(CombinedTab::folding) {
             self.clamp_scroll();
+            changed = true;
         }
-        if self.combined_starts() != before
+        if changed
+            && self.combined_starts() != before
             && let Some(anchor) = anchor
         {
             self.combined_restore(anchor);
         }
         self.sync_combined_title();
-    }
-
-    /// 右侧跟着的编辑器文档有了新版本、需要重新比较的段（见 `App::sync_diff_source`）：每帧
-    /// 只换进这些段，不逐段换进换出。
-    fn combined_out_of_sync(&self) -> Vec<usize> {
-        let Some(tab) = self.combined_tab() else {
-            return Vec::new();
-        };
-        let revision = |path: &Path| {
-            (self.editor.documents.iter())
-                .find(|d| d.path.as_deref() == Some(path))
-                .map(|d| d.revision)
-        };
-        (tab.sections.iter().enumerate())
-            .filter_map(|(i, section)| {
-                let Body::Ready(view) = &section.body else {
-                    return None;
-                };
-                let now = revision(view.new.path.as_deref()?)?;
-                (view.source != Some(now)).then_some(i)
-            })
-            .collect()
     }
 
     /// 后台重新比较完的差异（大文件在编辑器中改了以后，见 `App::poll_rediffs`）属于「未提交的
@@ -715,14 +720,15 @@ impl App {
         old: &Rope,
     ) -> Option<&mut DiffView> {
         let tab = self.git.combined.as_mut().filter(|t| t.doc == doc)?;
-        tab.sections.iter_mut().find_map(|s| match &mut s.body {
-            Body::Ready(view)
-                if view.new.path.as_deref() == Some(path) && view.old.text == *old =>
-            {
-                Some(&mut **view)
-            }
+        let i = tab.sections.iter().position(|s| {
+            matches!(&s.body, Body::Ready(view)
+                if view.new.path.as_deref() == Some(path) && view.old.text == *old)
+        })?;
+        tab.section_edited();
+        match &mut tab.sections[i].body {
+            Body::Ready(view) => Some(view),
             _ => None,
-        })
+        }
     }
 
     /// 绘制前按屏幕上的位置重新找鼠标下的那一段：滚动时鼠标没动，下面的段也会换。
@@ -783,6 +789,8 @@ impl App {
         };
         let (path, kind) = (section.path.clone(), section.kind);
         let sender = tab.results.0.clone();
+        let entry = self.status_entry(&root, &path);
+        let submodule = entry.as_ref().is_some_and(|entry| entry.is_submodule);
         let snapshot = self.editor_snapshot(&path);
         let Some(tab) = self.git.combined.as_mut() else {
             return;
@@ -804,14 +812,15 @@ impl App {
         let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_git(UserEvent::GitCombined, move |tool| {
             // 先取大小和修改时间再读：读的时候文件又变了，下次刷新时仍看得出来。
-            let stamp = (kind == DiffKind::Whole && revision.is_none())
-                .then(|| file_stamp(&path))
+            let stamp = (kind == DiffKind::Whole && revision.is_none() && !submodule)
+                .then(|| winc_backend::fs::symlink_metadata(&path).ok().map(stamp_of))
                 .flatten();
             let view = match &tool {
                 Ok(git) => prepare(
                     git,
                     &root,
-                    &path,
+                    (&path, entry.as_ref()),
+                    submodule,
                     snapshot,
                     oid.as_deref(),
                     kind,
@@ -820,6 +829,8 @@ impl App {
                 ),
                 Err(e) => Err(unusable(e)),
             };
+            // 远端的内容没有读全时不记大小和修改时间：文件没有变，下次刷新仍重新读取。
+            let stamp = stamp.filter(|_| !winc_backend::is_remote(&path) || read_fully(&view));
             let _ = sender.send(Arrival::Compared(Compared {
                 root,
                 path,
@@ -875,7 +886,12 @@ impl App {
             }
             section.body = match compared.view {
                 Ok(view) if view.is_identical() => {
-                    Body::Skipped(t!("git-combined-no-text-change").to_owned())
+                    let reason = if view.image.is_some() {
+                        t!("git-combined-no-image-change")
+                    } else {
+                        t!("git-combined-no-text-change")
+                    };
+                    Body::Skipped(reason.to_owned())
                 }
                 // 两侧的内容都没变：留着原来的差异，高亮、光标、展开的内容、追溯和查找都不用重来。
                 Ok(view) if kept => {
@@ -888,12 +904,14 @@ impl App {
                     body
                 }
                 Ok(mut view) => {
-                    arrange(
-                        &mut view,
-                        self.editor.diff_unified,
-                        self.editor.diff_collapse,
-                    );
-                    self.editor.apply_file_types(&mut view);
+                    if view.image.is_none() {
+                        arrange(
+                            &mut view,
+                            self.editor.diff_unified,
+                            self.editor.diff_collapse,
+                        );
+                        self.editor.apply_file_types(&mut view);
+                    }
                     if let Body::Ready(old) = &section.body {
                         view.inherit(old);
                     }
@@ -1008,35 +1026,6 @@ impl App {
         self.request_redraw();
     }
 
-    /// 按设置给各段断行（`editor.wordWrap`），宽度按各段的文字区算；断行变了时视口顶边的内容
-    /// 不动。
-    fn sync_combined_wrap(&mut self) {
-        if self.editor_covered() {
-            return;
-        }
-        let wrap = self.config.word_wrap == Some(true);
-        let tab_width = self.editor.active_tab_width();
-        let (body, cell) = (self.combined_parts().body, self.metrics.cell);
-        let anchor = self.combined_anchor();
-        let controls = self.render_control_characters();
-        let Some(tab) = self.git.combined.as_mut() else {
-            return;
-        };
-        let mut changed = false;
-        for section in &mut tab.sections {
-            let Body::Ready(view) = &mut section.body else {
-                continue;
-            };
-            view.set_render_controls(controls);
-            let parts = diff_parts(body, view, cell, self.diff.split_share);
-            let cols = parts.wrap_columns(cell);
-            changed |= view.set_wrap(wrap.then_some((cols, tab_width)));
-        }
-        if changed && let Some(anchor) = anchor {
-            self.combined_restore(anchor);
-        }
-    }
-
     /// 各段是否折叠未更改的行：工具栏上的开关据此换图标。没有比较完的段时按打开算。
     pub(crate) fn combined_collapses(&self) -> bool {
         let views = self.combined_tab().into_iter().flat_map(|t| &t.sections);
@@ -1139,13 +1128,19 @@ impl App {
             self.fetch_diff(&section.path, Target::Preview(seq), section.kind);
             return;
         };
-        view.aligned = false;
+        view.aligned = self.editor.diff_aligned;
         let title = super::diffs::diff_title(&section.path, section.kind);
         let doc = &mut self.editor.documents[index];
         doc.diff = Some(view);
         doc.title = Some(title);
         set_scroll_line(doc, (offset - header).max(0.0));
-        let tab = super::diffs::DiffTab::new(section.path, tab.oid, section.kind);
+        let submodule = self
+            .git
+            .root
+            .as_deref()
+            .and_then(|root| self.status_entry(root, &section.path))
+            .is_some_and(|entry| entry.is_submodule);
+        let tab = super::diffs::DiffTab::new(section.path, tab.oid, section.kind, submodule);
         self.git.diff_tabs.insert(id, tab);
         self.git.commit.preview = Some(id);
         self.clamp_scroll();
@@ -1214,12 +1209,10 @@ impl App {
             return;
         };
         let path = section.path.clone();
-        if !self.may_be_file(&path) {
-            self.flash(t!("git-commit-open-deleted"));
-            return;
-        }
-        self.open_path(&path);
-        self.set_focus(Focus::Editor);
+        let spot = self
+            .with_combined_section(i, |app| app.diff_spot())
+            .flatten();
+        self.open_diff_source(&path, spot);
     }
 
     /// 在单独的差异标签中打开第 `i` 段（段头上的按钮）：可以在那里编辑、按块暂存和逐行追溯。
@@ -1312,6 +1305,7 @@ impl App {
             return None;
         };
         tab.inside = Some(i);
+        let before = (view.old.revision(), view.new.revision());
         let section_hits = (tab.section_hits.iter())
             .find(|(at, _)| *at == i)
             .map(|(_, hits)| hits.clone())
@@ -1334,6 +1328,9 @@ impl App {
         if let Some(tab) = self.git.combined.as_mut() {
             tab.inside = None;
             if let Some(view) = self.editor.documents[index].diff.take() {
+                if (view.old.revision(), view.new.revision()) != before {
+                    tab.section_edited();
+                }
                 tab.sections[i].body = Body::Ready(view);
             }
         }
@@ -1458,7 +1455,7 @@ impl App {
         };
         let section = tab.current.and_then(|i| tab.sections.get(i));
         matches!(section, Some(Section { body: Body::Ready(view), .. })
-            if view.editing || view.read_selection.is_some())
+            if view.editing.is_some() || view.read_selection.is_some())
     }
 
     /// 点了标签上的 `hit`。
@@ -1484,8 +1481,8 @@ impl App {
             CombinedHit::Previous => self.step_combined_change(false),
             CombinedHit::Next => self.step_combined_change(true),
             CombinedHit::FoldFiles => self.fold_all_combined(!self.combined_files_folded()),
-            CombinedHit::Collapse => self.settings_toggle(crate::layout::Setting::DiffCollapse),
-            CombinedHit::Layout => self.settings_toggle(crate::layout::Setting::DiffInline),
+            CombinedHit::Collapse => self.settings_toggle(winc_layout::Setting::DiffCollapse),
+            CombinedHit::Layout => self.settings_toggle(winc_layout::Setting::DiffInline),
             CombinedHit::View => self.toggle_combined_diff(),
         }
         self.request_redraw();

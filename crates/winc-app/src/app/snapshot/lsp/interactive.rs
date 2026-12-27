@@ -23,6 +23,28 @@ pub(super) fn attach(mut app: App, key: ServerKey) -> App {
 pub(super) fn count(trace: &Path, method: &str) -> usize {
     methods(trace).iter().filter(|m| *m == method).count()
 }
+
+/// 保持快速打开和输入不变，重启时清掉旧符号，新进程就绪后自动补查。
+#[test]
+fn workspace_symbols_follow_a_restarted_server() {
+    let (app, dir, key, trace) = server_app("lsp-symbols-restart", false);
+    let mut app = attach(app, key.clone());
+    app.open_picker();
+    app.overlays.picker.input.set_text("#main");
+    app.picker_refresh();
+    app.lsp_feature_tick(Instant::now());
+    wait_for(&mut app, |app| app.workspace_symbol_row(0).is_some());
+    app.stop_lsp(&key, true);
+    assert!(app.overlays.picker.hits.is_empty());
+    wait_for(&mut app, |app| {
+        starts(&trace) == 2 && app.editor.active().unwrap().lsp_attached()
+    });
+    app.lsp_feature_tick(Instant::now());
+    wait_for(&mut app, |app| app.workspace_symbol_row(0).is_some());
+    assert_eq!(count(&trace, "workspace/symbol"), 2);
+    finish_server_fixture(app, dir);
+}
+
 /// 确认不带版本的工作区编辑在文档有尚未发送的修改时被拒绝，并向服务器报告失败。
 #[test]
 fn lsp_unversioned_workspace_edit_requires_synced_document() {
@@ -44,6 +66,78 @@ fn lsp_unversioned_workspace_edit_requires_synced_document() {
             .contains(r#""id":"apply-1","result":{"applied":false"#)
     });
     assert!(text(&app).starts_with("xfn main("));
+    finish_server_fixture(app, dir);
+}
+
+/// 未配置外部工具时，保存（含后台非激活标签）依次通过语言服务器执行 `source.fixAll` 与格式化；
+/// 显式配置外部命令后则让位于外部命令。
+#[test]
+fn save_reuses_lsp_for_fix_all_and_formatting_when_unconfigured() {
+    let (mut app, dir, trace) = ready("lsp-fixall-save");
+    let file = dir.join("short.rs");
+    app.config.fix_on_save = Some(true);
+    app.config.format_on_save = Some(true);
+
+    // 1. 当前标签保存：依次走 `source.fixAll`（含 `codeAction/resolve`）→ `didChange` → `formatting` → 落盘。
+    app.save_active();
+    app.wait_formatting();
+    app.wait_formatting();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn pretty_main() {\n    eprint!(\"hello\");\n}\n"
+    );
+    assert!(!app.editor.active().unwrap().is_dirty());
+    assert_eq!(count(&trace, "textDocument/codeAction"), 1);
+    assert_eq!(count(&trace, "codeAction/resolve"), 1);
+    assert_eq!(count(&trace, "textDocument/formatting"), 1);
+
+    // 2. 修改 `short.rs` 后切到其他标签再触发「全部保存」：后台非激活标签也能通过 LSP 正常格式化并落盘，且不污染当前活动标签。
+    app.config.fix_on_save = Some(false);
+    let other = dir.join("a.txt");
+    let other_before = std::fs::read_to_string(&other).unwrap();
+    std::fs::write(&file, "fn main() {\n    println!(\"bg\");\n}\n").unwrap();
+    let short_id = app.editor.active().unwrap().id;
+    let _ = app.editor.document_mut(short_id).unwrap().sync_with_disk();
+    let end = app.editor.document(short_id).unwrap().text().end_pos();
+    app.select(end, end);
+    app.run(Command::Insert("// tail\n".into()));
+    app.open_path(&other);
+    app.run_action(winc_keymap::Action::SaveAll);
+    app.wait_formatting();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn pretty_main() {\n    println!(\"bg\");\n}\n// tail\n"
+    );
+    assert_eq!(text(&app), other_before);
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), other_before);
+    assert_eq!(count(&trace, "textDocument/formatting"), 2);
+
+    // 3. 显式配置了外部格式化命令后，不再走 LSP `textDocument/formatting`。
+    let tool = dir.join("ext-fmt");
+    winc_backend::testing::write_script(&tool, "#!/bin/sh\ncat\n");
+    app.config
+        .format_commands
+        .insert("rust".into(), format!("'{}'", tool.display()));
+    app.open_path(&file);
+    app.jump_to(0, 0, 0);
+    app.run(Command::Insert("// ext\n".into()));
+    app.save_active();
+    app.wait_formatting();
+    assert_eq!(count(&trace, "textDocument/formatting"), 2);
+
+    // 4. `codeAction/resolve` 返回 `disabled` 且同时附带 `edit` 时，保存应跳过该编辑、保留原文。
+    let disabled = dir.join("disabled.rs");
+    let before = "fn main() {\n    println!(\"keep\");\n}\n";
+    std::fs::write(&disabled, before).unwrap();
+    app.config.fix_on_save = Some(true);
+    app.config.format_on_save = Some(false);
+    app.open_path(&disabled);
+    wait_for(&mut app, |app| app.editor.active().unwrap().lsp_attached());
+    app.save_active();
+    app.wait_formatting();
+    assert_eq!(std::fs::read_to_string(&disabled).unwrap(), before);
+    assert_eq!(count(&trace, "codeAction/resolve"), 2);
+
     finish_server_fixture(app, dir);
 }
 

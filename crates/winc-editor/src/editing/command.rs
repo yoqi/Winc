@@ -6,8 +6,7 @@
 use std::borrow::Cow;
 
 use winc_config::{AutoPair, AutoPairs};
-use winc_core::edit::{self, EditKind, EditOptions, Transaction};
-use winc_core::text::Aligned;
+use winc_core::edit::{self, BracketMemo, EditKind, EditOptions, Transaction};
 use winc_core::transform::{self, Case, JsonLayout};
 use winc_core::{Lines, Restored, Selection, movement};
 use winc_syntax::{Highlighter, Language};
@@ -18,7 +17,7 @@ use crate::editing::folding::Tracked;
 
 /// 编辑命令推算行首状态时最多推算的行数：超出时，查找内嵌代码的语言按整个文件的语言，判断
 /// 结束引号按不在字符串中。
-const STATE_SCAN: usize = 20_000;
+pub(super) const STATE_SCAN: usize = 20_000;
 
 /// 编辑命令。
 ///
@@ -145,6 +144,8 @@ pub enum Command {
         /// 是否向下复制。
         down: bool,
     },
+    /// 把选中的文字重复一份，紧接在选区之后并选中。没有选区时向下复制整行。
+    Duplicate,
     /// 把选中的文字拖放到位置 `at`（字符偏移）：`copy` 为真时复制，否则移动。
     DropText {
         /// 放下的位置（字符偏移）。
@@ -168,6 +169,10 @@ pub enum Command {
         /// 是否按降序排列。
         descending: bool,
     },
+    /// 删除重复行，每组相同的行保留第一行。选区在一行之内时处理整个文件。
+    RemoveDuplicateLines,
+    /// 删除空行和只含空白的行。选区在一行之内时处理整个文件。
+    RemoveBlankLines,
     /// 合并行（`⌃J`）。
     JoinLines,
     /// 删除整个文件中每行行尾的空白。
@@ -203,6 +208,18 @@ pub enum Command {
 }
 
 impl Command {
+    /// 命令是否按选区所在嵌入代码的语言处理注释。
+    pub(super) fn uses_comment_scope(&self) -> bool {
+        matches!(
+            self,
+            Command::ToggleComment
+                | Command::ToggleBlockComment
+                | Command::Newline
+                | Command::LineBreakInsert
+                | Command::OpenLine { below: true }
+        )
+    }
+
     /// 是否会修改文本。
     ///
     /// 只读文档拒绝返回真值的命令。
@@ -259,7 +276,18 @@ impl Document {
             self.record_cursors();
         }
 
-        if self.has_cursors() && !matches!(command, Command::Undo | Command::Redo) {
+        if self.linked.is_some() && self.execute_linked(&command, page_lines, tab_width, auto_pairs)
+        {
+            return;
+        }
+
+        if command == Command::ToggleComment {
+            self.prepare_jsx_comment();
+        }
+
+        // `Command::Duplicate` 的事务已包含全部选区。
+        let whole = matches!(command, Command::Undo | Command::Redo | Command::Duplicate);
+        if self.has_cursors() && !whole {
             self.execute_each(command, page_lines, tab_width, auto_pairs);
         } else {
             self.execute_one(command, page_lines, tab_width, auto_pairs);
@@ -297,7 +325,9 @@ impl Document {
                 if self.grown.last().map(|&(_, to)| to) != Some(self.selection) {
                     self.grown.clear();
                 }
-                if let Some(next) = transform::expand_selection(&self.text, self.selection) {
+                let quoted = self.highlighter.quoted_brackets(&self.text);
+                let next = transform::expand_selection(&self.text, self.selection, quoted);
+                if let Some(next) = next {
                     self.grown.push((self.selection, next));
                     self.selection = next;
                 }
@@ -341,6 +371,7 @@ impl Document {
                     inlays: &mut self.inlays,
                     run: &mut self.run,
                     snippet: &mut self.snippet_edits,
+                    hold: false,
                 };
                 let result = if undo {
                     self.history.undo(&mut text)
@@ -354,8 +385,15 @@ impl Document {
                 self.restore(result, measured);
             }
             command if command.is_edit() => {
-                if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs) {
+                if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs, None) {
                     self.apply(transaction);
+                }
+            }
+            Command::JumpToBracket => {
+                let quoted = self.highlighter.quoted_brackets(&self.text);
+                let target = transform::jump_to_bracket(&self.text, self.selection.head, quoted);
+                if let Some(target) = target {
+                    self.selection = Selection::point(target);
                 }
             }
             command => {
@@ -390,24 +428,26 @@ impl Document {
             return;
         }
         let delta = self.line_delta(delta);
-        // CSV 按列对齐显示时，按绘制出的列位置上下移动，保持在同一列。
-        let rule = self.cell_rule(tab_width);
-        let (pos, goal) = match self.columns(tab_width) {
-            Some(columns) => movement::vertical(
+        let line = self.text.line_of(before);
+        // CSV 按列对齐显示时，按绘制出的列位置上下移动，保持在同一列。内联提示和色块的宽度因行
+        // 而异。这些情况按各行自己的显示列换算。
+        let (pos, goal) = if self.columns(tab_width).is_some()
+            || !self.inlays.is_empty()
+            || self.shows_whole_line(line)
+            || self.shows_whole_line(line.saturating_add_signed(delta))
+        {
+            self.indexed_vertical(delta, tab_width)
+        } else {
+            movement::vertical(
                 &self.text,
                 self.selection.head,
                 delta,
                 self.goal_cell,
-                Aligned {
-                    columns: &columns,
-                    rule,
+                winc_core::text::Units {
+                    rule: self.cell_rule(tab_width),
+                    gaps: winc_core::text::Gaps::NONE,
                 },
-            ),
-            // 内联提示和色块的宽度因行而异，按各行自己的显示列换算。
-            None if !self.inlays.is_empty() => self.inlay_vertical(delta, tab_width),
-            None => {
-                movement::vertical(&self.text, self.selection.head, delta, self.goal_cell, rule)
-            }
+            )
         };
         self.goal_cell = Some(goal);
         self.selection = self.selection.moved_to(pos, extend);
@@ -416,16 +456,16 @@ impl Document {
 
     /// 返回光标上下移动 `delta` 行后的（位置，目标显示列），显示列计入各行的内联提示；越过首尾
     /// 的规则见 [`movement::vertical`]。
-    fn inlay_vertical(&self, delta: isize, tab_width: usize) -> (usize, usize) {
+    fn indexed_vertical(&self, delta: isize, tab_width: usize) -> (usize, usize) {
         let (line, col) = self.text.pos_to_line_col(self.selection.head);
-        let goal = (self.goal_cell).unwrap_or_else(|| self.col_to_cell(line, col, tab_width));
+        let goal = (self.goal_cell).unwrap_or_else(|| self.col_to_x(line, col, tab_width));
         let Some(target) = line.checked_add_signed(delta) else {
             return (0, goal);
         };
         if target >= self.text.line_count() {
             return (self.text.end_pos(), goal);
         }
-        let col = self.cell_to_col(target, goal, tab_width);
+        let col = self.x_to_col(target, goal, tab_width);
         let pos = self.text.line_col_to_pos(target, col);
         (movement::snap_to_grapheme(&self.text, pos), goal)
     }
@@ -506,19 +546,29 @@ impl Document {
             Command::DocStart { extend } => sel.moved_to(0, extend),
             Command::DocEnd { extend } => sel.moved_to(text.end_pos(), extend),
             Command::SelectAll => Selection::new(0, text.end_pos()),
-            Command::JumpToBracket => {
-                transform::jump_to_bracket(text, sel.head).map_or(sel, Selection::point)
-            }
             _ => sel,
         }
     }
 
-    /// 把编辑类命令转换为事务；命令没有产生修改时返回 `None`。
+    /// 切换行注释之前，把词法分析推进到最后一处选区的第一行。
+    ///
+    /// JSX 标签之间的注释写法由词法状态决定，前一次修改之后的各行可能尚未重新分析。
+    pub(crate) fn prepare_jsx_comment(&mut self) {
+        if matches!(self.highlighter.language().id, "javascript" | "tsx") {
+            let last = self.all_selections().map(|sel| sel.from()).max();
+            let line = self.text.line_of(last.unwrap_or(0));
+            self.highlighter.prepare(&self.text, line);
+        }
+    }
+
+    /// 把编辑类命令转换为事务；命令没有产生修改时返回 `None`。`batch` 是一次命令的各个光标
+    /// 共用的括号统计和推算行首状态的行数上限，只有一个光标时为 `None`。
     pub(crate) fn transaction(
         &self,
         command: &Command,
         tab_width: usize,
         auto_pairs: AutoPairs,
+        batch: Option<(&BracketMemo, usize)>,
     ) -> Option<Transaction> {
         let text = &self.text;
         let sel = self.selection;
@@ -533,13 +583,17 @@ impl Document {
                 auto_pairs,
             ));
         }
-        let (comment_target, code) = match command {
-            Command::ToggleComment
-            | Command::ToggleBlockComment
-            | Command::Newline
-            | Command::LineBreakInsert
-            | Command::OpenLine { .. } => self.highlighter.comment_scope(text, sel, STATE_SCAN),
-            _ => (Some(sel), language),
+        let (comment_target, code) = if command.uses_comment_scope() {
+            let scan = batch.map_or(STATE_SCAN, |(_, scan)| scan);
+            self.highlighter.comment_scope(text, sel, scan)
+        } else {
+            (Some(sel), language)
+        };
+        let code = match command {
+            Command::ToggleComment => (self.highlighter)
+                .jsx_comment_language(text.line_of(sel.from()))
+                .unwrap_or(code),
+            _ => code,
         };
         let options = EditOptions {
             tab_width,
@@ -550,6 +604,7 @@ impl Document {
             line_comment: code.comment_prefix(),
             block_comment: code.block_comments.first().copied(),
             single_quote_string: language.single_quote_string,
+            brackets: batch.map(|(brackets, _)| brackets),
         };
 
         match command {
@@ -588,6 +643,7 @@ impl Document {
             Command::DeleteLine => edit::delete_lines(text, sel),
             &Command::MoveLines { down } => edit::move_lines(text, sel, down),
             &Command::CopyLines { down } => Some(edit::copy_lines(text, sel, down, &options)),
+            Command::Duplicate => Some(self.duplicate()),
             &Command::DropText { at, copy } => edit::drop_text(text, sel, at, copy),
             &Command::ChangeCase(case) => transform::change_case(text, sel, case),
             Command::TransposeChars => transform::transpose(text, sel),
@@ -598,6 +654,8 @@ impl Document {
             }
             &Command::OpenLine { below } => Some(edit::open_line(text, sel, below, &options)),
             &Command::SortLines { descending } => transform::sort_lines(text, sel, descending),
+            Command::RemoveDuplicateLines => transform::remove_duplicate_lines(text, sel),
+            Command::RemoveBlankLines => transform::remove_blank_lines(text, sel),
             Command::JoinLines => transform::join_lines(text, sel),
             Command::TrimTrailingWhitespace => transform::trim_trailing_whitespace(text, sel),
             // 只转换选区时，空的选区不转换（否则会转换整个文件）。
@@ -619,7 +677,7 @@ impl Document {
 }
 
 /// 把外部文本中的换行统一为 `line_ending`；一致时直接借用原文。
-pub(crate) fn normalize_newlines<'a>(s: &'a str, line_ending: &str) -> Cow<'a, str> {
+pub fn normalize_newlines<'a>(s: &'a str, line_ending: &str) -> Cow<'a, str> {
     if !s.contains('\r') && line_ending == "\n" {
         return Cow::Borrowed(s);
     }
@@ -685,9 +743,9 @@ fn insert(
         '(' => Some(')'),
         '[' => Some(']'),
         '{' => Some('}'),
-        // 单引号不是字符串定界符的语言（如 Rust），单引号多用于生命周期，不补全。
-        '\'' if !language.single_quote_string => None,
-        '`' if !language.backtick_string => None,
+        // Rust 生命周期、Markdown 英文撇号等易冲突的语言不自动补全单引号/反引号。
+        '\'' if !wrapping && !language.auto_pair_single_quote() => None,
+        '`' if !wrapping && !language.auto_pair_backtick() => None,
         // 紧跟在单词之后的引号多用作撇号（如 don't），不补全；紧跟在同种引号之后时通常是在
         // 输入连续引号（```、"""），同样不补全。
         '"' | '\'' | '`' => (wrapping || !follows_word_or_quote(prev, c)).then_some(c),
@@ -806,8 +864,10 @@ fn inside_empty_pair(
     match (open, close) {
         ('(', ')') | ('[', ']') | ('{', '}') => true,
         ('"', '"') => quotes_pair(text, open_at, open, language),
-        ('\'', '\'') => language.single_quote_string && quotes_pair(text, open_at, open, language),
-        ('`', '`') => language.backtick_string && quotes_pair(text, open_at, open, language),
+        ('\'', '\'') => {
+            language.auto_pair_single_quote() && quotes_pair(text, open_at, open, language)
+        }
+        ('`', '`') => language.auto_pair_backtick() && quotes_pair(text, open_at, open, language),
         pair => language.cjk_pairs && CJK_PAIRS.contains(&pair),
     }
 }

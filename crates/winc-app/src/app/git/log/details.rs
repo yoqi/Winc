@@ -7,12 +7,7 @@ use std::collections::BTreeMap;
 /// 文件 `file` 的完整路径（相对仓库根目录 `root`），改过名时写成「原来的 → 现在的」：截短的
 /// 文件行悬停时提示。
 pub(crate) fn file_tip(file: &CommitFile, root: &Path) -> String {
-    let rel = |p: &Path| {
-        p.strip_prefix(root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .into_owned()
-    };
+    let rel = |p: &Path| winc_editor::display_path(p, Some(root));
     match &file.from {
         Some(from) => format!("{} → {}", rel(from), rel(&file.path)),
         None => rel(&file.path),
@@ -26,6 +21,7 @@ pub(crate) type FileRowsCache = Option<(RowsKey, Rc<[LogFileRow]>)>;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowsKey {
     pub panel: bool,
+    pub root: Option<PathBuf>,
     pub id: String,
     pub len: usize,
     pub shape: RowsShape,
@@ -403,17 +399,7 @@ impl App {
 
     /// 详情（或比较）里第 `i` 个改动的文件。
     pub(crate) fn log_file(&self, i: usize) -> Option<&CommitFile> {
-        let view = self.log_view()?;
-        if let Some(compare) = &view.compare {
-            return compare.files.as_ref()?.get(i);
-        }
-        let oid = view.selected_oid()?;
-        view.details
-            .as_ref()
-            .filter(|d| d.oid == oid)?
-            .files
-            .as_ref()?
-            .get(i)
+        self.log_shown_files()?.get(i)
     }
 
     /// 详情里文件悬停提示的完整路径（相对仓库根目录）；改过名的写「旧路径 → 新路径」。
@@ -432,7 +418,7 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let LogTarget::File(i) = crate::layout::hit(&self.hits.log, x, y)? else {
+        let LogTarget::File(i) = winc_layout::hit(&self.hits.log, x, y)? else {
             return None;
         };
         let path = self.log_file(i)?.path.clone();
@@ -458,6 +444,7 @@ impl App {
             }
             MenuCommand::FileHistory => self.git_file_history(&path),
             MenuCommand::LogCompareWithLocal => self.compare_log_file_with_local(path),
+            MenuCommand::LogRestoreFile => self.restore_log_file(path),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_path(&path, command == MenuCommand::CopyRelativePath);
             }
@@ -480,8 +467,8 @@ impl App {
         if let Some(compare) = &view.compare {
             return compare.files.as_deref();
         }
-        let oid = view.selected_oid()?;
-        let details = view.details.as_ref().filter(|d| d.oid == oid)?;
+        let commit = view.commits.get(view.selected?)?;
+        let details = view.details.as_ref().filter(|d| d.matches(commit))?;
         details.files.as_deref()
     }
 
@@ -509,7 +496,10 @@ impl App {
 
     /// 详情里改动的文件是否平铺：切换过时按这里记下的，否则同提交视图。
     pub(crate) fn log_details_flat(&self) -> bool {
-        !self.state.log_files_tree.unwrap_or(self.state.commit_tree)
+        !self
+            .state
+            .log_files_tree
+            .unwrap_or_else(|| self.git_commit_tree_on())
     }
 
     /// 在平铺与树之间切换详情里的文件，记进状态文件。
@@ -556,6 +546,7 @@ impl App {
         let folds = &self.git.log.details_folds;
         let key = RowsKey {
             panel: false,
+            root: self.active_log_root().map(Path::to_path_buf),
             id,
             len: files.len(),
             shape,
@@ -667,23 +658,24 @@ impl App {
     pub(crate) fn log_child_oids(
         &self,
         view: &winc_editor::git::log::LogView,
-        oid: &str,
+        parent: &Commit,
     ) -> Rc<[String]> {
         let (generation, loaded) = (view.generation(), view.commits.len());
         let mut cache = self.git.log.children.borrow_mut();
         if let Some(c) = cache.as_ref()
-            && (c.generation, c.loaded, c.parent.as_str()) == (generation, loaded, oid)
+            && (c.generation, c.loaded) == (generation, loaded)
+            && c.parent.matches(parent)
         {
             return Rc::clone(&c.oids);
         }
         let oids: Rc<[String]> = (view.commits.iter())
-            .filter(|c| c.parents.iter().any(|p| p == oid))
+            .filter(|c| c.repository == parent.repository && c.parents.contains(&parent.oid))
             .map(|c| c.oid.clone())
             .collect();
         *cache = Some(Children {
             generation,
             loaded,
-            parent: oid.to_owned(),
+            parent: parent.key(),
             oids: Rc::clone(&oids),
         });
         oids
@@ -693,10 +685,9 @@ impl App {
     pub(super) fn press_log_child(&mut self, i: usize) {
         let row = self.log_doc().and_then(|d| {
             let view = d.log.as_deref()?;
-            let oid = view.selected_oid()?;
-            let children = self.log_child_oids(view, oid);
+            let children = self.log_child_oids(view, view.commits.get(view.selected?)?);
             let child = children.get(i)?;
-            view.commits.iter().position(|c| c.oid == *child)
+            view.commit_row(child)
         });
         if let Some(row) = row {
             self.jump_log_row(row);
@@ -705,16 +696,17 @@ impl App {
 
     /// 双击了第 `row` 个提交：打开它第一个有差异的文件；文件还没取回来就等取回来再开。
     pub(in crate::app) fn open_log_row_first_file(&mut self, row: usize) {
-        let Some(oid) = self
-            .log_doc()
-            .and_then(|d| d.log.as_deref()?.commits.get(row).map(|c| c.oid.clone()))
+        let Some(key) = self
+            .log_view()
+            .and_then(|v| v.commits.get(row))
+            .map(Commit::key)
         else {
             return;
         };
         if let Some(first) = self.log_first_file() {
             self.open_log_file(first);
         } else {
-            self.git.log.open_first = Some(oid);
+            self.git.log.open_first = Some(key);
         }
     }
 }

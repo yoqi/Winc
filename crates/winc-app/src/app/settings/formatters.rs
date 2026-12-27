@@ -257,7 +257,7 @@ impl App {
     /// 接收后台算出的工具选择，并重新计算格式化页的各行；属于已作废的轮次的结果丢弃。
     ///
     /// 第一次算出自动选择之前，列表中只有写过命令的语言；算出后补上项目在用的语言，
-    /// 并按语言表的顺序排列一次。
+    /// 并按名称排列一次。
     pub(in crate::app) fn poll_tool_plans(&mut self) {
         let plans = &mut self.settings.tool_plans;
         let first = !plans.has_auto();
@@ -271,7 +271,11 @@ impl App {
         if self.settings.open {
             self.refresh_format_rows(true);
             if first {
-                let order = |id: &&str| self.editor.languages().iter().position(|l| l.id == *id);
+                let languages = self.editor.languages();
+                let order = |id: &&str| {
+                    let language = languages.iter().find(|l| l.id == *id);
+                    language.map(|l| l.name.to_lowercase())
+                };
                 self.settings.listed.format.sort_by_key(order);
                 self.settings.listed.fix.sort_by_key(order);
             }
@@ -293,6 +297,7 @@ impl App {
             (listed.format.iter().map(|&id| (Task::Format, id)))
                 .chain(listed.fix.iter().map(|&id| (Task::Fix, id)))
         };
+        let choices = self.lsp_choices();
         let configured = rows().filter_map(|(task, id)| {
             let (command, _, plugin) = self.format_command(task, id, Some(project));
             let plan = plans
@@ -313,9 +318,9 @@ impl App {
             .filter(|((_, _, command, _), _)| command.is_none())
             .filter_map(|(_, chosen)| chosen.plan.as_ref().ok())
             .flat_map(Plan::guess_programs);
-        // 语言服务器菜单同样按此注明内置服务器是否安装。
+        // 语言服务器菜单同样按此注明服务器是否安装。
         let lsp = self.lsp_enabled();
-        let servers = (winc_lsp::SERVERS.iter().filter(|_| lsp)).map(|server| server.name);
+        let servers = (choices.iter().filter(|_| lsp)).map(|server| server.name.as_str());
         self.settings.probing = self.format.formatter.probe_tools(
             &plans.place,
             configured.chain(presets).chain(guesses).chain(servers),
@@ -362,7 +367,7 @@ impl App {
                 })
                 .map(|l| l.id)
                 .collect();
-            let listed = self.settings.listed.of(task);
+            let listed = self.settings.listed_of(task);
             for id in found {
                 if !listed.contains(&id) {
                     listed.push(id);
@@ -399,7 +404,8 @@ impl App {
 
     /// 返回自动选择工具时用于判断项目在用什么工具的目录。
     ///
-    /// 优先取已打开的目录；没有时取当前文件所在的目录，再没有则为 `/`。
+    /// 优先取已打开的目录；没有时取当前文件所在的目录，独立设置窗口中取所依据编辑窗口的目录，
+    /// 再没有则为 `/`。
     pub(crate) fn format_dir(&self) -> PathBuf {
         self.editor
             .root()
@@ -407,6 +413,12 @@ impl App {
             .or_else(|| {
                 let path = self.editor.active()?.path.as_ref()?;
                 path.parent().map(Path::to_path_buf)
+            })
+            .or_else(|| {
+                self.settings
+                    .lsp_context
+                    .as_ref()
+                    .map(|(_, dir)| dir.clone())
             })
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -497,7 +509,10 @@ impl App {
             (None, Some((name, reason))) => {
                 let how = match reason {
                     Some(reason) => t!("format-tool-auto-reason", reason = reason.as_str()),
-                    None if always(name) => t!("format-tool-auto").to_owned(),
+                    None if always(name) => match self.program_installed(name) {
+                        Some(true) => t!("format-tool-auto-installed").to_owned(),
+                        _ => t!("format-tool-auto").to_owned(),
+                    },
                     None => t!("format-tool-auto-installed").to_owned(),
                 };
                 ((*name).to_owned(), how)
@@ -567,9 +582,6 @@ impl App {
                 };
                 (Some(warning), tools)
             }
-            Some(Ok(_)) if configured.is_some_and(|c| Plan::reads_file_from_disk(c)) => {
-                (Some(t!("format-tool-reads-disk").to_owned()), Vec::new())
-            }
             Some(Ok(plan)) => match self.tool_installed(&plan, chosen) {
                 Some(false) => {
                     let tool = plan.tool().into_owned();
@@ -613,8 +625,10 @@ impl App {
     }
 
     /// 用户 shell 的环境取到之后调用：此时才能确定能否找到工具，因此补上提醒，
-    /// 并列出装了可用工具的语言（追加在后面，已经列出的不改变位置）。
+    /// 并列出装了可用工具的语言（追加在后面，已经列出的不改变位置）。等着这个环境的插件终端
+    /// 也在此时启动。
     pub(in crate::app) fn formatter_ready(&mut self) {
+        self.start_env_waiting_terminals();
         if self.settings.open {
             self.refresh_format_rows(true);
             self.request_redraw();
@@ -647,6 +661,13 @@ impl App {
                     menu_below(row.control),
                 );
             }
+            Setting::PluginCategory => {
+                return self.open_button_menu(
+                    crate::app::input::context_menu::MenuButton::PluginCategory,
+                    MenuTarget::PluginCategory,
+                    menu_below(row.control),
+                );
+            }
             Setting::CommunityLoad | Setting::CommunityRefresh | Setting::CommunityRetry => {
                 if !self.community_loading() {
                     self.refresh_community_plugins();
@@ -654,10 +675,7 @@ impl App {
                 return;
             }
             Setting::CommunityPlugin(index) => return self.run_community_plugin_button(index),
-            Setting::PluginStarter(crate::layout::PluginStarter::Official) => {
-                return self.install_official_plugins();
-            }
-            Setting::PluginStarter(crate::layout::PluginStarter::Community) => {
+            Setting::PluginStarter => {
                 return self.browse_community_plugins();
             }
             Setting::Plugin(index) => return self.open_plugin_settings(index),
@@ -678,7 +696,7 @@ impl App {
             Setting::SaveTheme => return self.save_theme_import(false),
             Setting::ReplaceTheme => return self.save_theme_import(true),
             Setting::CancelTheme => return self.cancel_theme_import(),
-            Setting::AddAiHeader | Setting::AddHostEnv => {
+            Setting::AddAiHeader | Setting::AddRemoteEnv | Setting::AddHostEnv => {
                 return self.settings_start_editing(setting);
             }
             Setting::AddLanguage => (
@@ -692,6 +710,7 @@ impl App {
             // 右边对齐控件：不长于控件时与控件同宽，字体名更长时向左展开。
             Setting::Language
             | Setting::RenderWhitespace
+            | Setting::IndentGuides
             | Setting::BracketGuides
             | Setting::BracketGuidesHorizontal
             | Setting::VimClipboard
@@ -704,12 +723,14 @@ impl App {
             | Setting::CopyRelativePathSeparator
             | Setting::AiProtocol
             | Setting::AiCommitPrompt
+            | Setting::OpenFolderInNewWindow
             | Setting::DropFolder
             | Setting::TreeSortOrder
             | Setting::FindInFiles
             | Setting::AutoSave
             | Setting::CursorStyle
             | Setting::TerminalCursorStyle
+            | Setting::TerminalTheme
             | Setting::SmoothCaret
             | Setting::Zoom
             | Setting::BackgroundImage
@@ -729,9 +750,9 @@ impl App {
                 let target = match setting {
                     Setting::Language => MenuTarget::Locale,
                     Setting::RenderWhitespace => MenuTarget::Whitespace,
-                    Setting::BracketGuides | Setting::BracketGuidesHorizontal => {
-                        MenuTarget::BracketGuides(setting)
-                    }
+                    Setting::IndentGuides
+                    | Setting::BracketGuides
+                    | Setting::BracketGuidesHorizontal => MenuTarget::BracketGuides(setting),
                     Setting::VimClipboard => MenuTarget::VimClipboard,
                     Setting::VimKey(c) => MenuTarget::VimKey(c),
                     Setting::GitOpenWorktree => MenuTarget::OpenWorktree,
@@ -742,6 +763,7 @@ impl App {
                     }
                     Setting::AiProtocol => MenuTarget::AiProtocol,
                     Setting::GitLogPlacement => MenuTarget::LogPlacement,
+                    Setting::OpenFolderInNewWindow => MenuTarget::OpenFolderIn,
                     Setting::DropFolder => MenuTarget::DropFolder,
                     Setting::TreeSortOrder => MenuTarget::TreeSortOrder,
                     Setting::FindInFiles => MenuTarget::SearchStyle,
@@ -762,13 +784,13 @@ impl App {
                     Setting::TerminalTabPosition => MenuTarget::TerminalTabPosition,
                     Setting::TerminalOptionAsMeta => MenuTarget::OptionAsMeta,
                     Setting::TerminalRightClick => MenuTarget::RightClick,
+                    Setting::TerminalTheme => MenuTarget::TerminalTheme,
                     _ => MenuTarget::Font(setting),
                 };
                 self.settings.selected = setting;
                 let (_, y) = menu_below(row.control);
                 return self.open_context_menu(target, (row.control.right(), y));
             }
-            Setting::AddLspLanguage => (MenuTarget::AddLspLanguage, row.row.inset(4.0, 4.0)),
             // 命令的菜单与其他选项的菜单相同：右边与控件对齐，向左展开，不超出设置卡片。
             Setting::LspCommand(..) | Setting::FormatCommand(_) | Setting::FixCommand(_) => {
                 let target = match setting {
@@ -790,7 +812,24 @@ impl App {
             }
             _ if setting.is_text_field() => return self.settings_start_editing(setting),
             Setting::Updates => return self.settings_check_updates(),
+            Setting::OpenConfig => return self.open_global_config(),
+            Setting::OpenProjectConfig => return self.open_project_config(),
+            Setting::DefaultApps => {
+                if let Err(e) = crate::shell_integration::open_default_apps() {
+                    let message = t!("settings-link-open-failed", error = e.to_string());
+                    self.notify(NoticeKind::Error, message);
+                }
+                return;
+            }
             Setting::ExportSettings => return self.pick(Pick::ExportSettings),
+            Setting::GitTrustedRepo(index) => {
+                self.untrust_git_repo(index);
+                return;
+            }
+            Setting::GitClearTrustedRepos => {
+                self.clear_trusted_git_repos();
+                return;
+            }
             Setting::ImportSettings => return self.pick(Pick::ImportSettings),
             Setting::Keymap => return self.open_keymap_menu_at(row.control),
             Setting::KeyMatches => return self.show_key_matches(),
@@ -818,7 +857,7 @@ impl App {
     ///
     /// 没有被排除的语言时返回 `None`。
     pub(crate) fn skipped_on_save(&self) -> Option<String> {
-        let names: Vec<&str> = self
+        let mut names: Vec<&str> = self
             .editor
             .languages()
             .iter()
@@ -830,6 +869,7 @@ impl App {
             })
             .map(|l| l.name)
             .collect();
+        names.sort_by_key(|name| name.to_lowercase());
         (!names.is_empty()).then(|| names.join(t!("settings-list-separator")))
     }
 
@@ -841,7 +881,7 @@ impl App {
         task: Task,
         language: &'static Language,
     ) {
-        let listed = self.settings.listed.of(task);
+        let listed = self.settings.listed_of(task);
         if !listed.contains(&language.id) {
             listed.push(language.id);
             self.refresh_format_rows(false);
@@ -864,7 +904,7 @@ impl App {
     /// 「添加语言…」。
     pub(super) fn settings_remove_language(&mut self, task: Task, id: &'static str) {
         let setting = tool_setting_of(task, id);
-        let listed = self.settings.listed.of(task);
+        let listed = self.settings.listed_of(task);
         let Some(index) = listed.iter().position(|&l| l == id) else {
             return;
         };
@@ -930,7 +970,9 @@ impl App {
                     .map(|r| r.install.clone())
                     .unwrap_or_default();
                 let dir = self.format_dir();
-                self.close_settings();
+                if !self.is_settings_window() {
+                    self.close_settings();
+                }
                 self.show_install_guide(&tools, &dir);
             }
             _ => {}

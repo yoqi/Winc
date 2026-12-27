@@ -50,6 +50,10 @@ impl Emulator {
     /// 把光标移到后面第 `n` 个制表位，没有更多制表位时移到最后一列。
     pub(super) fn tab(&mut self, n: usize) {
         let cursor = self.cursor();
+        // 光标已在最后一列等待换行，制表符不移动它，也不取消等待。
+        if cursor.pending_wrap {
+            return;
+        }
         let mut col = cursor.col;
         // `n` 来自程序的参数（最大 65535），光标到达最后一列后不再有制表位，提前结束循环。
         for _ in 0..n {
@@ -117,6 +121,10 @@ impl Emulator {
                 for row in &mut self.alternate.rows {
                     row.reset(cols, Color::Default);
                 }
+                self.events
+                    .push(Event::Graphics(crate::protocol::GraphicsEvent::Delete(
+                        crate::protocol::ImageDelete::ClearScreen { alt: true },
+                    )));
                 self.damage.all();
             }
             return;
@@ -131,6 +139,10 @@ impl Emulator {
                 for row in &mut self.alternate.rows {
                     row.reset(cols, Color::Default);
                 }
+                self.events
+                    .push(Event::Graphics(crate::protocol::GraphicsEvent::Delete(
+                        crate::protocol::ImageDelete::ClearScreen { alt: true },
+                    )));
             }
             self.alternate.cursor = self.primary.cursor;
         } else {
@@ -178,12 +190,10 @@ impl Emulator {
         for (c, &on) in old_tabs.iter().enumerate().take(cols) {
             self.tabs[c] = on;
         }
-        self.damage.clear(rows);
+        self.damage.rows.resize(rows, false);
         // 只改行数时回滚缓冲的行与行号都不变，主程序的缓存不必丢弃：拖高面板时上方露出的历史
         // 行无需重新请求，不会先显示空白。
-        if cols != old_cols {
-            self.damage.reset = true;
-        }
+        self.damage.reset |= cols != old_cols;
         self.damage.all();
     }
 
@@ -290,6 +300,13 @@ impl Emulator {
         self.reset_tabs();
         if self.status.clear() {
             self.events.push(crate::protocol::Event::Status(None));
+        }
+        self.graphics.clear();
+        for alt in [false, true] {
+            self.events
+                .push(Event::Graphics(crate::protocol::GraphicsEvent::Delete(
+                    crate::protocol::ImageDelete::All { alt, free: true },
+                )));
         }
         self.damage.all();
     }

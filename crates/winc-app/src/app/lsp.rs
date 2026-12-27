@@ -2,25 +2,32 @@
 //!
 //! 服务器进程由各窗口共用，见 `hub`。
 
-mod actions;
+pub(in crate::app) mod actions;
 mod association;
 pub(crate) mod card;
+pub(crate) mod catalog;
 mod commands;
+mod companion;
 mod completion;
 mod config_fix;
 mod configured;
-mod edits;
+pub(in crate::app) mod edits;
 mod failure;
-mod features;
+pub(in crate::app) mod features;
+mod folding;
 pub(crate) mod hover;
 mod hub;
 mod inlays;
 mod install;
-mod manifest;
+mod linked;
+pub(in crate::app) mod manifest;
 mod navigation;
 mod policy;
+mod probe;
+pub(crate) mod problems;
 mod prompt;
 mod pull;
+mod receive;
 mod rename;
 mod semantic;
 mod settings;
@@ -28,8 +35,10 @@ mod show;
 mod signature;
 mod symbols;
 pub(crate) mod tip;
-mod vue;
+mod tree_marks;
+pub(crate) use tree_marks::DiagSummary;
 mod workspace;
+mod workspace_symbols;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,7 +50,7 @@ use winc_editor::{Document, DocumentId};
 use winc_i18n::t;
 use winc_lsp::{Capabilities, Client, Diagnostics, ProgressToken, ProgressValue, RequestError};
 
-use super::plugins::requires::{Need, missing_text, server_missing};
+use super::plugins::requires::Need;
 use super::{App, UserEvent};
 pub(crate) use association::LspSource;
 use association::{NavigationOrigin, Reuse, Startup};
@@ -54,6 +63,7 @@ use hub::{Delivery, Owner, Server};
 pub use install::{Install, Installed};
 pub(crate) use policy::Policy;
 pub(crate) use rename::RenameMarks;
+pub(in crate::app) use semantic::{LineToken, Shift, overlay, token_kind};
 
 /// 发出查找时的用户意图，等待读取项目配置时也保留原序号。
 #[derive(Clone, Copy)]
@@ -68,6 +78,8 @@ struct Lookup {
     path: PathBuf,
     language: &'static str,
     request: ProbeRequest,
+    /// 尚未开始，等待语言的官方插件装好。
+    waiting: bool,
 }
 
 /// 工作区内的一种服务器命令。共享可执行文件的语言可以使用同一个进程。
@@ -117,7 +129,7 @@ pub struct Probe {
     language: &'static str,
     /// 查找时使用的工作区边界。
     folder: Option<PathBuf>,
-    /// 查找时配置的命令；未配置时为 `None`，按内置顺序选取一个服务器。
+    /// 查找时配置的命令，未配置时为 `None`，按插件声明的顺序选取一个服务器。
     configured: Option<Vec<winc_config::LspCommand>>,
     plugin: bool,
     platform: Option<winc_config::plugin::Platform>,
@@ -127,10 +139,14 @@ pub struct Probe {
     start: bool,
     /// 文件通过根目录外的导航结果打开，复用上级目录的服务器时须核对主机。
     navigated: bool,
-    /// 各条命令的查找结果按配置顺序排列，Vue 的配套服务器追加在末尾。
+    /// 查找得到的根目录仅为无项目/仓库标记时退回的文件父目录。
+    fallback_root: bool,
+    /// 各条命令的查找结果按配置顺序排列，配合的服务器追加在末尾。
     servers: Vec<Found>,
     /// 提供服务器的插件需要而找不到的程序，这时各条命令都不查找。
     missing: Option<Need>,
+    /// 项目的 `lsp.select` 值无法匹配任何命令或服务器时的警告文本，查找已降级到默认链。
+    selection_warning: Option<String>,
 }
 
 /// 一条服务器命令的查找结果。
@@ -138,17 +154,17 @@ pub struct Probe {
 struct Found {
     /// 文档所在项目的查找结果。
     server: Result<ServerKey, String>,
-    /// 是否为需要 TypeScript 服务器配合的 Vue 服务器。
-    vue: bool,
+    /// 是否为需要另一个服务器配合的服务器。
+    paired: bool,
     /// 当前复用的服务器。
     reuse: Option<Reuse>,
-    /// 程序是在插件指定的存放程序的目录中找到的，来自项目。
+    /// 程序由项目配置选定，或在插件指定的项目目录中找到。
     project: bool,
     install: Option<Box<Install>>,
 }
 
 impl Probe {
-    /// `key` 是否是在插件指定的存放程序的目录中找到的服务器。
+    /// `key` 是否由项目选定或来自项目目录。
     fn found_in_project(&self, key: &ServerKey) -> bool {
         (self.servers.iter()).any(|found| {
             found.project
@@ -203,6 +219,10 @@ struct Sent {
     synced: bool,
     /// 最后排入同步队列的文档版本。
     revision: u64,
+    /// 本会话最近一次采用的 `publishDiagnostics` 版本号，用于拒绝乱序到达的旧诊断。
+    diagnostic_version: Option<i32>,
+    /// 本会话最近一次采用的未启用代码范围的版本号，独立于诊断版本。
+    inactive_version: Option<i32>,
     /// 最近发布的诊断中的错误和警告数。
     counts: (usize, usize),
     /// 最近拉取的诊断中的错误和警告数。
@@ -275,6 +295,8 @@ pub(crate) struct Manager {
     completion: completion::CompletionState,
     /// 光标处可执行的代码操作。
     actions: actions::Actions,
+    /// 光标处联动编辑范围的查询。
+    linked: linked::Linked,
     /// 诊断卡片的缓存及其位置上的代码操作。
     card: card::CardState,
     /// 正在就地重命名的符号。
@@ -287,11 +309,21 @@ pub(crate) struct Manager {
     pull: pull::PullState,
     /// 供符号列表、大纲与粘滞滚动共用的缓存。
     symbols: symbols::Symbols,
+    /// 折叠范围的请求计时。
+    folding: folding::Folding,
+    /// 快速打开中 `#` 模式的工作区符号。
+    workspace_symbols: workspace_symbols::WorkspaceSymbols,
     /// 正在后台读取预览行的定义或引用列表。
     previews: Option<navigation::PlacePreviews>,
+    /// 问题面板。
+    pub(in crate::app) panel: problems::ProblemsPanel,
     /// 按插件清单检查的文档。
     manifests: manifest::Manifests,
     projects: configured::Projects,
+    /// 本窗口文档诊断发生变化的递增版本，供文件树惰性缓存使用。
+    diagnostics_revision: u64,
+    /// 文件树中按路径汇总的 LSP 诊断缓存。
+    tree_marks: tree_marks::TreeMarks,
 }
 
 impl Manager {
@@ -309,391 +341,43 @@ impl Manager {
     fn uses(&self, id: DocumentId, key: &ServerKey) -> bool {
         self.keys(id).any(|k| k == key)
     }
+
+    /// 递增本窗口诊断版本号，通知文件树惰性缓存重建。
+    pub(super) fn bump_diagnostics(&mut self) {
+        self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1).max(1);
+    }
+
+    /// 文档 `id` 是否是通过 LSP 导航跳转到项目外打开的标签。
+    pub(in crate::app) fn has_navigation_origin(&self, id: DocumentId) -> bool {
+        self.origins.contains_key(&id)
+    }
 }
 
 impl App {
-    /// 语言服务器模块是否开启，默认关闭。关闭时不查找服务器，也不给出启用提示和状态栏项。
+    /// 语言服务器是否可用。`lsp.enabled` 没有写明时，插件或用户的设置提供了服务器即可用。不可用时
+    /// 不查找服务器，也不给出启用提示和状态栏项。
     pub(crate) fn lsp_enabled(&self) -> bool {
-        self.config.lsp_enabled.unwrap_or(false)
+        self.lsp_enabled_with(self.contributions())
+    }
+
+    /// 插件提供的内容为 `active` 时语言服务器是否可用，见 [`App::lsp_enabled`]。
+    pub(in crate::app) fn lsp_enabled_with(
+        &self,
+        active: Option<&crate::app::plugins::Contributions>,
+    ) -> bool {
+        self.config.lsp_enabled.unwrap_or_else(|| {
+            let hosts = self.config.remote_hosts.values();
+            active.is_some_and(|active| active.has_servers())
+                || std::iter::once(&self.config.lsp_commands)
+                    .chain(hosts.map(|host| &host.lsp_commands))
+                    .any(|commands| commands.values().any(|list| !list.is_empty()))
+        })
     }
 
     /// 用户是否停用了语言 `language` 的服务器（`lsp.commands` 或打开的目录所在主机的
     /// `lspCommands` 中为空列表）。
     pub(in crate::app) fn lsp_off(&self, language: &str) -> bool {
         self.lsp_commands_for(language).is_some_and(Vec::is_empty)
-    }
-
-    /// 按语言和配置查找命令，并在后台探测项目根目录。
-    pub(in crate::app) fn probe_lsp(&mut self, id: DocumentId, start: bool) {
-        if !self.lsp_enabled() {
-            return;
-        }
-        let epoch = self.link.shared.lsp.borrow().project_epoch();
-        self.probe_lsp_requested(id, ProbeRequest { start, epoch });
-    }
-
-    fn probe_lsp_requested(&mut self, id: DocumentId, request: ProbeRequest) {
-        let ProbeRequest { start, epoch } = request;
-        if !self.lsp_enabled() {
-            return;
-        }
-        let Some(doc) = self.editor.document(id).filter(|doc| doc.supports_lsp()) else {
-            return;
-        };
-        let language = doc.highlighter.language().id;
-        // 停用了服务器的语言：丢弃此前的查找结果，文档随之与服务器解除关联。
-        if self.lsp_off(language) {
-            self.lsp.probes.remove(&id);
-            self.lsp.pending.remove(&id);
-            return;
-        }
-        let Some(path) = doc.path.as_ref() else {
-            return;
-        };
-        let configured = self.lsp_commands_at(language, Some(path));
-        let plugin = self.plugin_lsp_at(language, Some(path));
-        let platform = plugin
-            .then(|| super::plugins::program_platform(Some(path)))
-            .flatten();
-        if configured.is_none() && winc_lsp::auto_servers(language).next().is_none() {
-            return;
-        }
-        let folder = self.editor.root();
-        if !start
-            && self.lsp.probes.get(&id).is_some_and(|p| {
-                &p.path == path
-                    && p.language == language
-                    && p.folder.as_deref() == folder
-                    && p.configured.as_ref() == configured
-                    && p.plugin == plugin
-                    && p.platform == platform
-            })
-        {
-            return;
-        }
-        if !start
-            && self
-                .lsp
-                .pending
-                .get(&id)
-                .is_some_and(|p| &p.path == path && p.language == language)
-        {
-            return;
-        }
-        if let Some(project) = self.project_for_lsp(path)
-            && self.needs_project(project)
-        {
-            self.wait_for_project(project.to_path_buf(), id, path.clone(), language, request);
-            return;
-        }
-        let configured = configured.cloned();
-        let bins = plugin.then(|| self.plugin_lsp_bins_at(language, Some(path)));
-        let bins = bins.flatten();
-        let needs = plugin.then(|| self.plugin_lsp_needs_at(language, Some(path)));
-        let (needs, formatter) = (needs.flatten(), self.format.formatter.clone());
-        let path = path.clone();
-        let folder = folder.map(PathBuf::from);
-        let ticket = std::sync::Arc::new(());
-        self.lsp.pending.insert(
-            id,
-            Lookup {
-                ticket: ticket.clone(),
-                path: path.clone(),
-                language,
-                request,
-            },
-        );
-        let shell = self.format.formatter.shell().clone();
-        let settings = self.config.lsp_servers.clone();
-        let project_options = self.lsp.projects.for_path(&path).cloned();
-        let failed = self.link.shared.lsp.borrow().failed_programs();
-        let work = move || {
-            // 主目录按文件所在的主机取：远端的文件不受本机主目录的限制。
-            let home = match winc_backend::is_remote(&path) {
-                true => winc_editor::remote_env::home_dir(&path),
-                false => winc_editor::wsl::home_dir(&path),
-            };
-            let homes = home_spellings(home);
-            let root = winc_lsp::root_for(&path, language, folder.as_deref(), &homes, ROOT_FS);
-            let missing = needs.as_deref().and_then(|needs| {
-                let dir = root.as_deref().or(path.parent())?;
-                server_missing(&formatter, dir, needs, bins.as_deref())
-            });
-            let commands: Vec<Option<&winc_config::LspCommand>> = match &configured {
-                Some(list) => list.iter().map(Some).collect(),
-                None => vec![None],
-            };
-            let mut servers: Vec<Found> = (commands.into_iter())
-                .map(|entry| {
-                    let command = entry.map(|e| e.line.as_str());
-                    let root = match &missing {
-                        Some(need) => Err(missing_text(need)),
-                        None => root.clone().ok_or_else(|| t!("lsp-unavailable").to_owned()),
-                    };
-                    let mut project = false;
-                    let mut vue = false;
-                    let mut install = None;
-                    let server = root.and_then(|root| {
-                        let resolved = match command {
-                            Some(command) if plugin => {
-                                shell.lsp_plugin_program(language, &root, command, bins.as_deref())
-                            }
-                            _ => shell
-                                .lsp_program(language, &root, command, &failed)
-                                .map(|(program, args)| (program, args, false)),
-                        };
-                        let (program, args, from_project) = resolved
-                            .inspect_err(|error| {
-                                if !plugin && error.kind() == std::io::ErrorKind::NotFound {
-                                    install = Install::find(&formatter, &root, language, command);
-                                }
-                            })
-                            .map_err(|error| error.to_string())?;
-                        project |= from_project;
-                        let key = ServerKey {
-                            root,
-                            program,
-                            args: args.into_iter().map(OsString::from).collect(),
-                            options: None,
-                            user_options: None,
-                            env: Vec::new(),
-                            overrides: entry.map(|e| e.env.clone()).unwrap_or_default(),
-                            plugin_env: plugin && entry.is_some_and(|e| !e.env.is_empty()),
-                            project: None,
-                        }
-                        .configured(&settings, project_options.as_ref());
-                        let preset = vue::preset(language, command, &key.program);
-                        vue = preset.is_some_and(vue::is_vue);
-                        Ok(match preset {
-                            Some(server) if server.name == "typescript-language-server" => {
-                                vue::with_plugin(&shell, key)
-                            }
-                            _ => key,
-                        })
-                    });
-                    Found {
-                        server,
-                        vue,
-                        reuse: None,
-                        project,
-                        install,
-                    }
-                })
-                .collect();
-            // Vue 服务器的脚本功能由带插件的 TypeScript 服务器提供，与之同时运行。
-            if let Some(key) = servers
-                .iter()
-                .find(|f| f.vue)
-                .and_then(|f| f.server.as_ref().ok())
-                && !servers
-                    .iter()
-                    .any(|f| f.server.as_ref().is_ok_and(vue::hosts_plugin))
-            {
-                let server = vue::companion(&shell, &key.root, &key.program)
-                    .map(|key| key.configured(&settings, project_options.as_ref()));
-                servers.push(Found {
-                    server,
-                    vue: false,
-                    reuse: None,
-                    project: false,
-                    install: None,
-                });
-            }
-            Probe {
-                id,
-                path,
-                language,
-                folder,
-                configured,
-                plugin,
-                platform,
-                epoch,
-                start,
-                navigated: false,
-                servers,
-                missing,
-            }
-        };
-        if let Some(proxy) = self.link.proxy.clone() {
-            winc_editor::background::spawn(move || {
-                let _ = proxy.send_event(UserEvent::LspTask(Box::new(Background::Probe(
-                    ticket,
-                    work(),
-                ))));
-            });
-        } else {
-            self.finish_lsp_lookup(ticket, work());
-        }
-    }
-
-    fn current_lsp_probe(&self, probe: &Probe) -> bool {
-        self.lsp_enabled()
-            && self.editor.document(probe.id).is_some_and(|doc| {
-                doc.path.as_ref() == Some(&probe.path)
-                    && doc.highlighter.language().id == probe.language
-                    && doc.supports_lsp()
-            })
-            && probe.folder.as_deref() == self.editor.root()
-            && probe.configured.as_ref() == self.lsp_commands_at(probe.language, Some(&probe.path))
-            && probe.plugin == self.plugin_lsp_at(probe.language, Some(&probe.path))
-            && (!probe.plugin
-                || probe.platform == super::plugins::program_platform(Some(&probe.path)))
-            && probe.launches_with(&self.config.lsp_servers)
-            && probe
-                .own_keys()
-                .all(|key| self.lsp.projects.matches(key, &probe.path))
-    }
-
-    fn finish_lsp_lookup(&mut self, ticket: std::sync::Arc<()>, probe: Probe) {
-        if self
-            .lsp
-            .pending
-            .get(&probe.id)
-            .is_some_and(|pending| std::sync::Arc::ptr_eq(&pending.ticket, &ticket))
-        {
-            self.lsp.pending.remove(&probe.id);
-            self.lsp_probed(probe);
-        }
-    }
-
-    /// 接收后台查找结果。文档、语言和配置均未改变时才使用。
-    pub(in crate::app) fn lsp_probed(&mut self, probe: Probe) {
-        let id = probe.id;
-        let fell_back = self.lsp.fell_back.remove(&id);
-        if !self.current_lsp_probe(&probe) {
-            return;
-        }
-        let epoch = probe.epoch;
-        let (start, missing) = (probe.start, probe.missing.clone());
-        if let Some(Some(wake)) = fell_back {
-            self.lsp_failure(wake, probe.keys().next());
-        }
-        let warnings = if !start
-            && fell_back.is_none()
-            && missing.is_none()
-            && !self.excluded_lsp_path(&probe.path)
-        {
-            // 可以安装的服务器由安装提示说明。
-            probe
-                .servers
-                .iter()
-                .filter_map(|found| {
-                    let error = found.server.as_ref().err()?;
-                    (found.install.is_none()
-                        && !self.lsp.probes.values().any(|p| {
-                            p.servers
-                                .iter()
-                                .any(|f| f.server.as_ref().err() == Some(error))
-                        }))
-                    .then(|| error.clone())
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let startup = self.install_lsp_probe(probe);
-        // 打开文件时自动查找的服务器对每个程序只提示一次，用户要求启动时每次都提示。
-        match (missing, startup) {
-            (_, Startup::Silent) => {}
-            (Some(need), Startup::Automatic) => self.notify_missing_program_once(&need),
-            (Some(need), _) => self.notify_missing_program(&need),
-            (None, Startup::Automatic) => {
-                for error in warnings {
-                    self.notify(crate::app::NoticeKind::Warning, error);
-                }
-                self.offer_missing_lsp(id);
-                let keys: Vec<_> = {
-                    let hub = self.link.shared.lsp.borrow();
-                    self.lsp
-                        .automatic_servers(id)
-                        .filter(|key| hub.project_revocation(&key.root) <= epoch)
-                        .cloned()
-                        .collect()
-                };
-                for key in keys {
-                    if self.auto_starts_lsp(&key) {
-                        self.start_lsp(key, Some(id));
-                    } else {
-                        self.offer_lsp(key);
-                    }
-                }
-            }
-            (None, Startup::Manual) => self.lsp_start_found(id),
-        }
-        self.sync_lsp_documents();
-        self.request_redraw();
-    }
-
-    /// 本项目的服务器未运行时，改用根目录包含文件的同命令服务器。
-    /// 停用时解除关联；不再询问时不建立新的关联，保留已经建立的关联。
-    fn link_lsp_probes(&mut self) {
-        let owner = self.lsp_owner();
-        let hub = self.lsp_hub();
-        let mut hub = hub.borrow_mut();
-        let policy = self.link.shared.lsp_policy(&self.state).borrow();
-        for probe in self.lsp.probes.values_mut() {
-            for found in &mut probe.servers {
-                let Ok(key) = &found.server else { continue };
-                if found.guarded() {
-                    continue;
-                }
-                if policy.is_disabled(&key.root) {
-                    found.reuse = None;
-                    continue;
-                }
-                if found.reuse.is_none()
-                    && !policy.excludes(&key.root)
-                    && let Some(running) = hub.containing(key, &probe.path)
-                    && (!probe.navigated || key.same_host(&running))
-                {
-                    hub.join(&running, owner);
-                    found.reuse = Some(Reuse::Containing(running));
-                }
-            }
-        }
-    }
-
-    /// 自动选择的服务器启动失败时重新查找，配置了命令的语言不改选。
-    /// 只有负责提示的窗口传入本次失败的标识。
-    fn fall_back_lsp(&mut self, key: &ServerKey, mut notice: Option<u64>) {
-        let ids: Vec<_> = (self.lsp.probes.iter())
-            .filter(|(_, probe)| {
-                self.lsp.navigation_origin(probe.id).is_none()
-                    && probe.configured.is_none()
-                    && probe.keys().any(|k| k == key)
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in ids {
-            self.lsp.probes.remove(&id);
-            self.lsp.fell_back.insert(id, notice.take());
-            self.probe_lsp(id, false);
-            if !self.lsp.pending.contains_key(&id) {
-                notice = self.lsp.fell_back.remove(&id).flatten();
-            }
-        }
-        if let Some(wake) = notice {
-            self.lsp_failure(wake, None);
-        }
-    }
-
-    /// 只为仍有有效查找结果的文档显示和接受启用提示。
-    fn lsp_offer_target(&self, key: &ServerKey) -> Option<DocumentId> {
-        let eligible = |doc: &Document| {
-            self.lsp
-                .project_servers(doc.id)
-                .any(|candidate| candidate == key)
-                && self
-                    .lsp
-                    .probes
-                    .get(&doc.id)
-                    .is_some_and(|probe| self.current_lsp_probe(probe))
-        };
-        self.editor
-            .active()
-            .filter(|doc| eligible(doc))
-            .or_else(|| self.editor.documents.iter().find(|doc| eligible(doc)))
-            .map(|doc| doc.id)
     }
 
     /// 接受启用提示，文档仍在窗口中时启动所列服务器。
@@ -733,10 +417,14 @@ impl App {
                 self.offer_lsp(key.clone());
                 continue;
             }
+            let servers = self.lsp_servers();
+            let python = || self.lsp_python_for(key);
             let launch = hub::Launch {
+                initialization: configured::default_initialization(&servers, key, python),
+                servers,
                 shell: self.format.formatter.shell().clone(),
                 proxy: self.link.proxy.clone(),
-                settings: configured::settings_of(&self.config.lsp_servers, key),
+                settings: self.lsp_settings_for(key),
                 project_scope: if document.is_some() {
                     project_scope.clone()
                 } else {
@@ -745,6 +433,10 @@ impl App {
                         .get(key)
                         .and_then(|server| server.project_scope().map(Path::to_path_buf))
                 },
+                initialize_timeout: self
+                    .config
+                    .lsp_initialize_timeout
+                    .map(std::time::Duration::from_secs),
             };
             let result = (self.lsp_hub().borrow_mut()).start(key, self.lsp_owner(), launch);
             if let Err(wake) = result {
@@ -759,15 +451,23 @@ impl App {
     ///
     /// 服务器由各窗口共用，使用它的其他窗口同样解除关联。
     pub(super) fn stop_lsp(&mut self, key: &ServerKey, restart: bool) {
-        if restart
-            && self
+        if restart {
+            if self
                 .link
                 .shared
                 .lsp_policy(&self.state)
                 .borrow()
                 .is_disabled(&key.root)
-        {
-            return;
+            {
+                return;
+            }
+            let settings = self.lsp_settings_for(key);
+            let servers = self.lsp_servers();
+            let python = || self.lsp_python_for(key);
+            let initialization = configured::default_initialization(&servers, key, python);
+            self.lsp_hub()
+                .borrow_mut()
+                .set_launch_config(key, settings, initialization, servers);
         }
         let start = (self.lsp_hub().borrow_mut()).stop(key, self.lsp_owner(), restart);
         if start {
@@ -778,19 +478,60 @@ impl App {
         self.request_redraw();
     }
 
+    /// 为 Python 语言服务器解析默认的解释器（主机路径）：
+    /// 优先使用用户在当前工作区选择的解释器（`chosen_python`），其次自动探测服务器根目录及
+    /// 所属工作区根目录中的 `.venv` / `venv`。
+    fn lsp_python_for(&self, key: &ServerKey) -> Option<String> {
+        let folder = self.project_for_lsp(&key.root);
+        if let Some(chosen) = self.chosen_python()
+            && let Some(root) = self.editor.root()
+        {
+            let host = |path: &Path| winc_backend::locate(path).map(|at| at.target);
+            let in_workspace = folder.is_some()
+                || self
+                    .editor
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.folders().any(|dir| dir.starts_with(&key.root)));
+            if host(root) == host(&key.root) && in_workspace {
+                return Some(winc_editor::shell::lsp_native_path(&chosen));
+            }
+        }
+        configured::venv_python_in(&key.root).or_else(|| {
+            folder
+                .filter(|&dir| dir != key.root)
+                .and_then(configured::venv_python_in)
+        })
+    }
+
+    /// 计算服务器 `key` 应使用的设置（JSON 原文）。
+    fn lsp_settings_for(&self, key: &ServerKey) -> Option<String> {
+        let python = || self.lsp_python_for(key);
+        configured::settings_of(&self.lsp_servers(), &self.config.lsp_servers, key, python)
+    }
+
+    /// 将当前计算出的服务器设置同步给运行中的服务器（如切换 Python 解释器后）。
+    pub(in crate::app) fn reconfigure_lsp_settings(&self) {
+        if !self.lsp_enabled() {
+            return;
+        }
+        let owner = self.lsp_owner();
+        let hub = self.lsp_hub();
+        let mut hub = hub.borrow_mut();
+        hub.configure(owner, |key| self.lsp_settings_for(key));
+    }
+
     /// 用户改了各服务器的设置（`lsp.servers`）：运行中的服务器改用新的设置；初始化选项或环境变量
     /// 变了的服务器停止，用到它的文档重新查找，按新的设置启动。
     pub(in crate::app) fn lsp_servers_changed(&mut self) {
         if !self.lsp_enabled() {
             return;
         }
+        self.reconfigure_lsp_settings();
         let owner = self.lsp_owner();
         let stale: Vec<ServerKey> = {
             let hub = self.lsp_hub();
-            let mut hub = hub.borrow_mut();
-            hub.configure(owner, |key| {
-                configured::settings_of(&self.config.lsp_servers, key)
-            });
+            let hub = hub.borrow();
             (hub.servers())
                 .filter(|(key, server)| {
                     server.live_or_restarting()
@@ -817,13 +558,7 @@ impl App {
             }
             keep
         });
-        for key in self.lsp.probes.values().flat_map(Probe::keys) {
-            unused.remove(key);
-        }
-        self.close_lsp_offers(|key| unused.contains(key));
-        for key in &unused {
-            self.lsp_hub().borrow_mut().leave_server(key, owner);
-        }
+        self.release_unused_lsp(unused);
         self.lsp.pending.clear();
         let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
         for id in ids {
@@ -848,24 +583,38 @@ impl App {
         winc_editor::shell::lsp_path(reference, uri)
     }
 
+    /// 把服务器 `source` 给出的文件 URI 换算为本程序的路径，按该服务器所在的主机换算。来源未知时
+    /// 同 [`App::lsp_uri_path`]。
+    fn lsp_source_path(&self, source: Option<&LspSource>, uri: &str) -> Option<PathBuf> {
+        match source {
+            Some(LspSource(key)) => winc_editor::shell::lsp_path(&key.root, uri),
+            None => self.lsp_uri_path(uri),
+        }
+    }
+
     /// 是否有服务器在运行或进行关闭握手。
     pub(crate) fn lsp_running(&self) -> bool {
         self.link.shared.lsp.borrow().running()
     }
 
-    /// 窗口关闭时解除全部文档关联，不再使用各服务器；其他窗口仍在使用的服务器继续运行。
+    /// 窗口关闭或禁用语言服务器时解除全部文档关联，不再使用各服务器；其他窗口仍在使用的服务器继续运行。
     pub(crate) fn leave_lsp(&mut self) {
         self.lsp_hub().borrow_mut().leave(self.lsp_owner());
         let sessions = std::mem::take(&mut self.lsp.sessions);
         self.lsp.groups.clear();
         self.lsp.origins.clear();
         self.lsp.project_starts.clear();
-        for (id, _) in sessions.into_values().flat_map(|session| session.documents) {
-            if let Some(doc) = self.editor.document_mut(id) {
-                doc.detach_all_lsp();
+        self.lsp.elsewhere.clear();
+        for (key, session) in sessions {
+            self.workspace_symbols_detached(&key);
+            for (id, _) in session.documents {
+                if let Some(doc) = self.editor.document_mut(id) {
+                    doc.detach_all_lsp();
+                }
+                self.forget_lsp_features(id);
             }
-            self.forget_lsp_features(id);
         }
+        self.lsp.bump_diagnostics();
         self.close_lsp_problems();
     }
 
@@ -951,6 +700,9 @@ impl App {
         let active = self.editor.active().map(|doc| doc.id);
         let changed = std::mem::replace(&mut self.lsp.active, active) != active;
         let Some(id) = active else { return };
+        if changed {
+            self.install_used_plugins();
+        }
         let hub = self.lsp_hub();
         let running = hub.borrow().running();
         if changed || running {
@@ -1012,8 +764,7 @@ impl App {
                 }
                 Some(_) => {}
                 None => {
-                    unsynced |= (!probe.navigated || !doc.in_provisional())
-                        && !self.lsp.elsewhere.contains(&id);
+                    unsynced |= !doc.in_provisional() && !self.lsp.elsewhere.contains(&id);
                 }
             }
         }
@@ -1035,6 +786,7 @@ impl App {
         let owner = self.link.key;
         let mut elsewhere = std::collections::HashSet::new();
         let mut detached = Vec::new();
+        let mut hydrated = false;
         let probes = &self.lsp.probes;
         let policy = self.link.shared.lsp_policy(&self.state).borrow();
         let host = self.workspace_host();
@@ -1113,7 +865,7 @@ impl App {
                     }
                     continue;
                 }
-                if doc.in_provisional() && probes[&doc.id].navigated {
+                if doc.in_provisional() {
                     continue;
                 }
                 let Some(path) = &doc.path else { continue };
@@ -1129,19 +881,35 @@ impl App {
                 if let Some(text) = doc.attach_lsp(wake, caps.encoding, caps.sync.change) {
                     // 新接入的服务器同样要提供内联提示：作废按此前的服务器记下的请求。
                     self.lsp.inlays.forget(doc.id);
-                    hub.open(&key, (owner, doc.id), uri.clone(), language, text);
+                    let cached = hub.open(&key, (owner, doc.id), uri.clone(), language, text);
                     if caps.interactive.diagnostic.is_some() {
                         self.lsp.pull.opened(wake, doc.id, doc.revision);
                     }
-                    let sent = Sent {
+                    let mut sent = Sent {
                         uri,
                         server: wake,
                         version: 1,
                         synced: caps.sync.change != winc_lsp::SyncKind::None,
                         revision: doc.revision,
+                        diagnostic_version: None,
+                        inactive_version: None,
                         counts: (0, 0),
                         pulled: (0, 0),
                     };
+                    // 文档打开前服务器已缓存该文件的诊断且当前内容与磁盘一致时，立即回填，
+                    // 避免不重复推送 publishDiagnostics 的服务器打开后丢失波浪线与诊断计数。
+                    // 不写入 `diagnostic_version`，确保 `didOpen` 后服务器重新推送的版本不会被拒。
+                    if !doc.is_dirty()
+                        && let Some(diagnostics) = cached
+                        && doc.set_lsp_diagnostics(
+                            sent.server,
+                            sent.revision,
+                            diagnostics.items.clone(),
+                        )
+                    {
+                        sent.counts = counts(&diagnostics.items);
+                        hydrated = true;
+                    }
                     session.documents.insert(doc.id, sent);
                 }
             }
@@ -1149,6 +917,12 @@ impl App {
         drop(hub);
         drop(policy);
         self.lsp.elsewhere = elsewhere;
+        if !detached.is_empty() || hydrated {
+            self.lsp.bump_diagnostics();
+        }
+        if hydrated {
+            self.request_redraw();
+        }
         for id in detached {
             self.forget_lsp_features(id);
         }
@@ -1189,175 +963,6 @@ impl App {
         }
         self.receive_lsp();
     }
-
-    /// 处理交给本窗口的服务器事件。文档只采用与当前版本相符的诊断。
-    pub(crate) fn receive_lsp(&mut self) {
-        let hub = self.lsp_hub();
-        let mail = hub.borrow_mut().take(self.lsp_owner());
-        if mail.is_empty() {
-            return;
-        }
-        let mut redraw = false;
-        let mut responses = Vec::new();
-        let mut edits = Vec::new();
-        let mut shows = Vec::new();
-        let mut detached = Vec::new();
-        let mut failed = Vec::new();
-        let mut notices = Vec::new();
-        let mut exited = false;
-        let visible: Vec<_> = self
-            .editor
-            .panes
-            .others
-            .iter()
-            .filter_map(|pane| pane.active)
-            .chain(self.editor.active().map(|doc| doc.id))
-            .collect();
-        let active = self.editor.active().map(|doc| doc.id);
-        for delivery in mail {
-            match delivery {
-                Delivery::Changed(key) => {
-                    redraw |= active.is_some_and(|id| self.lsp.uses(id, &key));
-                }
-                Delivery::Detached { key, restart } => {
-                    exited = true;
-                    redraw |= active.is_some_and(|id| self.lsp.uses(id, &key));
-                    self.lsp.server_stopped(&key, restart);
-                    if let Some(server) = hub.borrow().get(&key)
-                        && server.failed_start.is_some()
-                    {
-                        failed.push((key.clone(), server.wake));
-                    }
-                    let Some(session) = self.lsp.sessions.remove(&key) else {
-                        continue;
-                    };
-                    // 合并的请求不再等待此服务器的应答。
-                    let gathered = session.requests.into_values().filter(|p| p.group.is_some());
-                    for pending in gathered {
-                        responses.push((key.clone(), 0, pending, Err(RequestError::Closed)));
-                    }
-                    for (id, sent) in session.documents {
-                        redraw |= visible.contains(&id);
-                        detached.push(id);
-                        if let Some(doc) = self.editor.document_mut(id) {
-                            doc.detach_lsp(sent.server);
-                        }
-                    }
-                }
-                Delivery::Diagnostics(key, diagnostics) => {
-                    let session = self.lsp.sessions.entry(key.clone()).or_default();
-                    let (id, keep) = take_diagnostics(session, &mut self.editor, &diagnostics);
-                    redraw |= id.is_some_and(|id| visible.contains(&id));
-                    if keep && let Some(server) = hub.borrow_mut().get_mut(&key) {
-                        server
-                            .diagnostics
-                            .insert(diagnostics.uri.clone(), diagnostics);
-                    }
-                }
-                Delivery::Response {
-                    key,
-                    wake,
-                    id,
-                    uri,
-                    revision,
-                    result,
-                } => {
-                    let Some(session) = self.lsp.sessions.get_mut(&key) else {
-                        continue;
-                    };
-                    let lane = (session.requests.iter())
-                        .find_map(|(&lane, pending)| (pending.id == id).then_some(lane));
-                    let Some(pending) = lane.and_then(|lane| session.requests.remove(&lane)) else {
-                        continue;
-                    };
-                    let current = hub.borrow().get(&key).is_some_and(Server::live)
-                        && revision == pending.revision
-                        && (session.documents.get(&pending.doc)).is_some_and(|s| s.uri == uri);
-                    // 合并的请求中失效的一份按失败计入，其余份仍可合并。
-                    let result = if current {
-                        result
-                    } else if pending.group.is_some() {
-                        Err(RequestError::Closed)
-                    } else {
-                        continue;
-                    };
-                    responses.push((key, wake, pending, result));
-                }
-                Delivery::ApplyEdit { wake, ticket, edit } => edits.push((wake, ticket, edit)),
-                Delivery::ShowDocument { wake, id, request } => shows.push((wake, id, request)),
-                Delivery::SemanticRefresh(key) => {
-                    let docs: Vec<_> = (self.lsp.sessions.get(&key))
-                        .map(|session| session.documents.keys().copied().collect())
-                        .unwrap_or_default();
-                    self.refresh_semantic(&docs);
-                }
-                Delivery::InlayRefresh(key) => {
-                    let docs: Vec<_> = (self.lsp.sessions.get(&key))
-                        .map(|session| session.documents.keys().copied().collect())
-                        .unwrap_or_default();
-                    self.refresh_lsp_inlays(&docs);
-                }
-                Delivery::DiagnosticRefresh(key) => self.refresh_lsp_pulls(&key),
-                Delivery::Failed(wake) => notices.push(wake),
-            }
-        }
-        for id in detached {
-            self.forget_lsp_features(id);
-        }
-        for (key, wake) in failed {
-            let notice = notices
-                .iter()
-                .position(|&w| w == wake)
-                .map(|i| notices.swap_remove(i));
-            self.fall_back_lsp(&key, notice);
-        }
-        for wake in notices {
-            self.lsp_failure(wake, None);
-        }
-        if exited {
-            self.close_lsp_problems();
-        }
-        // 服务器发起的编辑先于同步处理：尚未发送的修改说明编辑依据的是旧文本，据此拒绝。
-        for (wake, ticket, edit) in edits {
-            self.apply_lsp_workspace(wake, edit, workspace::AfterEdit::Reply(ticket));
-        }
-        self.sync_lsp_documents();
-        for (key, wake, pending, result) in responses {
-            self.lsp_answered(key, wake, pending, result);
-        }
-        for (wake, id, request) in shows {
-            self.lsp_show_document(wake, id, request);
-        }
-        if redraw {
-            self.request_redraw();
-        }
-    }
-}
-
-/// 采用与文档当前版本相符的诊断，返回诊断已更新的已打开文档，以及诊断是否应进入问题缓存。
-///
-/// 带版本且与已发送版本不符，或文档在已发送版本之后已经修改的诊断整条忽略。不接收文档改动
-/// 通知的服务器（如 `bacon-ls`，仅在保存时检查磁盘文件）由自身维护版本计数，不比较协议版本。
-fn take_diagnostics(
-    session: &mut Session,
-    editor: &mut winc_editor::Editor,
-    diagnostics: &Diagnostics,
-) -> (Option<DocumentId>, bool) {
-    let Some((&id, sent)) = (session.documents.iter_mut()).find(|(_, s)| s.uri == diagnostics.uri)
-    else {
-        return (None, true);
-    };
-    if sent.version_stale(diagnostics.version) {
-        return (None, false);
-    }
-    let Some(doc) = editor.document_mut(id) else {
-        return (None, true);
-    };
-    if !doc.set_lsp_diagnostics(sent.server, sent.revision, diagnostics.items.clone()) {
-        return (None, false);
-    }
-    sent.counts = counts(&diagnostics.items);
-    (Some(id), true)
 }
 
 /// 按进度通知更新活动任务，最近更新的任务移到末尾。

@@ -6,6 +6,7 @@
 //! （`join`），首次调用时 `windows-core` 为该线程初始化多线程单元（MTA）。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use winc_i18n::t;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
@@ -22,6 +23,14 @@ use crate::image::Pixels;
 
 /// 设备无关像素（DIP，1/96 英寸）换成点（1/72 英寸）的比例。
 const POINTS_PER_DIP: f64 = 72.0 / 96.0;
+
+/// 本进程是否调用过 `Windows.Data.Pdf`。
+static USED: AtomicBool = AtomicBool::new(false);
+
+/// 本进程是否调用过 `Windows.Data.Pdf`。
+pub(super) fn used() -> bool {
+    USED.load(Ordering::Acquire)
+}
 
 /// 打开失败时给用户看的原因；系统给出的错误码对用户没有意义，统一说明为无效的 PDF。
 fn invalid(_: windows::core::Error) -> String {
@@ -45,6 +54,7 @@ impl Document {
         let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))
             .and_then(|op| op.join())
             .map_err(|e| e.message())?;
+        USED.store(true, Ordering::Release);
         let doc = PdfDocument::LoadFromFileAsync(&file)
             .and_then(|op| op.join())
             .map_err(invalid)?;
@@ -61,6 +71,7 @@ impl Document {
             .and_then(|op| op.join())
             .map_err(invalid)?;
         stream.Seek(0).map_err(invalid)?;
+        USED.store(true, Ordering::Release);
         let doc = PdfDocument::LoadFromStreamAsync(&stream)
             .and_then(|op| op.join())
             .map_err(invalid)?;
@@ -76,10 +87,9 @@ impl Document {
         let mut pages = Vec::new();
         for index in 0..count {
             // `Size` 已按页面的裁切框和旋转换算成显示方向，单位为 DIP。
-            let size = doc
-                .GetPage(index)
-                .and_then(|page| page.Size())
-                .map_err(invalid)?;
+            let page = doc.GetPage(index).map_err(invalid)?;
+            let size = page.Size().map_err(invalid)?;
+            let _ = page.Close();
             pages.push(PageSize {
                 width: f64::from(size.Width) * POINTS_PER_DIP,
                 height: f64::from(size.Height) * POINTS_PER_DIP,
@@ -100,9 +110,12 @@ impl Document {
         let bmp = BitmapEncoder::BmpEncoderId().map_err(failed)?;
         options.SetBitmapEncoderId(bmp).map_err(failed)?;
         let stream = InMemoryRandomAccessStream::new().map_err(failed)?;
-        page.RenderWithOptionsToStreamAsync(&stream, &options)
+        let render = page
+            .RenderWithOptionsToStreamAsync(&stream, &options)
             .and_then(|op| op.join())
-            .map_err(failed)?;
+            .map_err(failed);
+        let _ = page.Close();
+        render?;
         stream.Seek(0).map_err(failed)?;
         let decoder = BitmapDecoder::CreateAsync(&stream)
             .and_then(|op| op.join())
@@ -126,6 +139,7 @@ impl Document {
             .and_then(|op| op.join())
             .map_err(failed)?;
         let data = provider.DetachPixelData().map_err(failed)?;
+        let _ = stream.Close();
         Ok(Pixels {
             width,
             height,

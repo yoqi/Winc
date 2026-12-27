@@ -109,3 +109,116 @@ fn malformed_headers_do_not_panic() {
     let picture = decoded("c.ico", &ico).unwrap();
     assert_eq!(raster(&picture), [30, 20, 10, 0]);
 }
+
+/// 帧偏移和透明像素不能破坏保留区域，恢复前一帧和清除背景只影响后续画面。
+#[test]
+fn gif_composites_offsets_and_disposal() {
+    use gif::DisposalMethod::{Background, Keep, Previous};
+    let mut bytes = Vec::new();
+    {
+        let mut encoder =
+            gif::Encoder::new(&mut bytes, 3, 2, &[0, 0, 0, 255, 0, 0, 0, 255, 0]).unwrap();
+        encoder.set_repeat(gif::Repeat::Finite(1)).unwrap();
+        for (left, top, dispose, delay, data) in [
+            (0, 1, Keep, 0, vec![1, 1]),
+            (1, 1, Previous, 1, vec![2, 2]),
+            (0, 1, Background, 2, vec![2, 0]),
+            (2, 0, Keep, 3, vec![1]),
+        ] {
+            let frame = gif::Frame {
+                left,
+                top,
+                width: data.len() as u16,
+                height: 1,
+                dispose,
+                delay,
+                transparent: Some(0),
+                buffer: data.into(),
+                ..Default::default()
+            };
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let path = std::env::temp_dir().join(format!("winc-animation-{}.gif", std::process::id()));
+    fs::write(&path, &bytes).unwrap();
+    let (first, gif) = load_tab(&path).unwrap();
+    let mut gif = gif.unwrap();
+    let blank = [0u8; 4];
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let frames = [
+        (100, [blank, blank, blank, red, red, blank]),
+        (100, [blank, blank, blank, red, green, green]),
+        (20, [blank, blank, blank, green, red, blank]),
+        (30, [blank, blank, red, blank, blank, blank]),
+    ];
+    assert_eq!(raster(&first), frames[0].1.as_flattened());
+    for _ in 0..2 {
+        for (ms, expected) in frames {
+            let (picture, delay) = gif.next_frame().unwrap();
+            assert_eq!(raster(&picture), expected.as_flattened());
+            assert_eq!(delay.as_millis(), ms);
+        }
+    }
+    assert!(gif.next_frame().is_none());
+
+    // 暂停释放后再次播放，从首帧重新开始。
+    assert!(gif.next_frame().is_some());
+    gif.release();
+    assert_eq!(
+        raster(&gif.next_frame().unwrap().0),
+        frames[0].1.as_flattened()
+    );
+    gif.release();
+
+    // 再次播放时，画布尺寸改变或文件已删除都应停止播放。
+    bytes[6..8].copy_from_slice(&4u16.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    assert!(gif.next_frame().is_none());
+    fs::remove_file(path).unwrap();
+    assert!(gif.next_frame().is_none());
+}
+
+#[test]
+fn data_url_decodes_base64_png_svg_and_rejects_non_image_or_invalid() {
+    // 1x1 PNG，逗号后含空白仍可正常解码。
+    let png_url = "DATA:IMAGE/PNG;BASE64, \
+        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    assert!(is_data_url(png_url));
+    let (is_svg, bytes) = decode_data_url(png_url).expect("valid png data url");
+    assert!(!is_svg);
+    let pic = load_bytes(&bytes).expect("decode 1x1 png");
+    assert_eq!((pic.width, pic.height), (1, 1));
+
+    // 非 base64 的百分号编码 SVG data URL。
+    let svg_url = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%224%22%20height%3D%224%22%2F%3E";
+    assert!(is_data_url(svg_url));
+    let (is_svg, bytes) = decode_data_url(svg_url).expect("valid svg data url");
+    assert!(is_svg);
+    assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"));
+
+    // 非图片类型、缺少逗号或非法 base64 均拒绝。
+    assert!(!is_data_url("data:text/plain;base64,SGVsbG8="));
+    assert!(!is_data_url("data:image/png;base64"));
+    assert!(decode_data_url("data:image/png;base64,***invalid***").is_none());
+    assert!(decode_data_url("data:image/png;base64,").is_none());
+}
+
+#[test]
+fn webp_downsampling_preserves_opaque_and_transparent_pixels() {
+    let bytes = include_bytes!("testdata/3000x1.webp");
+    let picture = load_bytes(bytes).unwrap();
+    assert_eq!((picture.width, picture.height), (3000, 1));
+    let raster = raster(&picture);
+    assert_eq!(raster.len(), 2560 * 4);
+    for (actual, expected) in raster[..3].iter().zip([20_u8, 40, 60]) {
+        assert!(actual.abs_diff(expected) <= 8);
+    }
+    assert_eq!(raster[3], 255);
+
+    let width = 3000;
+    let transparent: Vec<u8> = (0..width).flat_map(|_| [80, 100, 120, 128]).collect();
+    let (transparent, _) = shrink_webp(transparent, width as u32, 1, true, KEEP_MAX).unwrap();
+    assert_eq!((transparent.width, transparent.height), (2560, 1));
+    assert_eq!(&transparent.rgba[..4], &[80, 100, 120, 128]);
+}

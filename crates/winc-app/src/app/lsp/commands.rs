@@ -14,14 +14,18 @@ use super::*;
 /// 40 项；上限取其 5 倍，滚动浏览仍然足够，同时使每帧的开销有界。
 const MENU_PROBLEMS: usize = 200;
 
-/// 打开问题菜单时保存的一条诊断位置。
+/// 遍历诊断时对每条调用的函数：参数为级别和生成该条目的函数。
+type ProblemVisit<'a> = &'a mut dyn FnMut(Option<Severity>, &dyn Fn() -> Problem);
+
+/// 问题菜单或问题面板中的一条诊断。
+#[derive(Clone)]
 pub(super) struct Problem {
     /// 提供未打开文件诊断的服务器。
     source: Option<LspSource>,
     /// 文件路径。
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// 协议位置。
-    position: Position,
+    pub(super) position: Position,
     /// 当前文档中的字符偏移，文档未打开时为空。
     offset: Option<usize>,
     /// 字符偏移所对应的文档版本。
@@ -29,13 +33,13 @@ pub(super) struct Problem {
     /// 服务器协商的位置编码。
     encoding: PositionEncoding,
     /// 诊断说明。
-    message: String,
+    pub(super) message: String,
     /// 诊断级别；条数超过上限时先舍去级别低的。
-    severity: Option<Severity>,
+    pub(super) severity: Option<Severity>,
 }
 
 impl App {
-    /// 语言服务器模块开启，并且有适用于该语言的内置命令或配置覆盖。
+    /// 语言服务器模块开启，并且插件或配置提供了该语言的服务器，或官方插件仍在安装。
     fn lsp_language(&self, doc: &Document) -> bool {
         let language = doc.highlighter.language().id;
         self.lsp_enabled()
@@ -43,7 +47,19 @@ impl App {
             && (self
                 .lsp_commands_at(language, doc.path.as_deref())
                 .is_some()
-                || winc_lsp::servers_for(language).next().is_some())
+                || self.lsp_servers().for_language(language).next().is_some()
+                || self.official_pending_language(language))
+    }
+
+    /// 文档 `doc` 的语言没有服务器，要先安装官方插件时返回插件的标识。
+    fn lsp_plugin_missing(&self, doc: &Document) -> Option<&'static str> {
+        let language = doc.highlighter.language().id;
+        let wanted = self.lsp_enabled()
+            && self.link.proxy.is_some()
+            && doc.supports_lsp()
+            && !self.lsp_off(language)
+            && (self.lsp_commands_at(language, doc.path.as_deref())).is_none();
+        wanted.then(|| self.missing_language_plugin(language))?
     }
 
     /// 说明当前文档不适合交给服务器的原因。
@@ -140,6 +156,9 @@ impl App {
     /// 错误和警告条数为各服务器之和。
     fn lsp_state(&self) -> Option<(LspState<'_>, usize)> {
         let doc = self.editor.active()?;
+        if self.lsp_plugin_missing(doc).is_some() {
+            return Some((LspState::NotInstalled, 0));
+        }
         if !self.lsp_language(doc) {
             return None;
         }
@@ -223,6 +242,10 @@ impl App {
     /// 状态栏菜单末尾一组是对本项目的选择：服务器在运行或项目已启用时列出「停用此项目的语言
     /// 服务器」，以及「不再为此项目询问」。文档使用多个服务器时，日志按服务器列在子菜单中。
     pub(in crate::app) fn lsp_menu(&self, id: DocumentId, full: bool) -> Vec<MenuEntry> {
+        let doc = self.editor.document(id).filter(|_| full);
+        if doc.is_some_and(|doc| self.lsp_plugin_missing(doc).is_some()) {
+            return vec![MenuEntry::Item(MenuCommand::LspInstallPlugin, true)];
+        }
         let Some(doc) = self
             .editor
             .document(id)
@@ -246,14 +269,21 @@ impl App {
         let logged: Vec<bool> = servers.iter().map(Option::is_some).collect();
         drop(hub);
         let eligible = doc.supports_lsp();
-        let mut entries = vec![
+        let mut entries = Vec::new();
+        if full && !keys.is_empty() {
+            for i in 0..keys.len() {
+                entries.push(MenuEntry::Item(MenuCommand::LspInfo(i), false));
+            }
+            entries.push(MenuEntry::Separator);
+        }
+        entries.extend([
             MenuEntry::Item(
                 MenuCommand::LspStart,
                 eligible && (keys.is_empty() || stopped || can_adopt),
             ),
             MenuEntry::Item(MenuCommand::LspStop, running),
             MenuEntry::Item(MenuCommand::LspRestart, eligible && (running || failed)),
-        ];
+        ]);
         if full {
             entries.push(MenuEntry::Separator);
             match logged.as_slice() {
@@ -286,6 +316,30 @@ impl App {
         }
     }
 
+    /// 返回状态栏语言服务器菜单中第 `index` 个服务器的名称与运行版本号。
+    pub(in crate::app) fn lsp_info_label(&self, id: DocumentId, index: usize) -> MenuLabel {
+        let Some(key) = self.lsp.keys(id).nth(index) else {
+            return MenuLabel::plain("");
+        };
+        let name = key.name();
+        let hub = self.link.shared.lsp.borrow();
+        let version = hub
+            .get(key)
+            .and_then(|server| server.caps.as_ref())
+            .and_then(|caps| caps.server_version.as_deref());
+        match version {
+            Some(version)
+                if version
+                    .strip_prefix(&name)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace)) =>
+            {
+                MenuLabel::plain(version)
+            }
+            Some(version) => MenuLabel::plain(&format!("{name} {version}")),
+            None => MenuLabel::plain(&name),
+        }
+    }
+
     /// 返回日志子菜单中第 `index` 个服务器（按文档使用的顺序）的名称。
     pub(in crate::app) fn lsp_log_label(&self, id: DocumentId, index: usize) -> MenuLabel {
         let name = self.lsp.keys(id).nth(index).map(ServerKey::name);
@@ -297,6 +351,13 @@ impl App {
         let keys: Vec<ServerKey> = self.lsp.keys(id).cloned().collect();
         match command {
             MenuCommand::LspStart => self.probe_lsp(id, true),
+            MenuCommand::LspInstallPlugin => {
+                let doc = self.editor.document(id);
+                if let Some(plugin) = doc.and_then(|doc| self.lsp_plugin_missing(doc)) {
+                    self.install_language_plugin(plugin, true);
+                    self.probe_lsp(id, false);
+                }
+            }
             MenuCommand::LspStop | MenuCommand::LspRestart => {
                 for key in &keys {
                     self.stop_lsp(key, command == MenuCommand::LspRestart);
@@ -381,12 +442,49 @@ impl App {
         self.request_redraw();
     }
 
-    /// 固定诊断条目并打开问题菜单，菜单结构和行样式与编译问题一致。
+    /// 返回本窗口使用的服务器和插件报告的、级别不低于 `worst` 的诊断，最多 `limit` 条，先舍去
+    /// 级别低的，按文件排列，另返回超出上限而未列出的条数。
     ///
-    /// 列出本窗口使用的服务器报告的问题：本窗口关联的文档按当前文本定位，未在任何窗口中打开的
-    /// 文件按缓存的诊断列出；其他窗口关联的文件不列出。
-    fn open_lsp_problems(&mut self) {
-        let mut problems = Vec::new();
+    /// 先只按级别计数，再只为留下的诊断复制路径和说明：诊断很多时开销主要是两次遍历。
+    pub(super) fn lsp_problems(
+        &self,
+        limit: usize,
+        worst: Option<Severity>,
+    ) -> (Vec<Problem>, usize) {
+        let worst = usize::from(rank(worst));
+        let mut counts = [0usize; 4];
+        self.visit_problems(&mut |severity, _| {
+            let at = usize::from(rank(severity));
+            if at <= worst {
+                counts[at] += 1;
+            }
+        });
+        let mut room = limit;
+        let keep = counts.map(|count| {
+            let take = count.min(room);
+            room -= take;
+            take
+        });
+        let mut taken = [0usize; 4];
+        let mut problems = Vec::with_capacity(keep.iter().sum());
+        self.visit_problems(&mut |severity, make| {
+            let at = usize::from(rank(severity));
+            if taken[at] < keep[at] {
+                taken[at] += 1;
+                problems.push(make());
+            }
+        });
+        problems
+            .sort_by(|a, b| (&a.path, a.offset, a.position).cmp(&(&b.path, b.offset, b.position)));
+        let hidden = counts.iter().sum::<usize>() - problems.len();
+        (problems, hidden)
+    }
+
+    /// 依次以级别和生成条目的函数调用 `visit`，遍历本窗口使用的服务器和插件报告的诊断。
+    ///
+    /// 本窗口关联的文档按当前文本定位，未在任何窗口中打开的文件按缓存的诊断列出；其他窗口关联的
+    /// 文件不列出。
+    fn visit_problems(&self, visit: ProblemVisit<'_>) {
         let mut listed = std::collections::HashSet::new();
         let hub = self.lsp_hub();
         let hub = hub.borrow();
@@ -418,7 +516,7 @@ impl App {
                         continue;
                     }
                     for (range, item) in doc.lsp_diagnostics(0..usize::MAX) {
-                        problems.push(Problem {
+                        visit(item.severity, &|| Problem {
                             source: None,
                             path: path.clone(),
                             position: doc
@@ -439,7 +537,7 @@ impl App {
                         continue;
                     };
                     for item in &diagnostics.items {
-                        problems.push(Problem {
+                        visit(item.severity, &|| Problem {
                             source: source.clone(),
                             path: path.clone(),
                             position: item.range.start,
@@ -460,7 +558,7 @@ impl App {
             open_paths.insert(path.as_path());
             for (range, item) in doc.plugin_diagnostics(0..usize::MAX) {
                 let encoding = PositionEncoding::Utf32;
-                problems.push(Problem {
+                visit(item.severity, &|| Problem {
                     source: None,
                     path: path.clone(),
                     position: doc
@@ -476,27 +574,28 @@ impl App {
                 });
             }
         }
-        for (path, item) in self.plugin_problem_items() {
+        let commands = (self.plugin_problem_items()).map(|found| (found, PositionEncoding::Utf8));
+        let processes = (self.code_problem_items()).map(|found| (found, PositionEncoding::Utf32));
+        for ((path, item), encoding) in commands.chain(processes) {
             if !open_paths.contains(path) {
-                problems.push(Problem {
+                visit(item.severity, &|| Problem {
                     source: None,
                     path: path.to_path_buf(),
                     position: item.range.start,
                     offset: None,
                     revision: None,
-                    encoding: PositionEncoding::Utf8,
+                    encoding,
                     message: item.message.clone(),
                     severity: item.severity,
                 });
             }
         }
-        if problems.len() > MENU_PROBLEMS {
-            problems.sort_by_key(|problem| rank(problem.severity));
-        }
-        self.lsp.problems_hidden = problems.len().saturating_sub(MENU_PROBLEMS);
-        problems.truncate(MENU_PROBLEMS);
-        problems
-            .sort_by(|a, b| (&a.path, a.offset, a.position).cmp(&(&b.path, b.offset, b.position)));
+    }
+
+    /// 固定诊断条目并打开问题菜单，菜单结构和行样式与编译问题一致。
+    fn open_lsp_problems(&mut self) {
+        let (problems, hidden) = self.lsp_problems(MENU_PROBLEMS, Some(Severity::Hint));
+        self.lsp.problems_hidden = hidden;
         self.lsp.problems = problems;
         if self.lsp.problems.is_empty() {
             self.flash(t!("lsp-no-problems"));
@@ -583,19 +682,25 @@ impl App {
         }
     }
 
-    /// 打开问题所在的源码并定位到对应的字符。
+    /// 打开问题菜单中第 `i` 条诊断所在的位置。
     pub(in crate::app) fn show_lsp_problem(&mut self, i: usize) {
-        let Some(problem) = self.lsp.problems.get(i) else {
-            return;
-        };
-        let path = problem.path.clone();
-        let (position, encoding, offset, revision) = (
-            problem.position,
-            problem.encoding,
-            problem.offset,
-            problem.revision,
-        );
-        self.open_lsp_path_then(&path, problem.source.clone(), move |app| {
+        if let Some(problem) = self.lsp.problems.get(i) {
+            self.show_problem(problem.clone());
+        }
+    }
+
+    /// 打开问题所在的源码并定位到对应的字符。
+    pub(super) fn show_problem(&mut self, problem: Problem) {
+        let Problem {
+            source,
+            path,
+            position,
+            offset,
+            revision,
+            encoding,
+            ..
+        } = problem;
+        self.open_lsp_path_then(&path, source, move |app| {
             let Some(doc) = app.editor.active() else {
                 return;
             };
@@ -621,6 +726,8 @@ enum LspState<'a> {
     Searching,
     /// 未找到服务器。
     Missing,
+    /// 提供服务器的官方插件没有安装。
+    NotInstalled,
     /// 服务器未启动；尚未确定服务器时为 `None`。
     Idle(Option<&'a ServerKey>),
     /// 服务器启动失败或异常退出，附带原因。
@@ -648,7 +755,7 @@ impl LspState<'_> {
             Self::Elsewhere(_) => 4,
             Self::Idle(_) => 5,
             Self::Ready(..) => 6,
-            Self::Unavailable | Self::Searching | Self::Missing => 7,
+            Self::Unavailable | Self::Searching | Self::Missing | Self::NotInstalled => 7,
         }
     }
 }
@@ -659,6 +766,7 @@ fn state_text(state: &LspState<'_>) -> String {
         LspState::Unavailable => t!("lsp-unavailable-short").to_owned(),
         LspState::Searching => t!("lsp-status-searching").to_owned(),
         LspState::Missing => t!("lsp-status-missing").to_owned(),
+        LspState::NotInstalled => t!("lsp-status-not-installed").to_owned(),
         LspState::Idle(None) => t!("lsp-idle").to_owned(),
         LspState::Idle(Some(key)) => t!("lsp-idle-name", server = key.name()),
         LspState::Failed(key, true) => t!("lsp-status-crashed", server = key.name()),

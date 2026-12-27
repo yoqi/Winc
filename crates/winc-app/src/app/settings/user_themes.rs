@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::theme::ThemeEntry;
+use winc_theme::ThemeEntry;
 
 /// 新建主题的文件名（不含扩展名）；已有同名文件时依次加上序号 2、3……
 const NEW_THEME_ID: &str = "my-theme";
@@ -22,7 +22,7 @@ impl App {
 
     /// 确认导入时立即应用；只有系统外观与所选主题不同才需要离开跟随系统模式。
     pub(super) fn select_named_theme(&mut self, dark: bool, index: usize, apply_now: bool) {
-        let Some(entry) = self.themes.list(dark).get(index) else {
+        let Some(entry) = self.appearance.themes.list(dark).get(index) else {
             return;
         };
         let id = entry.id.to_string();
@@ -31,12 +31,12 @@ impl App {
         } else {
             self.config.light_theme = Some(id);
         }
-        let choice = match self.theme_choice {
+        let choice = match self.appearance.theme_choice {
             ThemeChoice::Auto if !apply_now || self.palette.dark == dark => ThemeChoice::Auto,
             _ if dark => ThemeChoice::Dark,
             _ => ThemeChoice::Light,
         };
-        if choice != self.theme_choice {
+        if choice != self.appearance.theme_choice {
             self.config.theme = Some(choice);
         }
         self.apply_theme(choice);
@@ -58,12 +58,12 @@ impl App {
         let Some(dir) = self.themes_dir() else {
             return;
         };
-        let source = &self.themes.list(dark)[self.theme_slot(dark)];
+        let source = &self.appearance.themes.list(dark)[self.theme_slot(dark)];
         match create_theme_file(&dir, source) {
             Ok((id, path)) => {
                 // 本窗口先读取新主题，其他窗口收到目录变更通知后更新。
                 self.reload_user_themes(&dir);
-                if let Some(index) = self.themes.index_of(dark, &id) {
+                if let Some(index) = self.appearance.themes.index_of(dark, &id) {
                     self.set_named_theme(dark, index);
                 }
                 self.open_from_settings(path);
@@ -84,13 +84,13 @@ impl App {
 
     /// 返回 `dark` 外观第 `index` 个主题的文件；内置主题返回 `None`。
     pub(in crate::app) fn theme_file(&self, dark: bool, index: usize) -> Option<PathBuf> {
-        let entry = self.themes.list(dark).get(index)?;
+        let entry = self.appearance.themes.list(dark).get(index)?;
         entry.path().map(Path::to_path_buf)
     }
 
     /// 在确认框里同时显示主题名和文件名，确认操作始终指向该文件。
     pub(in crate::app) fn ask_delete_theme(&mut self, dark: bool, index: usize) {
-        let Some(entry) = self.themes.list(dark).get(index) else {
+        let Some(entry) = self.appearance.themes.list(dark).get(index) else {
             return;
         };
         let Some(path) = entry.path().map(Path::to_path_buf) else {
@@ -152,10 +152,11 @@ impl App {
             return Err(io::Error::other(t!("settings-theme-not-file")));
         }
         let entry = self
+            .appearance
             .themes
             .list(false)
             .iter()
-            .chain(self.themes.list(true))
+            .chain(self.appearance.themes.list(true))
             .find(|entry| entry.path() == Some(path))
             .ok_or_else(invalid)?;
         let id = entry.id.clone();
@@ -180,10 +181,43 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn reload_user_themes(&mut self, dir: &Path) {
-        self.themes_edited_at = Some(Instant::now());
-        let (themes, _) = crate::theme::Themes::load(Some(dir));
+    pub(super) fn reload_user_themes(&mut self, dir: &Path) -> Vec<String> {
+        self.appearance.themes_edited_at = Some(Instant::now());
+        let (themes, problems) = winc_theme::Themes::load(Some(dir));
         self.reload_themes(Arc::new(themes));
+        problems
+    }
+
+    /// 文档 `id` 保存完成时，若它位于用户主题目录中则立即重新加载用户主题并更新当前配色，
+    /// 不必依赖后台目录监视。
+    pub(in crate::app) fn theme_file_saved(&mut self, id: DocumentId) {
+        let Some(dir) = self.themes_dir() else {
+            return;
+        };
+        let Some(path) = self
+            .editor
+            .document(id)
+            .and_then(|doc| doc.path.as_deref())
+            .filter(|path| path.extension() == Some("json".as_ref()))
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let canonical = winc_config::files::canonicalize(&path).ok();
+        let canonical_dir = winc_config::files::canonicalize(&dir).ok();
+        let same_dir = path.parent() == Some(dir.as_path())
+            || canonical
+                .as_deref()
+                .zip(canonical_dir.as_deref())
+                .is_some_and(|(file, dir)| file.parent() == Some(dir));
+        if same_dir {
+            let problems = self.reload_user_themes(&dir);
+            let target = canonical.as_deref().unwrap_or(path.as_path());
+            let prefix = format!("{}: ", target.display());
+            if let Some(problem) = problems.iter().find(|p| p.starts_with(&prefix)) {
+                self.notify(NoticeKind::Warning, problem.clone());
+            }
+        }
     }
 
     /// 返回用户主题目录：配置文件所在目录下的 `themes`；没有配置文件时为 `None`。

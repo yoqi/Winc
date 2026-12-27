@@ -1,7 +1,8 @@
 //! 独立设置窗口与编辑窗口之间的交接。
 
 use super::{Recipient, SettingsTarget, Winc, WindowKey};
-use cpui_render::FontSystem;
+use std::path::PathBuf;
+use std::sync::Arc;
 use winc_config::State;
 use winc_editor::Editor;
 use winit::application::ApplicationHandler;
@@ -14,7 +15,7 @@ use crate::app::{
 use crate::bench::Bench;
 
 /// 从独立设置交给编辑窗口的语言服务器操作。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LspSettingsAction {
     /// 选中用户配置中的服务器选项。
     Edit(String),
@@ -22,7 +23,58 @@ pub enum LspSettingsAction {
     Install(Box<Install>, bool),
 }
 
+/// 从独立设置窗口交给最近活跃的主编辑窗口执行的操作。
+///
+/// 设置窗口自己没有编辑区，在其中打开的标签不会显示，所以这些操作改在编辑窗口中执行，
+/// 设置窗口保持打开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorRequest {
+    /// 打开可编辑的文件。
+    OpenFile(PathBuf),
+    /// 打开或新建当前主编辑窗口所在项目的 `.winc/config.json`。
+    OpenProjectConfig,
+    /// 在只读标签中打开插件目录中的说明文件或更新日志。
+    PluginDoc(PathBuf, winc_layout::PluginDoc),
+    /// 打开只读的输出标签：标题、正文。
+    Output(String, String),
+    /// 打开插件的输出记录标签：插件标识、设置窗口中记录的正文。
+    PluginLog(String, String),
+    /// 从设置窗口打开插件输出记录：优先使用编辑窗口自身日志，没有时回退到设置窗口日志。
+    ShowPluginLog(String, Option<String>),
+    /// 打开全部版本的更新日志标签。
+    ReleaseNotes,
+    /// 打开市场中的插件或仓库说明，保留所选版本及语言。
+    CommunityReadme(crate::app::plugins::MarketDoc),
+    /// 在阅读标签中显示已读入内存的更新日志：标题、正文。
+    Changelog(String, Arc<str>),
+    /// 运行插件命令：命令的完整标识。
+    RunPluginCommand(String),
+}
+
 impl Winc {
+    /// 把 `request` 交给最近活跃的可见编辑窗口，没有可用窗口时新建（或恢复隐藏窗口）。
+    pub(super) fn in_editor(&mut self, event_loop: &ActiveEventLoop, request: EditorRequest) {
+        if let Some(key) = self.editor_window_for_settings(event_loop) {
+            self.run_in_editor(key, request);
+        }
+    }
+
+    /// 在编辑窗口 `key` 中执行 `request`，随后把该窗口切到前台。
+    pub(crate) fn run_in_editor(&mut self, key: WindowKey, request: EditorRequest) {
+        if let Some(app) = self.by_key(key) {
+            app.run_editor_request(request);
+            self.focus_from_active(key);
+        }
+    }
+
+    /// 由当前窗口请求把窗口 `key` 切到前台（见 [`crate::app::App::request_focus`]）。
+    fn focus_from_active(&mut self, key: WindowKey) {
+        let source = self.active_key().unwrap_or(key);
+        if let Some(app) = self.by_key(source) {
+            app.request_focus(key);
+        }
+    }
+
     /// 安装使用同主机的编辑窗口；编辑用户配置时优先使用打开设置的窗口。
     pub(crate) fn lsp_from_settings(
         &mut self,
@@ -129,9 +181,8 @@ impl Winc {
             if let Some(app) = self.by_key(key) {
                 app.set_lsp_settings_context(context);
                 app.open_settings_local(target);
-                app.raise();
             }
-            self.activate(key);
+            self.focus_from_active(key);
             return Some(key);
         }
         let Some(template) = self.template.clone() else {
@@ -142,13 +193,18 @@ impl Winc {
             return Some(key);
         };
         let from = editor.or_else(|| self.active_key());
-        let (config, fonts) = from
+        let (config, fonts, parent_bounds) = from
             .and_then(|key| {
                 let slot = self.windows.iter().find(|s| s.key == key)?;
-                Some((slot.app.config.clone(), Some(slot.app.fonts())))
+                Some((
+                    slot.app.config.clone(),
+                    Some(slot.app.fonts()),
+                    slot.app.window_bounds(),
+                ))
             })
             .unwrap_or_default();
-        let fonts = match fonts.map_or_else(|| FontSystem::new(&font_set(&config)), Ok) {
+        let fonts = match fonts.map_or_else(|| crate::app::new_font_system(&font_set(&config)), Ok)
+        {
             Ok(fonts) => fonts,
             Err(e) => {
                 eprintln!("winc: 无法初始化设置窗口渲染：{e}");
@@ -165,12 +221,14 @@ impl Winc {
             template.themes,
         );
         app.window.settings_only = true;
+        app.opening.parent_bounds = parent_bounds;
         app.set_lsp_settings_context(context);
         app.store.config_path = template.config_path;
         winc_config::state_writer::flush();
         app.state = (template.state_path.as_deref())
             .map(State::load_from)
             .unwrap_or_default();
+        app.git.commit.set_flat(!app.git_commit_tree_on());
         app.store.state_path = template.state_path;
         app.backup.root = template.backup_root;
         self.add(key, app);
@@ -178,6 +236,7 @@ impl Winc {
         let app = self.by_key(key)?;
         app.open_settings_local(target);
         app.resumed(event_loop);
+        app.settings_nav_into_view();
         app.raise();
         self.refresh_shared();
         Some(key)

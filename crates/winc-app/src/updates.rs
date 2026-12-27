@@ -22,6 +22,8 @@ use crate::winc::UpdateState;
 use appimage as platform;
 #[cfg(windows)]
 use installer as platform;
+#[cfg(windows)]
+pub(crate) use installer::system_powershell;
 pub use platform::FEED_FILE;
 
 /// 启动后第一次检查前的等待时间。
@@ -162,7 +164,11 @@ pub fn start(
     if UPDATER.set(updater).is_err() {
         return true;
     }
-    report(UpdateState::Idle);
+    if let Some(error) = platform::take_last_error() {
+        report(UpdateState::InstallFailed(error));
+    } else {
+        report(UpdateState::Idle);
+    }
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK);
         loop {
@@ -191,7 +197,7 @@ pub fn delivery() -> Option<Delivery> {
     clippy::disallowed_methods,
     reason = "只访问本机：程序自身和 pacman 的数据库在本机"
 )]
-fn from_pacman() -> bool {
+pub(crate) fn from_pacman() -> bool {
     cfg!(unix)
         && std::env::current_exe().is_ok_and(|exe| exe == Path::new("/usr/bin/winc"))
         && std::fs::read_dir("/var/lib/pacman/local").is_ok_and(|entries| {
@@ -204,7 +210,7 @@ fn from_pacman() -> bool {
 /// 程序 `exe` 是否由 Scoop 安装：Scoop 在所装程序的目录里留下安装记录，新版叫
 /// `scoop-install.json`，旧版叫 `install.json` 和 `manifest.json`。
 #[allow(clippy::disallowed_methods, reason = "只访问本机：程序自身所在的目录")]
-fn from_scoop(exe: &Path) -> bool {
+pub(crate) fn from_scoop(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
@@ -260,6 +266,8 @@ pub fn install() {
         return;
     };
     let Some(item) = work(|w| w.item.clone()) else {
+        // 上次退出安装失败后刚重启时，当前进程尚未检查过 appcast；点「重试」时先重新检查。
+        check();
         return;
     };
     // 已经准备好的更新不重新下载：退出时运行的是那份核对过的文件。
@@ -309,8 +317,7 @@ pub fn after_exit() -> bool {
         return false;
     };
     let relaunch = RELAUNCH.load(Ordering::Relaxed);
-    platform::after_exit(&program, relaunch);
-    relaunch
+    platform::after_exit(&program, relaunch)
 }
 
 /// 调用应用注册的回调，通知更新状态的变化。
@@ -578,6 +585,12 @@ pub fn newer(version: &str, current: &str) -> bool {
 #[cfg(windows)]
 pub(crate) fn installed_per_user() -> bool {
     matches!(installer::current_kind(), Some(installer::Kind::Nsis))
+}
+
+/// 返回主程序旁的安装包类型名称（`nsis` / `msi`）；便携版返回 `None`。
+#[cfg(windows)]
+pub(crate) fn installer_kind(exe: &Path) -> Option<&'static str> {
+    installer::kind_at(exe).map(installer::Kind::name)
 }
 
 #[cfg(unix)]

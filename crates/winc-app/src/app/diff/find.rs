@@ -6,13 +6,23 @@ use super::*;
 use crate::app::scroll::set_scroll_line;
 
 impl App {
-    /// 是否可以在当前标签中替换：右侧没有对应工作区文件的差异（例如从 Git 日志打开的提交）和
-    /// 「未提交的更改」不能替换。
+    /// 是否可以在当前标签中替换：右侧没有对应工作区文件的差异（例如从 Git 日志打开的提交）、
+    /// 「未提交的更改」、只读的表格预览和插件页面不能替换。
     pub(crate) fn can_replace(&self) -> bool {
+        if self.table_find_subject() || self.searches_page() {
+            return false;
+        }
         let snapshot = (self.editor.active())
             .and_then(|doc| doc.diff.as_deref())
-            .is_some_and(|view| view.new.path.is_none());
-        !snapshot && !self.combined_active()
+            .is_some_and(|view| {
+                view.editable_path(
+                    view.editing
+                        .or_else(|| view.read_caret().map(|(side, _)| side))
+                        .unwrap_or(RIGHT),
+                )
+                .is_none()
+            });
+        !snapshot && !self.combined_active() && !self.preview_has_focus()
     }
 
     /// 当前标签是否为可编辑的差异：替换在右侧对应的工作区文件中进行（见
@@ -21,11 +31,9 @@ impl App {
         self.diff_active() && self.can_replace()
     }
 
-    /// 差异 `view` 的光标在可编辑的右侧时，返回右侧文件的文档。
+    /// 返回差异中正在编辑的源文档。
     pub(crate) fn diff_editing_doc(&self, view: &DiffView) -> Option<&Document> {
-        let path = view.new.path.as_deref().filter(|_| view.editing)?;
-        let mut documents = self.editor.documents.iter();
-        documents.find(|doc| doc.diff.is_none() && doc.path.as_deref() == Some(path))
+        self.file_compare_document(view.editing_path()?)
     }
 
     /// 在差异中推进一个时间片的查找，返回（差异标签的标识，查找的起点所在的选区），当前标签不是
@@ -44,7 +52,10 @@ impl App {
         let doc = &self.editor.documents[index];
         let view = doc.diff.as_deref()?;
         let read = view.read_selection.filter(|s| !view.side(s.side).missing);
-        let side = read.map_or(if view.new.missing { LEFT } else { RIGHT }, |s| s.side);
+        let side = read
+            .map(|s| s.side)
+            .or(view.editing)
+            .unwrap_or(if view.new.missing { LEFT } else { RIGHT });
         let selection = match (read, self.diff_editing_doc(view)) {
             (Some(read), _) => Selection::new(read.range.0, read.range.1),
             (None, Some(source)) => source.selection,
@@ -73,7 +84,7 @@ impl App {
             self.combined_reveal_match(start, end);
             return;
         }
-        let tab_width = self.editor.tab_width;
+        let tab_width = self.editor.active_tab_width();
         let Some(index) = self.editor.active else {
             return;
         };
@@ -84,9 +95,7 @@ impl App {
         };
         // 匹配所在行的外层块固定在顶部时，匹配需要位于这些固定行之下。
         let sticky = self.diff_sticky_depth(index, side, line);
-        let source = (side == RIGHT)
-            .then(|| self.diff_shown_source(index))
-            .flatten();
+        let source = self.diff_shown_source(index, side);
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
@@ -96,18 +105,28 @@ impl App {
         let text = &view.side(side).text;
         let (line, col) = text.pos_to_line_col(start);
         let last_line = text.line_of(end.saturating_sub(1).max(start));
-        let share = self.diff.split_share;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell, share);
+        let layout = DiffLayout::for_view(
+            self.metrics.cell,
+            self.diff.split_share,
+            self.config.line_numbers != Some(false),
+            view,
+            self.git.status.as_ref(),
+            self.git.commit.staging(),
+        );
+        let parts = diff_parts(self.layout.editor, view, layout);
         let pane = parts.panes[side].text;
-        let rule = view.cell_rule(tab_width);
-        let cells = |col: usize| winc_core::text::col_to_cell(text.line(line), col, rule);
-        let x = cells(col) as f32 * self.metrics.cell;
+        let at = |col| {
+            self.metrics
+                .text_x(0.0)
+                .x(view.row_x_units(side, line, col, tab_width))
+        };
+        let x = at(col);
         // 跨行的匹配只按第一行计算右端。
         let end_col = match text.pos_to_line_col(end) {
             (end_line, end_col) if end_line == line => end_col,
             _ => text.line(line).len_chars(),
         };
-        let x_end = (cells(end_col) as f32 * self.metrics.cell).max(x + self.metrics.cell);
+        let x_end = at(end_col).max(x + self.metrics.cell);
         let visible = f64::from(parts.body.h / self.fonts.line_height);
         let covered = if self.layout.search.x < pane.right() && self.layout.search.h > 0.0 {
             f64::from((self.layout.search.bottom() - parts.body.y) / self.fonts.line_height)
@@ -115,7 +134,7 @@ impl App {
             0.0
         };
 
-        view.editing = source.is_some();
+        view.editing = source.map(|_| side);
         view.read_selection = source.is_none().then_some(ReadSelection {
             side,
             range: (start, end),
@@ -123,7 +142,7 @@ impl App {
         view.reveal_line(side, line);
         view.reveal_line(side, last_line);
         let row = view.row_of_col(side, line, col) as f64;
-        let (row, top) = if view.is_unified() {
+        let (row, top) = if view.shares_scroll() {
             (view.pos_of(side, row), doc.scroll_line)
         } else {
             (row, view.side_scroll(side, doc.scroll_line, visible))
@@ -131,7 +150,7 @@ impl App {
         let wrapping = view.is_wrapping();
         if row < top + covered.max(sticky) || row + 1.0 > top + visible {
             let top = (row - visible / 2.0).max(0.0);
-            let row = if view.is_unified() {
+            let row = if view.shares_scroll() {
                 top
             } else {
                 view.pos_of_top(side, top, visible)
@@ -157,13 +176,47 @@ impl App {
         self.request_redraw();
     }
 
+    /// 在光标所在的一侧执行替换。没有光标时从右侧视口的第一行开始。
+    /// 该侧没有可编辑的源文档或文档尚未读好时返回 `None`。
+    pub(in crate::app) fn in_diff_replace<R>(
+        &mut self,
+        f: impl FnOnce(&mut App) -> R,
+    ) -> Option<R> {
+        let index = self.editor.active?;
+        let view = self.editor.documents[index].diff.as_deref()?;
+        let side = view
+            .editing
+            .or_else(|| view.read_caret().map(|(side, _)| side))
+            .unwrap_or(RIGHT);
+        view.editable_path(side)?;
+        if view.editing.is_none() {
+            if view.read_selection.is_none() {
+                let line = self.diff_top_line(index, side);
+                if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
+                    let pos = view.side(side).text.line_to_char(line);
+                    view.read_selection = Some(ReadSelection {
+                        side,
+                        range: (pos, pos),
+                    });
+                }
+            }
+            self.edit_at_read_caret();
+        }
+        self.in_diff_source(f)
+    }
+
     /// 返回差异 `index` 右侧文件已打开的文档下标，且差异右侧显示的正是该文档当前的内容。
-    fn diff_shown_source(&self, index: usize) -> Option<usize> {
+    fn diff_shown_source(&self, index: usize, side: usize) -> Option<usize> {
         let view = self.editor.documents.get(index)?.diff.as_deref()?;
-        let path = view.new.path.as_deref()?;
-        let mut documents = self.editor.documents.iter();
-        let source = documents.position(|d| d.diff.is_none() && d.path.as_deref() == Some(path))?;
-        let doc = &self.editor.documents[source];
-        (!doc.is_pending() && view.source == Some(doc.revision)).then_some(source)
+        let doc = self.file_compare_document(view.editable_path(side)?)?;
+        let shown = match &view.file_pair {
+            Some(pair) => pair.versions[side] == Some((doc.id, doc.revision)),
+            None => view.source == Some(doc.revision),
+        };
+        if shown {
+            self.editor.index_of(doc.id)
+        } else {
+            None
+        }
     }
 }

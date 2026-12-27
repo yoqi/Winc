@@ -43,6 +43,35 @@ fn views_kept_by_other_panes_move_with_edits() {
 }
 
 #[test]
+fn typing_after_reload_does_not_replace_the_other_panes_old_selection() {
+    use winc_backend::fs;
+    let dir = crate::test_util::scratch("split-reload");
+    let path = dir.join("split.txt");
+    fs::write(&path, "a\nold\n").unwrap();
+    let mut editor = Editor::default();
+    editor.open(&path);
+    let first = editor.panes.focused;
+    let doc = editor.active_mut().unwrap();
+    doc.selection = Selection::new(2, 5);
+    doc.ensure_wrap(Some(8), 4);
+    editor.split(Axis::Row).unwrap();
+
+    fs::write(&path, "much longer first line\nnew\n").unwrap();
+    let doc = editor.active_mut().unwrap();
+    assert_eq!(doc.sync_with_disk().unwrap(), crate::DiskChange::Reloaded);
+    editor.focus_pane(first);
+    let doc = editor.active_mut().unwrap();
+    doc.ensure_wrap(Some(8), 4);
+    assert!(doc.folds().rows_of(0) > 1);
+    doc.execute(Command::Insert("!".into()), 10, 4);
+    assert_eq!(
+        doc.text_range(0, usize::MAX).unwrap(),
+        "much longer first line\nnew!\n"
+    );
+    fs::remove_all(dir).unwrap();
+}
+
+#[test]
 fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
     let mut editor = editor();
     editor.active = Some(0);
@@ -70,6 +99,45 @@ fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
         editor.pane_tabs(second).0,
         [crate::DocumentId(1), crate::DocumentId(4)]
     );
+}
+
+#[test]
+fn shared_pins_stay_first_without_changing_the_active_document() {
+    let mut editor = editor();
+    let first = editor.panes.focused;
+    let second = editor.split(Axis::Row).unwrap();
+    editor.pin_tab(0, true);
+    editor.new_untitled();
+    editor.focus_pane(first);
+    assert_eq!(ids(&editor), [3, 1, 2]);
+    editor.pin_tab(2, true);
+    editor.focus_pane(second);
+    editor.unsplit();
+    assert_eq!(ids(&editor), [3, 2, 4, 1]);
+    assert_eq!(editor.active().unwrap().id.0, 4);
+    editor.pin_tabs(&[0, 3], true);
+    assert_eq!(ids(&editor), [3, 2, 1, 4]);
+    editor.pin_tabs(&[0, 2], false);
+    assert_eq!(ids(&editor), [2, 3, 1, 4]);
+    assert_eq!(editor.active().unwrap().id.0, 4);
+}
+
+#[test]
+fn pinned_plugin_pages_keep_their_indices_across_panes() {
+    let mut editor = editor();
+    let page = editor.open_page("Preview");
+    let id = editor.documents[page].id;
+    editor.pin_tab(page, true);
+    assert_eq!(editor.page_index(id), Some(0));
+
+    editor.active = Some(1);
+    editor.split(Axis::Row).unwrap();
+    let other = editor.open_page("Details");
+    let details = editor.documents[other].id;
+    editor.unsplit();
+    assert_eq!(editor.page_index(id), Some(0));
+    assert_eq!(editor.page_index(details), Some(2));
+    assert_eq!(editor.active().unwrap().id, details);
 }
 
 #[test]
@@ -151,4 +219,43 @@ fn a_tab_from_another_pane_splits_off_before_the_focused_one_with_its_view() {
     // 把左边窗格里的第二个文档也收进来，光标和滚动位置从左边来。
     assert_eq!(editor.adopt_tab(crate::DocumentId(2), first), Some(1));
     assert_eq!(ids(&editor), [1, 2]);
+}
+
+/// 回归 #1727：十六进制文档的文本只有几行，窗格切换时滚动位置不能按文本行数限制。
+#[test]
+fn hex_scroll_survives_switching_between_split_panes() {
+    let dir = crate::test_util::scratch("hex-split-scroll");
+    let path = dir.join("data.bin");
+    std::fs::write(&path, vec![0u8; 16 * 100]).unwrap();
+    let mut editor = editor();
+    editor.active = Some(0);
+    let first = editor.panes.focused;
+    editor.documents[0].hex = Some(Box::new(crate::hex::HexView::open(&path)));
+    editor.documents[0].scroll_line = 50.0;
+    let second = editor.split(Axis::Row).unwrap();
+
+    editor.focus_pane(first);
+    assert_eq!(editor.active().unwrap().scroll_line, 50.0);
+    editor.focus_pane(second);
+    assert_eq!(editor.active().unwrap().scroll_line, 50.0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 自动换行开启后，显示行数可能远超文件行数；拆分多个窗格并在窗格间切换时，
+/// 滚动位置应按恢复后的显示行数限制，而不能被截断到文件行数。
+#[test]
+fn wrapped_scroll_survives_switching_between_split_panes() {
+    use winc_core::Lines;
+    let mut editor = Editor::default();
+    let long = "a".repeat(200);
+    editor.open_untitled_with("wrap.sql", &format!("{long}\n{long}\n{long}\n"));
+    let first = editor.panes.focused;
+    let doc = editor.active_mut().unwrap();
+    assert!(doc.ensure_wrap(Some(20), 4));
+    assert!(doc.row_count() > doc.text().line_count() + 20);
+    doc.scroll_line = 20.0;
+
+    editor.split(Axis::Row).unwrap();
+    editor.focus_pane(first);
+    assert_eq!(editor.active().unwrap().scroll_line, 20.0);
 }

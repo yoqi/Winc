@@ -9,15 +9,18 @@ use std::sync::Arc;
 use winc_config::plugin::EditorDefaults;
 
 use super::Document;
+use crate::editing::scopes::{ImportRule, builtin_imports};
 
 /// 窗口内各语言的编辑器默认值，键为语言标识。
 pub type LanguageDefaults = Arc<BTreeMap<String, EditorDefaults>>;
 
-/// 文档持有的默认值表，以及按当前语言查得的一项。
+/// 文档持有的默认值表、按当前语言查得的一项，以及用户在设置中指定的缩进默认值。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Defaults {
     table: Option<LanguageDefaults>,
     current: EditorDefaults,
+    pub(crate) user_insert_spaces: Option<bool>,
+    pub(crate) user_indent_width: Option<usize>,
 }
 
 impl Document {
@@ -29,6 +32,24 @@ impl Document {
     /// 返回文档持有的默认值表。
     pub(crate) fn language_defaults(&self) -> Option<&LanguageDefaults> {
         self.defaults.table.as_ref()
+    }
+
+    /// 返回用户在设置中指定的缩进默认值（是否用空格、空格数量）。
+    pub(crate) fn indent_defaults(&self) -> (Option<bool>, Option<usize>) {
+        (
+            self.defaults.user_insert_spaces,
+            self.defaults.user_indent_width,
+        )
+    }
+
+    /// 设置用户在配置中指定的缩进默认值（`editor.insertSpaces` 与 `editor.tabWidth`）。
+    pub(crate) fn set_indent_defaults(
+        &mut self,
+        insert_spaces: Option<bool>,
+        width: Option<usize>,
+    ) {
+        self.defaults.user_insert_spaces = insert_spaces;
+        self.defaults.user_indent_width = width;
     }
 
     /// 换用默认值表 `table` 并按当前语言重新查找，返回查得的默认值是否改变。
@@ -52,6 +73,11 @@ impl Document {
             .cloned()
             .unwrap_or_default();
         let changed = found != self.defaults.current;
+        let imports = (found.fold_imports.as_deref()).or_else(|| builtin_imports(id));
+        if imports != self.import_rule.as_ref().map(ImportRule::pattern) {
+            self.import_rule = imports.and_then(ImportRule::new);
+            self.fold_cache = None;
+        }
         self.defaults.current = found;
         changed
     }

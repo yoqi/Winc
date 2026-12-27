@@ -47,7 +47,7 @@ pub(crate) struct Range {
 }
 
 /// 把首末行扩展到所在的已折叠区域的边界。
-fn with_folds<H: Host>(host: &H, first: usize, last: usize) -> (usize, usize) {
+pub(crate) fn with_folds<H: Host>(host: &H, first: usize, last: usize) -> (usize, usize) {
     if !host.has_folds() {
         return (first, last);
     }
@@ -340,7 +340,9 @@ pub(crate) fn join(
                 gap += 1;
             }
         }
-        cursor = joined.chars().count();
+        if next == last {
+            cursor = joined.chars().count();
+        }
         joined.push_str(&" ".repeat(gap));
         joined.push_str(piece);
         (end1, end2) = if spaces && !piece.is_empty() {

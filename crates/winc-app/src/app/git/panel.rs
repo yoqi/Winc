@@ -5,6 +5,8 @@
 //! 的标签。两种模式之间整体移动，同一时刻只绘制一个日志，日志视图的状态（`LogState`）因此共用一份。
 //! 日志的各个功能经 [`App::log_view`]、[`App::log_area`] 等取得所在的文档和区域，不区分模式。
 
+use std::path::PathBuf;
+
 use cpui_render::Rect;
 use winc_config::LogPlacement;
 use winc_editor::git::log::LogView;
@@ -12,7 +14,7 @@ use winc_editor::{Document, DocumentId, Editor};
 
 use crate::app::scroll::set_scroll_line;
 use crate::app::{App, Clock, Focus};
-use crate::theme::{ISLAND_GAP, ISLAND_MARGIN};
+use winc_theme::{ISLAND_GAP, ISLAND_MARGIN};
 
 /// 面板标题行的高度（逻辑像素）：与终端面板的标题行相同，容纳 24 像素高的按钮。
 pub(crate) const PANEL_HEADER: f32 = 32.0;
@@ -279,6 +281,9 @@ impl App {
         let clock = self.clock(crate::app::animation::SIDEBAR_ANIMATION);
         self.git.panel.motion = clock.map(|clock| (from, clock));
         self.fold_history_for_panel(open);
+        if open {
+            self.flush_dirty_log();
+        }
     }
 
     /// 隐藏面板；日志仍然保留，再次显示时原样出现。焦点在面板上时回到编辑区。
@@ -324,6 +329,7 @@ impl App {
             self.git.log.text_sel = None;
             self.git.log.refs_popover = None;
             self.sync_log_filter();
+            self.flush_dirty_log();
         }
         self.request_redraw();
     }
@@ -331,12 +337,17 @@ impl App {
     /// 面板中显示的是文件历史时，当前仓库跟随它所在的仓库，与编辑区中切换到文件历史的标签相同
     /// （见 [`App::git_follow_dir`]）。
     pub(in crate::app) fn follow_panel_history(&mut self) {
+        if let Some(root) = self.panel_history_root() {
+            self.git_follow_dir(&root);
+        }
+    }
+
+    /// 面板中显示的文件历史所在的仓库，显示的不是文件历史时为 `None`。
+    pub(super) fn panel_history_root(&self) -> Option<PathBuf> {
         let view = self
             .log_view()
             .filter(|v| self.git.panel.docked && v.query.path.is_some());
-        if let Some(root) = view.and_then(|v| v.root.clone()) {
-            self.git_follow_dir(&root);
-        }
+        view?.root.clone()
     }
 
     /// 关闭面板中的全部日志并隐藏面板（关闭目录时）。
@@ -345,6 +356,7 @@ impl App {
         for doc in std::mem::take(&mut self.git.panel.docs) {
             self.git.log.forget(doc.id);
         }
+        self.git.log.clear_repo_cache();
         self.git.panel.at = 0;
         self.git.panel.open = false;
         self.git.panel.motion = None;
@@ -361,6 +373,7 @@ impl App {
             self.git.log.refs_popover = None;
             self.sync_log_filter();
             self.follow_panel_history();
+            self.flush_dirty_log();
         }
         self.set_focus(Focus::GitPanel);
         self.request_redraw();
@@ -420,6 +433,7 @@ impl App {
         }
         if let Some(index) = shown.and_then(|id| self.editor.index_of(id)) {
             self.editor.active = Some(index);
+            self.flush_dirty_log();
         }
         if self.focus == Focus::GitPanel {
             self.set_focus(Focus::Editor);
@@ -432,7 +446,7 @@ impl App {
     pub(in crate::app) fn log_max_scroll(&self) -> f64 {
         let rows = self.log_doc().map_or(0, Document::row_count);
         let list = self.log_parts().list.h;
-        crate::layout::editor_max_scroll(rows, list, self.fonts.line_height)
+        winc_layout::editor_max_scroll(rows, list, self.fonts.line_height)
     }
 
     /// 把日志列表的滚动位置限制在范围内；编辑区模式下同编辑区的文档（`App::clamp_scroll`）。
@@ -526,7 +540,7 @@ impl App {
         let list = self.log_parts().list;
         let rows = self.log_doc().map_or(0, Document::row_count);
         let scroll = self.log_doc().map_or(0.0, |d| d.scroll_line);
-        let content = crate::layout::editor_content_height(rows, list.h, lh) + self.log_list_top();
+        let content = winc_layout::editor_content_height(rows, list.h, lh) + self.log_list_top();
         ((scroll * f64::from(lh)) as f32, content)
     }
 

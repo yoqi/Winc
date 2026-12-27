@@ -125,7 +125,8 @@ impl App {
         // `scroll_line` 带小数时，顶部第一行的上半部分已滚到固定区域之下。
         let partial = scroll.fract() > 0.0;
 
-        let fresh = self.caches.sticky_cache.as_ref().is_some_and(|c| {
+        let pane = self.editor.panes.focused;
+        let fresh = self.caches.sticky_cache.get(&pane).is_some_and(|c| {
             c.settled
                 && (c.id, c.revision, &c.rows, c.partial, c.max, c.tab_width)
                     == (doc.id, doc.revision, &rows, partial, max, tab_width)
@@ -141,18 +142,21 @@ impl App {
                     doc.sticky_scopes(&rows, partial, max, tab_width)
                 }
             };
-            self.caches.sticky_cache = Some(StickyCache {
-                id,
-                revision,
-                rows,
-                partial,
-                max,
-                tab_width,
-                settled,
-                scopes,
-            });
+            self.caches.sticky_cache.insert(
+                pane,
+                StickyCache {
+                    id,
+                    revision,
+                    rows,
+                    partial,
+                    max,
+                    tab_width,
+                    settled,
+                    scopes,
+                },
+            );
         }
-        let Some(cache) = &self.caches.sticky_cache else {
+        let Some(cache) = self.caches.sticky_cache.get(&pane) else {
             return Vec::new();
         };
 
@@ -215,14 +219,22 @@ impl App {
     pub(in crate::app) fn click_sticky(&mut self, row: StickyRow, x: f32) {
         let tab_width = self.editor.active_tab_width();
         let origin = self.layout.text.x + self.text_pad();
-        let cell = self.metrics.cell;
         let max = self.max_scroll_line();
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
+        // 固定行取自上一次绘制，此后切换或缩短的文档中可能已没有这一行。
+        if doc.is_pending() || row.line >= doc.text().line_count() {
+            return;
+        }
         let content = doc.text().line_content(row.line);
-        let cells = ((x - origin + doc.scroll_x) / cell).round().max(0.0) as usize;
-        let col = text::cell_to_col(content.slice(), cells, doc.cell_rule(tab_width));
+        use text::CellLayout;
+        let units = self.metrics.text_x(origin - doc.scroll_x).units(x);
+        let col = text::Units {
+            rule: doc.cell_rule(tab_width),
+            gaps: text::Gaps::NONE,
+        }
+        .cell_to_col(content.slice(), units);
         let pos = doc.text().line_col_to_pos(row.line, col);
         doc.selection = Selection::point(winc_core::movement::snap_to_grapheme(doc.text(), pos));
         doc.goal_cell = None;

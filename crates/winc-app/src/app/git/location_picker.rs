@@ -4,10 +4,10 @@
 //! 工作树选择器只列当前仓库的工作树，新建工作树的入口在底栏。各行显示分支、
 //! 与上游的差异和未提交的更改数。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use winc_editor::git::{Branch, Head, LastCommit, Stash, Status, Worktree};
 use winc_i18n::t;
@@ -16,8 +16,9 @@ use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuLabel, MenuTar
 use crate::app::input::palette::{needle, rate};
 use crate::app::{App, Focus, GitAnchor, UserEvent};
 
+use super::branch::picker::SCATTERED;
 use super::worktree::worktree_name;
-use super::{Cancel, SUMMARY_REPOSITORIES};
+use super::{Cancel, SUMMARY_BATCH};
 
 /// 一个可以工作的位置：只有一个工作树的仓库，或者仓库里的一个工作树。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,14 +76,15 @@ impl PlaceState {
 
 /// 离开一个仓库时记下的内容，见 `GitState::kept`。
 pub(super) struct KeptRefs {
-    pub(super) branches: Vec<Branch>,
+    pub(super) branches: Arc<Vec<Branch>>,
+    pub(super) tags: Vec<String>,
     pub(super) stashes: Vec<Stash>,
     pub(super) worktrees: Vec<Worktree>,
     pub(super) last: Option<LastCommit>,
 }
 
 impl App {
-    /// 切换到一个仓库后恢复离开时记下的分支、储藏、工作树和上一次提交；
+    /// 切换到一个仓库后恢复离开时记下的分支、标签、储藏、工作树和上一次提交；
     /// 未记录过的仓库使用后台读到的工作树。
     pub(super) fn restore_kept_refs(&mut self) {
         let Some(root) = self.git.root.clone() else {
@@ -92,6 +94,7 @@ impl App {
         self.git.generation += 1;
         if let Some(kept) = self.git.kept.remove(&root) {
             self.git.branches = kept.branches;
+            self.git.tags = kept.tags;
             self.git.refs_version += 1;
             self.git.stashes = kept.stashes;
             self.git.worktrees = kept.worktrees;
@@ -111,7 +114,7 @@ impl App {
 
     /// 面板是否正在列出位置。
     pub(crate) fn picker_lists_locations(&self) -> bool {
-        self.overlays.picker.location_rows.is_some()
+        self.overlays.picker.location_rows().is_some()
     }
 
     /// 目录下有不止一个可以工作的位置时才需要位置行：一个仓库、一个工作树时没有可选的。
@@ -140,25 +143,23 @@ impl App {
     /// 展开选择器并选中当前位置，同时在后台重新查找一次仓库；`all` 见
     /// [`GitState::location_all`](crate::app::git::GitState::location_all)。
     pub(in crate::app) fn open_places(&mut self, all: bool) {
+        self.open_places_from(all, GitAnchor::Location);
+    }
+
+    /// 同 [`App::open_places`]，从 `anchor` 展开：提交视图的位置行，或者状态栏的工作树名。
+    pub(in crate::app) fn open_places_from(&mut self, all: bool, anchor: GitAnchor) {
         self.git.location_all = all;
         self.git_discover();
         self.git_scan_repositories();
         self.finish_name_input();
-        self.overlays.picker.places = None;
-        self.overlays.picker.branch_rows = None;
-        self.overlays.picker.folders = false;
-        self.overlays.picker.recent_files = false;
-        self.overlays.picker.languages = false;
-        self.overlays.picker.snippets = false;
-        self.overlays.picker.python = None;
-        self.overlays.picker.notices = false;
-        self.overlays.picker.vim_list = None;
-        self.overlays.picker.remote = None;
-        self.overlays.picker.anchor = GitAnchor::Location;
+        self.overlays.picker.log_choices = None;
+        self.overlays.picker.tab_windows = None;
+        self.overlays.picker.anchor = anchor;
         self.overlays.picker.open = true;
         self.overlays.picker.doc = self.editor.active().map(|d| d.id);
         self.overlays.picker.input.set_text("");
-        self.overlays.picker.location_rows = Some(Vec::new());
+        self.overlays.picker.mode =
+            crate::app::workspace::picker::PickerMode::Locations(Vec::new());
         self.set_focus(Focus::Picker);
         self.picker_refresh();
         self.relayout();
@@ -166,7 +167,25 @@ impl App {
         self.request_redraw();
     }
 
+    /// 是否正从状态栏的工作树名展开着工作树选择器：状态栏项据此保持按下的样式。
+    pub(crate) fn worktree_picker_from_status(&self) -> bool {
+        self.picker_lists_worktrees() && self.overlays.picker.anchor == GitAnchor::StatusWorktree
+    }
+
+    /// 状态栏的工作树名是否展开可搜索的工作树选择器：只有一个仓库（菜单直接列工作树）时是；多个
+    /// 仓库时仍弹出按仓库分组的菜单。
+    pub(in crate::app) fn status_opens_worktree_picker(&self) -> bool {
+        self.location_groups().len() == 1 && self.git_has_worktrees()
+    }
+
+    /// 从状态栏的工作树名往上展开工作树选择器，可输入名字或分支筛选。
+    pub(in crate::app) fn open_status_worktree_picker(&mut self) {
+        self.open_places_from(false, GitAnchor::StatusWorktree);
+    }
+
     /// 打开提交视图并展开选择器：`all` 为真时列出各仓库，否则列出当前仓库的工作树。
+    ///
+    /// 只切换工作树、提交视图没开、状态栏上有工作树名时，和「切换分支」一样从状态栏展开。
     pub(in crate::app) fn switch_location(&mut self, all: bool) {
         let any = if all {
             self.git.repositories.len() >= 2
@@ -177,9 +196,13 @@ impl App {
             self.flash(t!("git-location-only-one"));
             return;
         }
+        let on_status =
+            (self.hits.status.iter()).any(|(_, i)| *i == crate::app::StatusItem::Worktree);
+        if !all && !self.commit_shown() && on_status && self.status_opens_worktree_picker() {
+            return self.open_status_worktree_picker();
+        }
         self.show_commit();
-        self.paint_now();
-        self.open_places(all);
+        self.paint_then(move |app| app.open_places(all));
     }
 
     /// 按查询重新排列各行，选中当前位置（它不在结果里时是第一个位置）。
@@ -188,7 +211,7 @@ impl App {
         let current = rows.iter().position(|place| place.current);
         self.overlays.picker.selected = current.unwrap_or(0);
         self.overlays.picker.hits = (0..rows.len()).collect();
-        self.overlays.picker.location_rows = Some(rows);
+        self.overlays.picker.mode = crate::app::workspace::picker::PickerMode::Locations(rows);
     }
 
     /// 后台找到了新的仓库、工作树：重新排列。
@@ -200,7 +223,7 @@ impl App {
     }
 
     /// 仓库 `repo` 的工作树；不知道时（还没读到）是空的。
-    fn worktrees_of(&self, repo: &Path) -> Vec<Worktree> {
+    pub(super) fn worktrees_of(&self, repo: &Path) -> Vec<Worktree> {
         let current = self.git.worktrees.iter().any(|w| w.path == repo);
         if current || self.git.root.as_deref() == Some(repo) {
             return self.git.worktrees.clone();
@@ -334,12 +357,18 @@ impl App {
         let own = groups
             .into_iter()
             .find(|(_, _, places)| places.iter().any(|p| p.current));
-        let Some((label, _, places)) = own else {
+        let Some((_, _, places)) = own else {
             return Vec::new();
         };
+        // 按工作树名和分支筛选，有连续命中时不计字符分散命中的工作树。
+        let score = |place: &Place| {
+            let text = format!("{} {}", place.label, self.place_head(place));
+            rate(&query, &text)
+        };
+        let contiguous =
+            searching && (places.iter()).any(|p| score(p).is_some_and(|s| s < SCATTERED));
         let hit = |place: &Place| {
-            let text = format!("{label} {} {}", place.label, self.place_head(place));
-            !searching || rate(&query, &text).is_some()
+            !searching || score(place).is_some_and(|s| !contiguous || s < SCATTERED)
         };
         let shown = places.into_iter().filter(|place| hit(place));
         shown.map(|place| Place { depth: 0, ..place }).collect()
@@ -377,17 +406,47 @@ impl App {
     ///
     /// 只有一个位置时不读取。
     ///
-    /// 最多读 [`SUMMARY_REPOSITORIES`] 个位置。
+    /// 每读完 [`SUMMARY_BATCH`] 个位置写入一次结果。
     pub(in crate::app) fn git_read_summaries(&mut self) {
+        self.git.summaries_stale = false;
         if let Some(cancel) = self.git.summaries_running.take() {
             cancel.cancel();
         }
-        if !self.git_has_locations() {
+        self.start_summaries(self.git.repositories.clone().into());
+    }
+
+    /// 只重新读取仓库 `changed`，不取消正在运行的读取：读取正在运行时排在它尚未读到的仓库之后。
+    pub(super) fn git_reread_summaries(&mut self, changed: Vec<PathBuf>) {
+        if changed.is_empty() {
+            return;
+        }
+        if self.git.summaries_running.is_some() {
+            let mut queue =
+                (self.git.summaries_queue.lock()).unwrap_or_else(PoisonError::into_inner);
+            if let Some(queue) = queue.as_mut() {
+                for repo in changed {
+                    if !queue.contains(&repo) {
+                        queue.push_back(repo);
+                    }
+                }
+                return;
+            }
+        }
+        self.start_summaries(changed.into());
+    }
+
+    /// 在后台依次读取 `repositories` 中的仓库，直到队列为空。
+    ///
+    /// 正在写入其他仓库的暂存区时不读取：可能读到写入之前的状态，覆盖界面上先行更新的结果。写完后
+    /// 重读全部仓库（见 [`App::other_staging_finished`]）。
+    fn start_summaries(&mut self, repositories: VecDeque<PathBuf>) {
+        if !self.git_has_locations() || self.git.commit.other_stage_running {
             return;
         }
         let cancel = Cancel::default();
         self.git.summaries_running = Some(cancel.clone());
-        let repositories = self.git.repositories.clone();
+        let queue = Arc::new(Mutex::new(Some(repositories)));
+        self.git.summaries_queue = Arc::clone(&queue);
         let summaries = Arc::clone(&self.git.summaries);
         let version = Arc::clone(&self.git.summaries_version);
         let worktrees = Arc::clone(&self.git.summary_worktrees);
@@ -396,26 +455,57 @@ impl App {
         let current = self.git.root.clone();
         // 其他仓库的增删行数只在提交视图列出这些仓库时用到；位置选择器也读这些状态，但不显示。
         let count_lines = self.git_line_counts_shown() && self.commit_shows_others();
+        let proxy = self.link.proxy.clone();
         self.spawn_git(UserEvent::GitStatus, move |tool| {
             let Ok(git) = tool else {
+                *queue.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 return;
             };
-            // 各仓库的状态读完后一次写入，列表只重排一次；中途取消时写入已读到的部分。
+            // 各仓库的状态成批写入，减少列表重排的次数。中途取消时丢弃，避免写回已移除仓库的缓存。
             let mut read: Vec<(PathBuf, Status)> = Vec::new();
             let flush = |read: Vec<(PathBuf, Status)>| {
+                if read.is_empty() {
+                    return;
+                }
+                // 界面改写状态时持有锁并取消读取：取得锁之后再检查。
                 let mut summaries = summaries.lock().unwrap_or_else(PoisonError::into_inner);
+                if cancel.is_cancelled() {
+                    return;
+                }
                 summaries.extend(read);
                 version.fetch_add(1, std::sync::atomic::Ordering::Release);
             };
-            let mut left = SUMMARY_REPOSITORIES;
-            'repositories: for root in repositories {
+            // 各工作树的列表相同：已读过的工作树不重复读取，队列中加入仓库后重新读取。
+            let (mut seen, mut left) = (HashSet::new(), 0);
+            loop {
+                let root = {
+                    let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    let waiting = queue.as_ref().map_or(0, VecDeque::len);
+                    if waiting > left {
+                        seen.clear();
+                    }
+                    left = waiting.saturating_sub(1);
+                    let Some(root) = queue.as_mut().and_then(VecDeque::pop_front) else {
+                        // 写入后才标记结束，此后开始的读取不会被这里较早的结果覆盖。
+                        flush(read);
+                        *queue = None;
+                        return;
+                    };
+                    root
+                };
                 let trees = git.worktrees(&root, &cancel).unwrap_or_default();
-                let paths: Vec<PathBuf> = if trees.is_empty() {
+                let mut paths: Vec<PathBuf> = if trees.is_empty() {
                     vec![root.clone()]
                 } else {
                     let usable = trees.iter().filter(|w| w.head.is_some() && !w.prunable);
                     usable.map(|w| w.path.clone()).collect()
                 };
+                {
+                    // 仍在队列中的工作树轮到它自己时读取。
+                    let queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    let queued = |p: &PathBuf| queue.as_ref().is_some_and(|q| q.contains(p));
+                    paths.retain(|p| *p == root || !(seen.contains(p) || queued(p)));
+                }
                 // 当前仓库的其他工作树各有多少提交不在当前分支上；提交号未变时沿用上次的结果。
                 let here = current
                     .as_deref()
@@ -439,28 +529,37 @@ impl App {
                             fresh.insert(tree.path.clone(), (basis, count));
                         }
                     }
-                    *divergence.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
-                    version.fetch_add(1, std::sync::atomic::Ordering::Release);
-                }
-                worktrees
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(root, trees);
-                for path in paths {
-                    if cancel.is_cancelled() || left == 0 {
-                        break 'repositories;
+                    if !cancel.is_cancelled() {
+                        *divergence.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
+                        version.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
-                    left -= 1;
+                }
+                if !cancel.is_cancelled() {
+                    worktrees
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(root, trees);
+                }
+                for path in paths {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     if let Ok(mut status) = git.status(&path, &cancel) {
                         // 当前仓库的行数另行统计（见 `line_counts` 模块），这里只统计其他位置。
                         if count_lines && current.as_ref() != Some(&path) {
                             status.line_counts = git.line_counts(&path, &status, &cache, &cancel);
                         }
+                        seen.insert(path.clone());
                         read.push((path, status));
+                    }
+                    if read.len() >= SUMMARY_BATCH {
+                        flush(std::mem::take(&mut read));
+                        if let Some(proxy) = &proxy {
+                            let _ = proxy.send_event(UserEvent::GitStatus);
+                        }
                     }
                 }
             }
-            flush(read);
         });
     }
 
@@ -562,7 +661,7 @@ impl App {
 
     /// 确认选中的行：切换到这个位置。
     pub(in crate::app) fn location_picker_accept(&mut self) {
-        let rows = self.overlays.picker.location_rows.as_ref();
+        let rows = self.overlays.picker.location_rows();
         let place = rows
             .and_then(|rows| rows.get(self.overlays.picker.selected))
             .cloned();
@@ -604,7 +703,7 @@ impl App {
         if !self.picker_lists_locations() || !self.overlays.picker.input.text().is_empty() {
             return false;
         }
-        let rows = self.overlays.picker.location_rows.as_deref();
+        let rows = self.overlays.picker.location_rows().map(Vec::as_slice);
         let place = rows
             .and_then(|rows| rows.get(self.overlays.picker.selected))
             .cloned();
@@ -668,5 +767,37 @@ impl App {
         let rect = parts.row(row, self.overlays.picker.scroll);
         let target = MenuTarget::Location(place.path.clone(), place.worktree);
         self.open_context_menu(target, (rect.right() - 14.0, rect.bottom()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reread_summaries_queues_changed_other_repositories_without_cancelling() {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        let a = PathBuf::from("/ws/a");
+        let b = PathBuf::from("/ws/b");
+        let c = PathBuf::from("/ws/c");
+        app.git.root = Some(a.clone());
+        app.git.repositories = vec![a.clone(), b.clone(), c.clone()];
+
+        let others = app
+            .git
+            .other_repositories_of(&[a.join("src/main.rs"), b.join("src/lib.rs")], &a);
+        assert_eq!(others, vec![b.clone()]);
+
+        let running = Cancel::default();
+        app.git.summaries_running = Some(running.clone());
+        app.git.summaries_queue = Arc::new(Mutex::new(Some(VecDeque::from([c.clone()]))));
+
+        app.git_reread_summaries(vec![b.clone(), c.clone(), b.clone()]);
+        assert!(!running.is_cancelled());
+        let queued = app.git.summaries_queue.lock().unwrap().clone().unwrap();
+        assert_eq!(queued, VecDeque::from([c, b]));
     }
 }

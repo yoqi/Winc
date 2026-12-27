@@ -1,11 +1,9 @@
 //! 插件设置页「需要的程序」一组：打开插件页和插件的设置改变时，在后台查找插件和各命令需要的
 //! 程序，先列出「正在查找」，结果送回后更新，不阻塞绘制。
 
-use winc_config::plugin;
-
-use super::super::contributions::plugin_bins;
+use super::super::contributions::{plugin_bins, setting_values};
 use super::*;
-use crate::layout::{RequiredListed, RequiredParts, RequiredRow, RequiredStatus, SettingRow};
+use winc_layout::{RequiredListed, RequiredParts, RequiredRow, RequiredStatus, SettingRow};
 
 /// 插件页查找需要的程序的状态。
 #[derive(Default)]
@@ -23,20 +21,16 @@ impl App {
     /// 程序在项目所在的主机上查找（没有项目时在本机），先查插件各工具 `localBin` 列出的目录，
     /// 再查 `PATH`。
     pub(in crate::app) fn look_up_plugin_requires(&mut self, force: bool) {
-        let page = self.settings.listed.plugin_page;
+        let page = self.active_plugin_detail_index();
         let listed = page.and_then(|index| Some((index, self.plugin_page_needs(index)?)));
         let Some((index, (needs, bins))) = listed else {
             self.settings.listed.plugin_required = None;
-            self.plugin_command_runs.requires.page.asked = None;
+            self.plugin_runtime.command_runs.requires.page.asked = None;
             return;
         };
-        let dir = self
-            .editor
-            .root()
-            .map(Path::to_path_buf)
-            .or_else(std::env::home_dir);
+        let dir = self.requires_dir();
         let asked = Some((index, dir.clone(), Arc::clone(&needs)));
-        let runs = &mut self.plugin_command_runs.requires;
+        let runs = &mut self.plugin_runtime.command_runs.requires;
         if !force && runs.page.asked == asked {
             return;
         }
@@ -64,6 +58,10 @@ impl App {
                 }),
                 message: need.message.clone(),
                 url: need.url.clone(),
+                install: need
+                    .install
+                    .clone()
+                    .filter(|id| self.install_exists(Some(id))),
                 status,
             })
             .collect();
@@ -101,30 +99,24 @@ impl App {
 
     /// 返回插件 `index` 和它的各命令需要的程序（同一程序只列一次，设置引用按当前值代入），以及
     /// 先于 `PATH` 查找的目录。
-    fn plugin_page_needs(&self, index: usize) -> Option<(Needs, Bins)> {
+    pub(super) fn plugin_page_needs(&self, index: usize) -> Option<(Needs, Bins)> {
         let installed = self.plugin_at(index)?;
         let manifest = installed.manifest.as_ref().ok()?;
         let mut list = manifest.requires.clone();
         for requirement in manifest
             .commands
             .iter()
+            .chain(manifest.picker_commands())
             .flat_map(|command| &command.requires)
         {
             if !list.iter().any(|item| item.program == requirement.program) {
                 list.push(requirement.clone());
             }
         }
-        let saved = (installed.owns_values())
-            .then(|| self.config.plugins_settings.get(&manifest.id))
-            .flatten();
-        let values: BTreeMap<_, _> = (manifest.settings.iter())
-            .map(|setting| {
-                (
-                    setting.key.clone(),
-                    plugin::setting_text(setting.value(saved)),
-                )
-            })
-            .collect();
+        let values: BTreeMap<_, _> = match installed.owns_values() {
+            true => self.plugin_setting_texts(manifest),
+            false => setting_values(manifest, None).0,
+        };
         let platform = program_platform(self.editor.root());
         let mut unique: Vec<Need> = Vec::new();
         for need in needs(&required(&list, manifest, &values), platform).iter() {
@@ -141,7 +133,7 @@ impl App {
         request: u64,
         found: Vec<Option<bool>>,
     ) {
-        if request != self.plugin_command_runs.requires.page.request {
+        if request != self.plugin_runtime.command_runs.requires.page.request {
             return;
         }
         let Some(listed) = self.settings.listed.plugin_required.as_mut() else {
@@ -158,7 +150,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 返回插件页「需要的程序」一行 `row` 中 (`x`, `y`) 处的「安装方法…」链接。
+    /// 返回插件页「需要的程序」一行 `row` 中 (`x`, `y`) 处的「安装方法…」链接或「安装」。
     pub(in crate::app) fn plugin_required_link_at(
         &self,
         row: &SettingRow,
@@ -169,9 +161,12 @@ impl App {
         let renderer = self.frame.renderer.as_ref();
         let font = cpui_render::Font::ui(self.fonts.ui_small);
         let measure = |text: &str| renderer.map_or(0.0, |r| r.font_system().measure(font, text));
-        let link = RequiredParts::new(row.row, item, measure).link?;
-        link.contains(x, y)
-            .then_some(SettingsPart::Link(row.setting))
+        let parts = RequiredParts::new(row.row, item, measure);
+        if parts.link.is_some_and(|link| link.contains(x, y)) {
+            return Some(SettingsPart::Link(row.setting));
+        }
+        (parts.install.is_some_and(|install| install.contains(x, y)))
+            .then_some(SettingsPart::RequiredInstall(row.setting))
     }
 
     /// 返回插件页「需要的程序」一行 `setting` 显示的安装页面地址。

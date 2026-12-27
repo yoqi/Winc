@@ -2,6 +2,73 @@
 
 use super::*;
 
+/// 逐行追溯的来源：仓库 `root` 里的文件 `path`，以及版本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameSource {
+    /// 仓库的根目录。
+    pub root: PathBuf,
+    /// 文件的路径（在该版本中的路径，改名前后可能不同）。
+    pub path: PathBuf,
+    /// 追溯的版本。
+    pub version: BlameVersion,
+}
+
+/// 提交直接交给 Git，工作区文字则要还原成文件字节供 Git 逐行比较。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlameVersion {
+    /// 指定的提交号。
+    Commit(String),
+    /// 工作区内容（含未保存的修改）的编码。
+    Worktree(crate::Encoding),
+}
+
+impl BlameSource {
+    /// 追溯指定提交中的文件，路径取该提交中的写法。
+    pub fn commit(root: &Path, path: &Path, rev: &str) -> Self {
+        Self {
+            root: root.to_owned(),
+            path: path.to_owned(),
+            version: BlameVersion::Commit(rev.to_owned()),
+        }
+    }
+
+    /// 追溯工作区文件，保留快照对应的编码。
+    pub fn worktree(root: &Path, path: &Path, encoding: crate::Encoding) -> Self {
+        Self {
+            root: root.to_owned(),
+            path: path.to_owned(),
+            version: BlameVersion::Worktree(encoding),
+        }
+    }
+
+    /// 按指定提交或工作区快照追溯。只有工作区内容需要按文件编码转回字节。
+    ///
+    /// # Errors
+    ///
+    /// 文本无法编码或 Git 运行失败时返回原因。
+    pub fn blame(
+        &self,
+        git: &Git,
+        text: &ropey::Rope,
+        origin: Option<&crate::encoding::EscapeOrigin>,
+        cancel: &Cancel,
+    ) -> Result<Blame, String> {
+        let encoding = match &self.version {
+            BlameVersion::Commit(rev) => {
+                return git.blame_revision(&self.root, &self.path, rev, cancel);
+            }
+            BlameVersion::Worktree(encoding) => *encoding,
+        };
+        let text = text.to_string();
+        let bytes = match encoding {
+            crate::Encoding::Utf8 => text.into_bytes(),
+            _ => crate::encoding::encode_with(&text, encoding, origin)
+                .map_err(|c| crate::document::disk::unencodable(c, encoding).to_string())?,
+        };
+        git.blame(&self.root, &self.path, bytes, cancel)
+    }
+}
+
 /// 逐行追溯（`git blame`）的结果：每一行最后一次由哪次提交改动。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Blame {
@@ -42,6 +109,19 @@ pub struct BlameFile {
     pub path: PathBuf,
     /// Git 找到的前一个版本及其路径。
     pub previous: Option<(String, PathBuf)>,
+}
+
+impl BlameFile {
+    /// 返回仓库 `root` 中的历史路径 `relative` 对应的绝对路径。
+    ///
+    /// Windows 上远端的名字要转义后才能成为虚拟路径的分段（见 [`winc_backend::join`]）。
+    pub fn path_in(root: &Path, relative: &Path) -> PathBuf {
+        if cfg!(windows) && winc_backend::is_remote(root) {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            return winc_backend::join(root, &relative);
+        }
+        root.join(relative)
+    }
 }
 
 /// 逐行追溯里的一次提交。
@@ -169,7 +249,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Option<BlamePatch>, String> {
         let mut command = self.command(root);
-        let path = slash_path(root, &root.join(&file.path))?;
+        let path = slash_path(root, &BlameFile::path_in(root, &file.path))?;
         let options = [
             "--no-color",
             "--no-ext-diff",
@@ -184,7 +264,7 @@ impl Git {
             "--output-indicator-context= ",
         ];
         if let Some((parent, from)) = &file.previous {
-            let from = slash_path(root, &root.join(from))?;
+            let from = slash_path(root, &BlameFile::path_in(root, from))?;
             command
                 .args(["diff"])
                 .args(options)

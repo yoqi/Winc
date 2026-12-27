@@ -9,6 +9,11 @@ use super::*;
 
 use crate::app::scroll::editor::TopRow;
 
+/// 调整窗口大小时仍逐帧重新自动换行的最大字符数，超过时宽度稳定后再换行。
+///
+/// 取 1 Mi：整篇断行约 4 ms，不影响逐帧绘制。
+pub(in crate::app) const LIVE_WRAP_CHARS: usize = 1 << 20;
+
 /// 括号配对缓存的键：文档、版本号和光标位置都不变时，配对结果不变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BraceKey {
@@ -18,21 +23,23 @@ pub struct BraceKey {
     pub revision: u64,
     /// 缓存对应的光标位置（字符偏移）。
     pub head: usize,
+    /// 缓存对应的语言定义版本：注释和字符串的范围随它变化。
+    pub syntax: u64,
 }
 
-/// 返回一行开头 [`MAX_LINE_CHARS`] 个字符占的显示列数。
+/// 返回一行开头 [`MAX_LINE_CHARS`] 个字符的定点宽度。
 ///
 /// 开头全是可打印 ASCII 字符时直接取字节数，无需逐字符测量；
 /// 实测一屏数十条超长行逐字符测量约需 1.5 ms。
-fn head_cells(line: ropey::RopeSlice<'_>, rule: text::CellRule) -> usize {
+fn head_units(line: ropey::RopeSlice<'_>, rule: text::CellRule) -> usize {
     let Some(text) = line.as_str() else {
-        return text::col_to_cell(line, MAX_LINE_CHARS, rule);
+        return text::text_units(line.chars().take(MAX_LINE_CHARS), 0, rule);
     };
     let head = &text.as_bytes()[..text.len().min(MAX_LINE_CHARS)];
     if head.iter().all(|b| (b' '..=b'~').contains(b)) {
-        return head.len();
+        return head.len() * text::SUB;
     }
-    text::text_cells(text.chars().take(MAX_LINE_CHARS), 0, rule)
+    text::text_units(text.chars().take(MAX_LINE_CHARS), 0, rule)
 }
 
 impl App {
@@ -66,6 +73,7 @@ impl App {
     /// 返回制表位宽度为 `tab_width`、按当前设置决定控制字符宽度的列宽规则。
     pub(crate) fn cell_rule(&self, tab_width: usize) -> text::CellRule {
         text::CellRule::new(tab_width, self.render_control_characters())
+            .with_advance(self.metrics.advance)
     }
 
     /// 是否按嵌套层级为配对括号着色（彩虹括号）。
@@ -74,6 +82,13 @@ impl App {
     }
 
     /// 返回竖向括号对引导线的显示方式。
+    /// 编辑区缩进参考线的显示方式（`editor.indentGuides`，默认显示全部）。
+    pub(crate) fn indent_guides(&self) -> winc_config::BracketGuides {
+        self.config
+            .indent_guides
+            .unwrap_or(winc_config::BracketGuides::All)
+    }
+
     pub(crate) fn bracket_pair_guides(&self) -> winc_config::BracketGuides {
         self.config.bracket_pair_guides.unwrap_or_default()
     }
@@ -119,6 +134,7 @@ impl App {
     /// 文本区宽度是否正在逐帧变化：侧栏或终端面板的动画进行中，或正在拖动两者的分隔条。
     pub(in crate::app) fn text_width_changing(&self) -> bool {
         self.panels.sidebar.motion.is_some()
+            || self.plugin_panel_moving()
             || self.terminal.primary.motion.is_some()
             || self.terminal.primary.grow.is_some()
             || self.terminal.other.motion.is_some()
@@ -127,6 +143,7 @@ impl App {
                 self.pointer.drag,
                 Drag::Splitter { .. }
                     | Drag::TerminalDivider { .. }
+                    | Drag::PluginPanelDivider { .. }
                     | Drag::SplitDivider { .. }
                     | Drag::PaneDivider { .. }
             )
@@ -141,7 +158,8 @@ impl App {
         }
         let width = self.word_wrap_on().then(|| self.wrap_cells());
         let tab_width = self.editor.active_tab_width();
-        let resizing = self.text_width_changing();
+        let window_resizing = self.window.resize_due.is_some();
+        let changing = self.text_width_changing();
         let visible = self.visible_lines();
         let Some(doc) = self.editor.active_mut() else {
             return;
@@ -150,8 +168,9 @@ impl App {
             return;
         }
         let before = doc.wrap_width();
+        let resizing = changing || window_resizing && doc.text().end_pos() > LIVE_WRAP_CHARS;
         // 整篇断行的耗时与行数成正比（20 万行约 115 ms），不能在宽度逐帧变化时每帧执行。此时沿用
-        // 已有的断行宽度，动画结束或松开分隔条后按最终宽度重新断行一次。
+        // 已有的断行宽度，动画结束、松开分隔条或窗口大小稳定后按最终宽度重新断行一次。
         let width = match (width, before) {
             (Some(_), Some((cells, _))) if resizing => Some(cells),
             _ => width,
@@ -173,20 +192,25 @@ impl App {
         let wrapping = doc.is_wrapping();
         if doc.wrap_width() != before || whole {
             place.restore(doc, wrapping);
-            self.caches.sticky_cache = None;
+            self.caches.sticky_cache.clear();
             self.motion.fold_motion = None;
             self.clamp_scroll();
         }
         if let Some((id, job)) = job {
-            let wraps = self.caches.wraps.clone();
-            self.spawn_blocking_then(UserEvent::Wrapped, move || {
-                let result = job.run();
-                wraps
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((id, result));
-            });
+            self.spawn_wrap_job(id, job);
         }
+    }
+
+    /// 在后台线程启动大文件断行任务，完成后推入 `caches.wraps` 并唤醒界面。
+    fn spawn_wrap_job(&mut self, id: DocumentId, job: winc_editor::WrapJob) {
+        let wraps = self.caches.wraps.clone();
+        self.spawn_blocking_then(UserEvent::Wrapped, move || {
+            let result = job.run();
+            wraps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, result));
+        });
     }
 
     /// 展开第 `line` 行，此后显示整行；屏幕顶部的文字位置保持不变。
@@ -200,7 +224,7 @@ impl App {
         place.restore(doc, wrapping);
         self.caches.line_widths.1.remove(&line);
         self.caches.max_scroll_x = None;
-        self.caches.sticky_cache = None;
+        self.caches.sticky_cache.clear();
         self.motion.fold_motion = None;
         self.clamp_scroll();
         self.request_redraw();
@@ -217,21 +241,38 @@ impl App {
         );
         let active = self.editor.active().map(|d| d.id);
         let mut changed = false;
+        let mut redraw = false;
+        let mut next_jobs = Vec::new();
         for (id, result) in results {
             let Some(doc) = self.editor.documents.iter_mut().find(|d| d.id == id) else {
                 continue;
             };
             let place = TopRow::of(doc);
-            if doc.finish_wrap(result) {
-                place.restore(doc, true);
-                changed |= Some(id) == active;
+            match doc.finish_wrap(result) {
+                winc_editor::FinishWrap::Live => {
+                    place.restore(doc, true);
+                    changed |= Some(id) == active;
+                    redraw = true;
+                }
+                winc_editor::FinishWrap::Parked => {
+                    redraw = true;
+                }
+                winc_editor::FinishWrap::Ignored => {}
             }
+            if let Some(job) = doc.take_wrap_job() {
+                next_jobs.push((id, job));
+            }
+        }
+        for (id, job) in next_jobs {
+            self.spawn_wrap_job(id, job);
         }
         if changed {
             self.scroll.glide = None;
-            self.caches.sticky_cache = None;
+            self.caches.sticky_cache.clear();
             self.motion.fold_motion = None;
             self.clamp_scroll();
+        }
+        if redraw {
             self.request_redraw();
         }
     }
@@ -266,12 +307,8 @@ impl App {
         let row_height = self.layout.minimap_row_height;
         let scroll = self.editor.active().map_or(0.0, |doc| doc.scroll_line);
         let shown = self.layout.minimap_visible_rows();
-        let first = crate::layout::minimap_first_row(
-            self.row_count(),
-            shown,
-            scroll,
-            self.max_scroll_line(),
-        );
+        let first =
+            winc_layout::minimap_first_row(self.row_count(), shown, scroll, self.max_scroll_line());
         let slider = Rect::new(
             area.x,
             area.y + (scroll - first as f64) as f32 * row_height,
@@ -317,7 +354,7 @@ impl App {
         let row_height = self.layout.minimap_row_height;
         let shown = self.layout.minimap_visible_rows();
         let max = self.max_scroll_line();
-        let first = crate::layout::minimap_first_row(total, shown, max, max);
+        let first = winc_layout::minimap_first_row(total, shown, max, max);
         let room = (max - first as f64) as f32 * row_height;
         if room > 0.0 {
             self.set_minimap_scroll(scroll + f64::from((y - from) / room) * max);
@@ -401,6 +438,15 @@ impl App {
     ///
     /// 位置在最后一个显示行之下时返回文档末尾；没有打开文档时返回 `None`。
     pub(in crate::app) fn pos_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.text_hit(x, y, false)
+    }
+
+    /// 返回指针覆盖的字符位置，供悬停和文字拖动使用。
+    pub(in crate::app) fn pos_under(&self, x: f32, y: f32) -> Option<usize> {
+        self.text_hit(x, y, true)
+    }
+
+    fn text_hit(&self, x: f32, y: f32, under: bool) -> Option<usize> {
         let doc = self.editor.active()?;
         let t = self.layout.text;
         let row = (f64::from((y - t.y) / self.fonts.line_height) + doc.scroll_line)
@@ -410,14 +456,24 @@ impl App {
         if row >= doc.row_count() {
             return Some(doc.text().end_pos());
         }
-        let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
-            .round()
-            .max(0.0) as usize;
+        let units = self
+            .metrics
+            .text_x(t.x + self.text_pad() - doc.scroll_x)
+            .units(x);
+        let tab = self.editor.active_tab_width();
         if doc.is_wrapping() {
-            return Some(doc.pos_in_row(row, cell, self.editor.active_tab_width()));
+            return Some(if under {
+                doc.pos_under_x(row, units, tab)
+            } else {
+                doc.pos_in_row_x(row, units, tab)
+            });
         }
         let line = doc.line_of_row(row);
-        let col = doc.cell_to_col(line, cell, self.editor.active_tab_width());
+        let col = if under {
+            doc.col_under(line, units, tab)
+        } else {
+            doc.x_to_col(line, units, tab)
+        };
         let pos = doc.text().line_col_to_pos(line, col);
         Some(winc_core::movement::snap_to_grapheme(doc.text(), pos))
     }
@@ -464,6 +520,7 @@ impl App {
             width: width.to_bits(),
             pad: pad.to_bits(),
             cell: cell.to_bits(),
+            advance: self.metrics.advance,
             epoch: doc.long_lines_epoch(),
             inlays: doc.inlay_epoch(),
         };
@@ -511,33 +568,41 @@ impl App {
             })
         };
         for line in segments.into_iter().flatten() {
-            let cells = match widths.1.get(&line) {
-                Some(&cells) => cells,
+            let units = match widths.1.get(&line) {
+                Some(&units) => units,
                 None => {
-                    let (cells, exact) = match doc.whole_line_cells(line, tab_width) {
+                    let (units, exact) = match doc.whole_line_units(line, tab_width) {
                         Some(width) => width,
                         None => {
                             let content = doc.text().line_prefix(line, MAX_LINE_BYTES);
                             let slice = content.slice();
                             let cut = slice.len_chars() > MAX_LINE_CHARS;
                             let note = if cut { note_cells() } else { 0 };
-                            let inlays = doc.inlay_gaps(line).before(usize::MAX);
-                            (
-                                head_cells(slice, doc.cell_rule(tab_width)) + inlays + note,
-                                true,
-                            )
+                            let gaps = doc.inlay_gaps(line);
+                            let mut rule = doc.cell_rule(tab_width);
+                            if columns.is_some() {
+                                rule = rule.with_advance(text::Advance::GRID);
+                            }
+                            let units = if gaps.is_empty() {
+                                head_units(slice, rule)
+                            } else {
+                                use text::CellLayout;
+                                text::Units { rule, gaps }.col_to_cell(slice, MAX_LINE_CHARS)
+                                    + gaps.at(slice.len_chars()) * text::SUB
+                            };
+                            (units + note * text::SUB, true)
                         }
                     };
                     // 展开的行在列索引延伸到行尾之前只有估计的宽度，不缓存。
                     if exact {
-                        widths.1.insert(line, cells);
+                        widths.1.insert(line, units);
                     }
-                    cells
+                    units
                 }
             };
-            widest = widest.max(shift + cells);
+            widest = widest.max(shift * text::SUB + units);
         }
-        let max_x = (widest as f32 * cell - width + pad + cell * 8.0).max(0.0);
+        let max_x = (self.metrics.text_x(0.0).x(widest) - width + pad + cell * 8.0).max(0.0);
         self.caches.max_scroll_x = Some((key, max_x));
         max_x
     }
@@ -546,9 +611,26 @@ impl App {
     ///
     /// `whole_line` 为 `true` 表示复制的是整行，粘贴到编辑区时插入当前行上方。
     pub(in crate::app) fn set_clipboard(&mut self, text: String, whole_line: bool) {
-        if self.clipboard.set_text(text, whole_line) {
+        self.set_clipboard_code(text, None, whole_line);
+    }
+
+    /// 同时把带语法高亮格式的 `html`（若有）和纯文本 `text` 写入剪贴板。
+    pub(in crate::app) fn set_clipboard_code(
+        &mut self,
+        text: String,
+        html: Option<String>,
+        whole_line: bool,
+    ) -> bool {
+        let written = match html {
+            Some(html) => self.clipboard.set_html(html, text, whole_line),
+            None => self.clipboard.set_text(text, whole_line),
+        };
+        if written {
             self.forget_remote_copy();
+        } else {
+            self.notify(NoticeKind::Error, t!("editor-paste-clipboard-unavailable"));
         }
+        written
     }
 
     /// 返回剪贴板中的文本；没有时返回 `None`。
@@ -562,23 +644,36 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
+        if !doc.edits_text() || self.preview_has_focus() {
+            return;
+        }
+        // 就地重命名期间只删到名称的末尾，与行尾的文字不同，不写入剪贴板。
+        if self.lsp_rename_doc() == Some(doc.id) {
+            self.run(Command::DeleteToLineEnd);
+            return;
+        }
+        if let Some(reason) = doc.edit_blocked(&Command::DeleteToLineEnd) {
+            self.flash(reason);
+            return;
+        }
         let removed = winc_core::edit::delete_to_line_end(doc.text(), doc.selection)
             .and_then(|t| t.changes.into_iter().next())
             .map(|change| change.removed);
         let Some(removed) = removed else {
             return;
         };
-        let revision = doc.revision;
         self.set_focus(Focus::Editor);
-        self.run(Command::DeleteToLineEnd);
-        // 只读的文档不会改动，剪贴板也不动。
-        if self.editor.active().is_some_and(|d| d.revision != revision) {
-            self.set_clipboard(removed, false);
+        if self.try_copy_text(removed) {
+            self.run(Command::DeleteToLineEnd);
         }
     }
 
     /// 复制选区（`cut` 为 `true` 时剪切）；没有选区时操作光标所在的整行。
     pub(in crate::app) fn copy(&mut self, cut: bool) {
+        // 三栏合并左右只读栏有选区时复制该选区（只读，剪切不修改）。
+        if self.copy_merge_side() {
+            return;
+        }
         // 十六进制视图：复制选中的字节，写成十六进制；只读，不能剪切。
         if self.hex_active() {
             if !cut {
@@ -648,9 +743,8 @@ impl App {
             content.push_str(doc.line_ending.as_str());
         }
 
-        self.set_clipboard(content, whole_line);
-
-        if cut {
+        let html = self.build_copy_html(&[range], content.len());
+        if self.set_clipboard_code(content, html, whole_line) && cut {
             self.run(if whole_line {
                 Command::DeleteLine
             } else {
@@ -672,6 +766,7 @@ impl App {
         let ending = doc.line_ending.as_str();
         let whole_line = all.iter().all(|s| s.is_empty());
         let mut parts = Vec::with_capacity(all.len());
+        let mut ranges = Vec::with_capacity(all.len());
         let mut copied = 0;
         let mut last_line = None;
         for selection in &all {
@@ -698,14 +793,14 @@ impl App {
             if whole_line && range.end == text.end_pos() && !part.ends_with(['\n', '\r']) {
                 part.push_str(ending);
             }
+            ranges.push(range);
             parts.push(part);
         }
 
         // 整行各自带有行尾换行符，直接相连；选中的文字之间补充换行符。
         let content = parts.join(if whole_line { "" } else { ending });
-        self.set_clipboard(content, whole_line);
-
-        if cut {
+        let html = self.build_copy_html(&ranges, content.len());
+        if self.set_clipboard_code(content, html, whole_line) && cut {
             if !whole_line && self.markdown_live() && self.live_delete_selection() {
                 return;
             }
@@ -723,10 +818,14 @@ impl App {
     /// 焦点在输入框时插入文本；在编辑区时粘贴文件、文本或图片，在文件树中粘贴文件或图片
     /// （见 `paste` 模块）。
     pub(in crate::app) fn paste(&mut self) {
+        if self.focus == Focus::PageField && self.paste_page_images() {
+            self.request_redraw();
+            return;
+        }
         match self.focus {
             focus if focus.is_field() => {
                 if let Some(content) = self.clipboard_text() {
-                    self.edit_field(|field| field.insert(&content));
+                    self.insert_field_text(&content);
                 }
             }
             Focus::Editor => self.paste_into_editor(),
@@ -761,6 +860,7 @@ impl App {
             self.use_language(language);
         }
         if let Some(text) = self.markdown_paste(&content).filter(|_| rewrite) {
+            self.vim_record_paste(false);
             self.paste_in_live_gaps(text, |app, text| app.run(Command::Insert(text)));
             return;
         }
@@ -769,6 +869,7 @@ impl App {
             .active()
             .is_some_and(|d| d.selections().0.iter().all(|s| s.is_empty()));
         let whole_line = empty_selection && self.clipboard.holds_line(&content);
+        self.vim_record_paste(whole_line);
         if whole_line {
             self.run(Command::InsertLinesAbove(content));
         } else {
@@ -796,6 +897,9 @@ impl App {
     ///
     /// 文档不可编辑时在状态栏提示原因，不执行命令。
     pub(in crate::app) fn run(&mut self, command: Command) {
+        if self.preview_has_focus() {
+            return;
+        }
         // 就地重命名期间编辑限制在名称之内并同步到各处出现；其他命令先确认重命名。
         if self.lsp_renaming() && self.lsp_rename_command(&command) {
             return;
@@ -826,6 +930,8 @@ impl App {
         // Vim 的插入模式记录执行的输入，供次数与点重复重放。
         let input = self.vim_input(&command);
         let history = matches!(command, Command::Undo | Command::Redo);
+        // 全选保持当前的滚动位置，不滚到文末的光标。
+        let select_all = matches!(command, Command::SelectAll);
         // 可编辑的预览中删空独立的一段后收回其后的分隔空行（见 `App::live_collapsible_line`）：
         // 删除从按键、快捷键命令和 Vim 都会走到这里，不在预览中时立即返回。
         let collapse = matches!(
@@ -861,7 +967,9 @@ impl App {
             }
         }
 
-        self.ensure_caret_visible();
+        if !select_all {
+            self.ensure_caret_visible();
+        }
         self.reset_blink();
         self.request_redraw();
     }
@@ -959,6 +1067,7 @@ pub(crate) struct MaxScrollKey {
     width: u32,
     pad: u32,
     cell: u32,
+    advance: text::Advance,
     /// 超长行列索引的计数：展开的行的宽度随之变化，见 `Document::long_lines_epoch`。
     epoch: u64,
     /// 内联提示的变化计数：提示改变行宽，见 `Document::inlay_epoch`。
@@ -970,6 +1079,5 @@ pub(crate) struct MaxScrollKey {
 /// 只需覆盖近期滚动经过的行，取值远大于一屏的行数。
 const LINE_WIDTHS_MAX: usize = 8192;
 
-/// 各行的显示宽度（显示列），以行号为键；第一项为（文档，版本号，Tab 宽度，内联提示的变化计数），
-/// 变化时清空。
+/// 各行的定点宽度以行号为键，文档、版本、制表位或虚拟宽度变化时更新。
 pub(crate) type LineWidths = ((DocumentId, u64, usize, u64), HashMap<usize, usize>);

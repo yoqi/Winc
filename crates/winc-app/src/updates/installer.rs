@@ -69,7 +69,7 @@ impl Kind {
 }
 
 /// 读取主程序旁的标记；没有标记或类型不认识时视为便携版。
-fn kind_at(exe: &Path) -> Option<Kind> {
+pub(super) fn kind_at(exe: &Path) -> Option<Kind> {
     let marker = std::fs::read_to_string(exe.parent()?.join("winc-installation")).ok()?;
     match marker.trim() {
         "nsis" => Some(Kind::Nsis),
@@ -134,12 +134,51 @@ fn prepare_in(
     }
 }
 
+/// 读取并清除上次退出安装留下的错误日志（`install-error.log`），返回首行摘要。
+///
+/// 避免安装失败后静默重启旧版又立刻进入下一轮更新死循环。
+pub fn take_last_error() -> Option<String> {
+    let dir = std::env::temp_dir().join("winc-update");
+    take_last_error_in(&dir)
+}
+
+fn take_last_error_in(dir: &Path) -> Option<String> {
+    let log = dir.join("install-error.log");
+    let text = std::fs::read_to_string(&log).ok()?;
+    let _ = std::fs::remove_file(&log);
+    let line = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().take(200).collect())
+}
+
+/// 返回系统内置 `powershell.exe` 的绝对路径，避免按当前工作目录或篡改的 `PATH` 解析。
+pub(crate) fn system_powershell() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
 /// 启动独立的更新进程，由它等待本进程退出后安装，并按 `relaunch` 决定是否重启。
+/// 返回是否已交由更新进程负责重启。
 ///
 /// 脚本以 `-Command` 传入，参数经环境变量传递：执行策略只限制脚本文件，不限制命令行输入，
 /// 因此不需要 `-ExecutionPolicy Bypass`。安全软件的行为规则会拦截由图形界面程序发起、带
 /// `-ExecutionPolicy Bypass` 的 PowerShell 进程。
-pub fn after_exit(setup: &Path, relaunch: bool) {
+///
+/// 从 PowerShell 7 启动时继承来的 `PSModulePath` 指向 Windows PowerShell 无法加载的模块，移除后
+/// 使用默认值。
+pub fn after_exit(setup: &Path, relaunch: bool) -> bool {
     let result = (|| -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let kind = kind_at(&exe).ok_or_else(|| t!("settings-updates-error-location").to_owned())?;
@@ -150,7 +189,7 @@ pub fn after_exit(setup: &Path, relaunch: bool) {
             .map(|(_, digest)| digest.clone())
             .ok_or_else(|| t!("settings-updates-error-signature").to_owned())?;
         drop(verified);
-        Command::new("powershell.exe")
+        Command::new(system_powershell())
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(include_str!("installer/update.ps1"))
             .env("WINC_UPDATE_PARENT", std::process::id().to_string())
@@ -159,6 +198,7 @@ pub fn after_exit(setup: &Path, relaunch: bool) {
             .env("WINC_UPDATE_EXE", exe)
             .env("WINC_UPDATE_KIND", kind.name())
             .env("WINC_UPDATE_RELAUNCH", if relaunch { "1" } else { "0" })
+            .env_remove("PSModulePath")
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -167,8 +207,15 @@ pub fn after_exit(setup: &Path, relaunch: bool) {
             .map_err(|e| e.to_string())?;
         Ok(())
     })();
-    if let Err(e) = result {
-        eprintln!("winc: 无法运行安装包：{e}");
+    match result {
+        Ok(()) => relaunch,
+        Err(e) => {
+            if let Some(dir) = setup.parent() {
+                let _ = std::fs::write(dir.join("install-error.log"), &e);
+            }
+            eprintln!("winc: 无法运行安装包：{e}");
+            false
+        }
     }
 }
 

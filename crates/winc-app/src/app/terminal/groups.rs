@@ -324,13 +324,49 @@ impl TerminalPanel {
             _ => (&mut self.tabs, &mut self.active),
         };
         if editor && !tabs.is_empty() {
-            super::insert_pane(tabs, 0, tab);
+            tabs[0].insert_pane(tab, None);
             *active = 0;
         } else {
             let slot = slot.unwrap_or(tabs.len()).min(tabs.len());
             tabs.insert(slot, tab);
             *active = slot;
         }
+    }
+
+    /// 把标签 `tab` 放进第 `at` 栏的末尾，那一栏正在看的标签不变。栏里没有标签时看它。
+    pub(super) fn place_tab_quietly(&mut self, at: usize, tab: TermTab) {
+        while at >= self.group_count() {
+            let n = self.group_count();
+            self.insert_group(n, Dock::Primary);
+        }
+        let (tabs, active) = match self.groups.get_mut(at) {
+            Some(group) if at != self.group_at => (&mut group.tabs, &mut group.active),
+            _ => (&mut self.tabs, &mut self.active),
+        };
+        if tabs.is_empty() {
+            *active = 0;
+        }
+        tabs.push(tab);
+    }
+
+    /// 用 `tab` 换下第 `at` 栏里的终端 `old`，标签的位置和拆分不变，并让那一栏看这个标签。
+    pub(super) fn replace_terminal(&mut self, at: usize, old: u16, mut tab: TermTab) {
+        let (tabs, active) = match self.groups.get_mut(at) {
+            Some(group) if at != self.group_at => (&mut group.tabs, &mut group.active),
+            _ => (&mut self.tabs, &mut self.active),
+        };
+        let index = (tabs.iter()).position(|tab| tab.panes().any(|pane| pane.id == old));
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(split) = &mut tabs[index].split {
+            split.layout.replace(old, tab.id);
+        }
+        if let Some(pane) = Self::find_tab(tabs, old) {
+            tab.split = pane.split.take();
+            *pane = tab;
+        }
+        *active = index;
     }
 
     /// 按保存现场时各 shell 的顺序恢复前台终端，包含编辑器标签中合并恢复的拆分终端。
@@ -352,8 +388,7 @@ impl TerminalPanel {
         if let Some((at, root, pane)) = target {
             self.swap_group(at);
             self.active = root;
-            let (all, _) = self.take_group(root);
-            self.put_group(root, all, pane);
+            self.tabs[root].rotate_pane(pane);
             self.focus_sent = false;
         }
     }
@@ -825,11 +860,7 @@ impl App {
         if let Some(tab) = self.terminal.tab_mut() {
             self.scroll.bars.exchange(&mut tab.scrollbars, &area);
         }
-        for dock in Dock::ALL {
-            if self.has_aux_tabs_in(dock) && self.terminal.dock(dock).open {
-                self.ensure_terminal_dock_group(dock);
-            }
-        }
+        self.ensure_open_aux_dock_groups();
         if dropped {
             if self.focus.in_terminal() && !self.terminal.group_shown(self.terminal.group_at) {
                 self.set_focus(Focus::Editor);

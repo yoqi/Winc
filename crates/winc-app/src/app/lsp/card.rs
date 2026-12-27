@@ -46,7 +46,8 @@ impl CardEntry {
         let message = diagnostic.message.trim_end();
         let detail = match (&diagnostic.source, &diagnostic.code) {
             (Some(source), Some(code)) => Some(format!("{source}({code})")),
-            (Some(text), None) | (None, Some(text)) => Some(text.clone()),
+            (Some(source), None) => Some(source.clone()),
+            (None, Some(code)) => Some(code.to_string()),
             (None, None) => None,
         };
         Self {
@@ -206,20 +207,26 @@ pub(super) struct CardState {
 
 impl App {
     pub(in crate::app) fn plugin_diagnostics_changed(&mut self) {
-        self.lsp.card.hovered.borrow_mut().take();
+        self.plugin_diagnostics_reported();
         self.close_lsp_problems();
+    }
+
+    /// 代码插件报告了新的诊断：更新显示，打开着的问题菜单按打开时的内容保留。
+    pub(in crate::app) fn plugin_diagnostics_reported(&mut self) {
+        self.lsp.bump_diagnostics();
+        self.lsp.card.hovered.borrow_mut().take();
         self.request_redraw();
     }
 
     /// 返回指针所指第 `index` 个诊断命中范围的卡片。指针已离开该命中范围和卡片（且卡片中没有
-    /// 选区）、或诊断不在当前文档中时返回 `None`。
+    /// 选区）、或诊断不在当前文档（或当前差异视图对应的工作区源文档）中时返回 `None`。
     pub(crate) fn lsp_pointer_card(&self, index: usize) -> Option<Ref<'_, DiagnosticCard>> {
         let (x, y) = self.mouse();
         // 卡片中有选区时指针可以离开卡片，卡片保持显示。
         let in_card = self.lsp_in_pointer_card() || self.lsp_tip_holds(TipCard::Diagnostic);
         let hit = (self.hits.lsp_diagnostics.get(index))
             .filter(|hit| in_card || hit.rect.contains(x, y))?;
-        let doc = self.editor.active().filter(|doc| doc.id == hit.doc)?;
+        let doc = self.lsp_diagnostic_doc(hit.doc)?;
         let span = match hit.gutter {
             true => None,
             false => Some(doc.diagnostics(hit.line..hit.line + 1).nth(hit.nth)?.0),
@@ -243,6 +250,25 @@ impl App {
             cached.as_ref().map(|(_, card)| card)
         })
         .ok()
+    }
+
+    /// 返回诊断命中对应的文档：普通编辑区为当前文档，未暂存差异中为工作区一侧对应的源文档。
+    fn lsp_diagnostic_doc(&self, id: DocumentId) -> Option<&winc_editor::Document> {
+        let active = self.editor.active()?;
+        if active.id == id {
+            return Some(active);
+        }
+        let candidate = self.editor.document(id).filter(|doc| doc.diff.is_none())?;
+        let path = candidate.path.as_deref()?;
+        if active.diff.as_deref().and_then(|v| v.new.path.as_deref()) == Some(path) {
+            return Some(candidate);
+        }
+        self.combined_tab().and_then(|tab| {
+            tab.sections
+                .iter()
+                .any(|s| s.path.as_path() == path)
+                .then_some(candidate)
+        })
     }
 
     /// 指针是否在上一帧绘制的指针卡片上，包括卡片与诊断之间的空隙。
@@ -288,7 +314,7 @@ impl App {
             || self
                 .card_actions(card.doc, card.revision, card.at)
                 .is_some_and(|actions| {
-                    actions.iter().any(|(_, action)| {
+                    actions.items.iter().any(|(_, action)| {
                         action.disabled.is_none()
                             && ActionGroup::of(action) == ActionGroup::QuickFix
                     })
@@ -338,10 +364,13 @@ impl App {
         self.lsp.card.probe = wanted;
         self.lsp.card.found = None;
         if let Some((_, _, at)) = wanted
-            && !self.request_lsp(Feature::CardActions(at), move |doc, caps| {
-                caps.interactive.code_actions.then_some(())?;
-                super::actions::actions_request(doc, caps, at..at)
-            })
+            && !self.request_lsp(
+                Feature::CardActions(at, self.action_revisions()),
+                move |doc, caps| {
+                    caps.interactive.code_actions.then_some(())?;
+                    super::actions::actions_request(doc, caps, at..at, None, true)
+                },
+            )
         {
             self.lsp.card.probe = None;
         }

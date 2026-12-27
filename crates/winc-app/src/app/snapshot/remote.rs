@@ -10,7 +10,7 @@ use winc_backend::remote;
 
 use super::*;
 use crate::app::git::form::FormKind;
-use crate::keymap::Action;
+use winc_keymap::Action;
 use winc_pty::protocol::Modes;
 
 mod project;
@@ -31,15 +31,19 @@ pub(super) fn loopback(name: &str) -> winc_backend::Target {
     for (name, run) in winc_search::host::COMMANDS {
         remote::register_builtin(name, run);
     }
+    let target = winc_backend::Target::new(name).unwrap();
+    remote::register(target.clone(), loopback_connection());
+    target
+}
+
+/// 在进程内用管道连接到服务端，供需要自行登记连接的测试使用。
+pub(super) fn loopback_connection() -> remote::Connection {
     let (requests, to_server) = std::io::pipe().unwrap();
     let (replies, from_server) = std::io::pipe().unwrap();
     std::thread::spawn(move || {
         let _ = remote::serve(requests, from_server);
     });
-    let target = winc_backend::Target::new(name).unwrap();
-    let connection = remote::Connection::over(replies, to_server).unwrap();
-    remote::register(target.clone(), connection);
-    target
+    remote::Connection::over(replies, to_server).unwrap()
 }
 
 /// 在面板的输入框中键入 `text`。
@@ -49,10 +53,35 @@ fn typed(app: &mut App, text: &str) {
 
 /// 连接远端主机的面板中各行的文字。
 fn titles(app: &App) -> Vec<String> {
-    let list = app.overlays.picker.remote.as_ref().unwrap();
+    let list = app.overlays.picker.remote().unwrap();
     (app.overlays.picker.hits.iter())
         .map(|&row| list.rows[row].title.clone())
         .collect()
+}
+
+#[test]
+fn connection_error_details_preserve_the_output_and_the_form() {
+    let mut app = blank_app(true);
+    app.open_connect_dialog("user@devbox", "22", false);
+    let error = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 @         WARNING: UNPROTECTED PRIVATE KEY FILE!          @\n\
+                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 Permissions 0644 for 'id_test' are too open.\n\
+                 This private key will be ignored.\n\
+                 user@devbox: Permission denied (publickey).";
+    app.overlays.form_dialog.as_mut().unwrap().error = Some(error.into());
+    shoot_if_asked(&mut app, "ssh-error");
+    let (_, details) = app.dialog_layout().error.unwrap();
+    app.click_form_dialog(details.x + 1.0, details.y + 1.0);
+    shoot_if_asked(&mut app, "ssh-details");
+    assert!(app.alert_key(&winit::keyboard::Key::Character("c".into()), true));
+    assert_eq!(app.clipboard.copied.as_deref(), Some(error));
+    assert_eq!(
+        app.overlays.form_dialog.as_ref().unwrap().name.text(),
+        "user@devbox"
+    );
+    typed(&mut app, "2");
+    assert!(app.overlays.form_dialog.as_ref().unwrap().error.is_none());
 }
 
 #[test]
@@ -75,7 +104,7 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     assert!(!app.overlays.picker.open);
     app.config.remote_enabled = Some(true);
     assert!(app.run_action(Action::RemoteConnect));
-    assert!(app.overlays.picker.open && app.overlays.picker.remote.is_some());
+    assert!(app.overlays.picker.open && app.overlays.picker.remote().is_some());
 
     // 不能作为主机名的输入没有可选的行，回车什么也不做。（列出的主机取自用户的 `ssh` 配置，
     // 这里不对它们作断言。）
@@ -100,6 +129,11 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     assert_eq!(dialog(&app), (false, None, None));
     app.edit_field(|field| field.insert("bad host"));
     assert_eq!(dialog(&app), (false, Some("主机名无效".to_owned()), None));
+    // 超出端口范围时不能回退到默认端口。
+    app.open_connect_dialog("winc-test.invalid", "65536", false);
+    let plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+    assert!(!plan.enabled);
+    assert_eq!(plan.problem_in, Some(winc_layout::DialogPart::Second));
     // 连接失败：对话框留着，原因写在里面，改了可以再连。（测试环境中没有可上传的服务程序。）
     app.open_connect_dialog("winc-test.invalid", "22022", true);
     let (enabled, problem, error) = dialog(&app);
@@ -313,7 +347,7 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
 
     // 目录不存在：连接保留，提示找不到，从仍然存在的最近一级上级目录开始选择别的目录；已打开的
     // 目录不变。
-    let browsing = |app: &App| match app.overlays.picker.remote.as_ref().map(|list| &list.stage) {
+    let browsing = |app: &App| match app.overlays.picker.remote().map(|list| &list.stage) {
         Some(crate::app::remote::picker::Stage::Browse { dir, .. }) => Some(dir.clone()),
         _ => None,
     };
@@ -436,7 +470,7 @@ fn a_folder_on_a_connected_host_opens_as_the_workspace() {
     app.key_file_picked(&key);
     let dialog = app.overlays.form_dialog.as_ref().unwrap();
     assert_eq!(dialog.third.text(), key.to_str().unwrap());
-    assert_eq!(dialog.focus, crate::layout::DialogPart::Third);
+    assert_eq!(dialog.focus, winc_layout::DialogPart::Third);
     assert!(
         app.form_plan(app.overlays.form_dialog.as_ref().unwrap())
             .enabled
@@ -688,4 +722,46 @@ fn files_copied_in_a_remote_tree_are_pasted_there() {
     remote::disconnect(&target);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(stale.parent().unwrap());
+}
+
+#[test]
+fn remote_ssh_host_is_shown_in_status_bar_left_pill() {
+    let _connections = remote_test();
+    let base = search_folder("remote-status-ip");
+    let dir = base.join("root");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let target = loopback("root@124.221.42.97");
+    let root = winc_backend::virtual_path(&target, dir.as_os_str().as_bytes());
+    let mut app = blank_app(false);
+    app.config.remote_enabled = Some(true);
+    app.open_folder(&root);
+    app.open_path(&root.join("main.rs"));
+    paint(&mut app);
+
+    let (badge, troubled) = app.remote_status_badge().expect("remote status badge");
+    assert_eq!(badge, "SSH: root@124.221.42.97");
+    assert!(!troubled);
+    assert_eq!(app.project_name().as_deref(), Some("root"));
+    assert_eq!(
+        crate::app::git::worktree::remote_kind_tag(&root),
+        Some("[SSH]")
+    );
+    assert_eq!(app.crumbs()[0].name, "root");
+
+    let (rect, _) = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == crate::app::StatusItem::Remote)
+        .expect("remote pill hit rect");
+    assert!(
+        rect.x < app.layout.status.x + 40.0,
+        "pill at left: {rect:?}"
+    );
+    assert!(rect.w > 120.0, "pill wide enough for full IP: {rect:?}");
+
+    remote::disconnect(&target);
+    let _ = std::fs::remove_dir_all(&base);
 }

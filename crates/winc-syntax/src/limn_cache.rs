@@ -478,7 +478,7 @@ impl Rows {
                 {
                     self.starts[row - first + offset] |= QUOTED;
                 }
-                let start = span.start.max(line.bytes.start);
+                let start = span.start.max(line.bytes.start).max(cursor);
                 let end = span.end.min(line.bytes.end);
                 if line.color && start < end && (kind.is_some() || flags != 0) {
                     let width = if ascii {
@@ -879,6 +879,24 @@ impl Cache {
         Some(state.conversion.comment_language(host))
     }
 
+    /// 第 `line` 行行首是否已知位于 JSX 标签之间的文字中。
+    ///
+    /// 嵌在表达式中的标签没有续扫状态，此时看行首的缩进：标签之间的文字是唯一不着色又不参与
+    /// 括号配对的范围。
+    pub(crate) fn in_jsx_text(&self, line: usize) -> bool {
+        let Some(rows) = self.rows(line) else {
+            return false;
+        };
+        match rows.checkpoint(line) {
+            Some(state) => state.conversion.in_jsx_text(),
+            None => (rows.row(line).and_then(|(_, row)| row.first())).is_some_and(|span| {
+                span.start == 0
+                    && span.kind == TokenKind::Text
+                    && span.flags == limn_tokens::NO_BRACKETS
+            }),
+        }
+    }
+
     /// 补齐所需的行。字节偏移以该段代码起点为基准。
     pub(crate) fn prepare_with(
         &mut self,
@@ -1172,6 +1190,7 @@ pub(crate) fn clip_to_chars(
 
 /// 分析代码块，结果按行排列。
 pub fn highlight_block(language: &'static Language, source: &str) -> Vec<Vec<Token>> {
+    let language = language.rules();
     let text = ropey::Rope::from_str(source);
     let count = text.len_lines();
     let runtime = crate::runtime::has_builtin_rules(language.id)
@@ -1210,4 +1229,17 @@ pub fn highlight_block(language: &'static Language, source: &str) -> Vec<Vec<Tok
     } else {
         vec![Vec::new(); count]
     }
+}
+
+/// 把 `source` 当作 Typst 代码模式（相当于 `#{` 之后的内容）分析，结果按行排列。
+///
+/// 代码模式下的 `let f(x) = ..` 没有前导 `#`，按文档模式分析会全部落为普通文本。这里在代码块前
+/// 加一行 `#{` 进入代码模式，再去掉这一行的结果，其余各行的行号和列偏移与 `source` 一致。
+pub fn highlight_typst_code(source: &str) -> Vec<Vec<Token>> {
+    let Some(language) = crate::find("typst") else {
+        return vec![Vec::new(); source.split('\n').count()];
+    };
+    let mut rows = highlight_block(language, &format!("#{{\n{source}"));
+    rows.remove(0);
+    rows
 }

@@ -521,8 +521,7 @@ impl MarkdownPreview {
         self.drag.session.is_none()
             && shows_handles(app)
             && self.area.contains(x, y)
-            && !self.toc_list.card.contains(x, y)
-            && !self.toc_list.track.contains(x, y)
+            && !app.over_markdown_toc(x, y)
             && !self.drag.is_dismissed(x, y)
     }
 
@@ -548,7 +547,7 @@ impl MarkdownPreview {
         if x < left || x > laid.left + laid.width() {
             return None;
         }
-        let top = area.y + laid.pad - crate::layout::drawn_scroll(self.scroll());
+        let top = area.y + laid.pad - winc_layout::drawn_scroll(self.scroll());
         let y = y - top;
         // 按块的上边缘划分整个纵向范围，块之间的间距归上一块：指针从一段移向下一段时把手
         // 不消失。
@@ -769,7 +768,7 @@ impl MarkdownPreview {
     /// 返回第 `block` 块在屏幕上的上边缘（窗口坐标，逻辑像素，含过渡动画的偏移）。
     pub(crate) fn block_top(&self, block: usize) -> Option<f32> {
         let laid = self.layout.as_ref()?;
-        let y = self.area.y + laid.pad - crate::layout::drawn_scroll(self.scroll())
+        let y = self.area.y + laid.pad - winc_layout::drawn_scroll(self.scroll())
             + laid.tops.get(block)?;
         Some(y + self.motion.as_ref().map_or(0.0, |m| m.offset(block)))
     }
@@ -944,6 +943,15 @@ pub(crate) fn gutter(numbers: f32) -> f32 {
     }
 }
 
+/// 返回正文左侧当前实际占用的辅助列宽度（启用块拖动把手时含把手与折叠槽位，否则仅行号栏宽度）。
+pub(crate) fn left_gutter(app: &App, numbers: f32) -> f32 {
+    if shows_handles(app) {
+        gutter(numbers)
+    } else {
+        numbers
+    }
+}
+
 /// 返回把手方块的左边（窗口坐标）。正文左边是 `left`，左侧预留由 [`gutter`] 给出；
 /// 把手再向左让出 [`HANDLE_LEFT_OFFSET`]，与折叠箭头拉开距离。
 pub(crate) fn handle_left(left: f32, numbers: f32) -> f32 {
@@ -968,6 +976,14 @@ impl App {
     /// 按着把手或正在拖动块时保持按下时的状态：按住期间不重新显示插入按钮和目标块高亮。
     pub(in crate::app) fn track_markdown_drag_hover(&mut self, x: f32, y: f32) {
         if self.pointer.drag == Drag::MarkdownBlock {
+            return;
+        }
+        if !matches!(self.pointer.drag, Drag::None) {
+            if self.preview.markdown.drag.hover.take().is_some()
+                | self.preview.markdown.drag.gutter.take().is_some()
+            {
+                self.request_redraw();
+            }
             return;
         }
         self.preview.markdown.drag.clear_dismissed_if_moved(x, y);
@@ -1178,7 +1194,7 @@ impl App {
         let boundary = geometry.boundary;
         let center = geometry.center
             - (self.preview.markdown.area.y + laid.pad
-                - crate::layout::drawn_scroll(self.preview.markdown.scroll()));
+                - winc_layout::drawn_scroll(self.preview.markdown.scroll()));
         let left = laid.left;
         let target = match element {
             Element::Block(block) => Boundary::Block(block),
@@ -1239,7 +1255,7 @@ impl App {
             return;
         };
         let content =
-            y - (area.y + laid.pad - crate::layout::drawn_scroll(self.preview.markdown.scroll()));
+            y - (area.y + laid.pad - winc_layout::drawn_scroll(self.preview.markdown.scroll()));
         let Some(parsed) = self.preview.markdown.parsed.as_ref() else {
             return;
         };

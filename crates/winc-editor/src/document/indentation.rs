@@ -7,18 +7,35 @@ use winc_i18n::t;
 impl Document {
     /// 返回该文件的一级缩进。
     ///
-    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、语言的默认值。
-    /// 语言的默认值取语言的缩进单位，编辑器默认值给出 `insertSpaces` 为 `false` 时改用 Tab。
+    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、用户在设置中
+    /// 指定的缩进（`editor.insertSpaces` 与 `editor.tabWidth`）、语言的默认值。
     pub fn indent(&self) -> Indent {
         if let Some(indent) = self.indent_override {
             return indent;
         }
-        let found =
-            self.detected_indent
-                .unwrap_or_else(|| match self.editor_defaults().insert_spaces {
-                    Some(false) => Indent::Tabs,
-                    _ => Indent::of_unit(self.highlighter.language().indent_unit),
-                });
+        let found = self.detected_indent.unwrap_or_else(|| {
+            let spaces = self
+                .defaults
+                .user_insert_spaces
+                .or(self.editor_defaults().insert_spaces);
+            let lang = Indent::of_unit(self.highlighter.language().indent_unit);
+            match spaces {
+                Some(false) => Indent::Tabs,
+                Some(true) => {
+                    let width = self.defaults.user_indent_width.unwrap_or(match lang {
+                        Indent::Spaces(n) => n,
+                        Indent::Tabs => 4,
+                    });
+                    Indent::Spaces(width.clamp(1, 8))
+                }
+                None => match lang {
+                    Indent::Spaces(n) => {
+                        Indent::Spaces(self.defaults.user_indent_width.unwrap_or(n).clamp(1, 8))
+                    }
+                    Indent::Tabs => Indent::Tabs,
+                },
+            }
+        });
         self.editorconfig.indent(found).unwrap_or(found)
     }
 
@@ -147,10 +164,15 @@ impl Document {
         let Some(path) = to.or(self.path.as_deref()) else {
             return false;
         };
-        let mut config = editorconfig::lookup(path);
-        if to.is_none() {
-            self.editorconfig = config.clone();
-        }
+        let mut config = if to.is_some() {
+            editorconfig::lookup(path)
+        } else {
+            // 界面线程上不能读远端的配置，沿用打开文件时读到的。
+            if let Some(config) = editorconfig::lookup_ready(path) {
+                self.editorconfig = config;
+            }
+            self.editorconfig.clone()
+        };
         let markdown = self.highlighter.language().id == "markdown";
         (config.trim_trailing_whitespace)
             .get_or_insert(defaults.trim_trailing_whitespace && !markdown);

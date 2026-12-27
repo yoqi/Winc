@@ -9,7 +9,7 @@ use completion::Hint;
 mod display;
 mod edit;
 mod fields;
-pub use edit::{move_server_options, server_settings_span};
+pub use edit::{Backup, CommandConflict, Saved, move_server_options, server_settings_span};
 mod plugins;
 mod proxy;
 mod remote_host;
@@ -32,7 +32,7 @@ pub use display::{
     BackgroundFit, BracketGuides, CursorStyle, RenderWhitespace, SmoothCaret, SplitPosition,
     TextWidth,
 };
-pub use fields::set_settings_sections;
+pub use fields::add_settings_sections;
 pub use plugins::plugins_dir;
 pub use remote_host::{ForwardPort, RemoteHost};
 pub use transfer::{Imported, export_config, import_config};
@@ -40,6 +40,8 @@ pub use transfer::{Imported, export_config, import_config};
 /// [`Config::format_commands`]、[`Config::fix_commands`] 中表示这种语言不用工具的值，配置文件中
 /// 写作 `false`。
 pub const NO_TOOL: &str = "";
+/// `lsp.select` 中表示使用项目目录中找到的服务器的值。
+pub const ENVIRONMENT_SELECT: &str = "environment";
 
 /// 用户配置。
 ///
@@ -63,6 +65,9 @@ pub struct Config {
     pub editor_font_weight: Option<u16>,
     /// 字体支持时把 `->`、`===` 等相邻的符号画成连写的字形，默认为否。
     pub editor_font_ligatures: Option<bool>,
+    /// 编辑区等宽文字启用的 OpenType 字体特性（如 `ss01, zero, -calt, cv01=2`）；
+    /// 终端未设置 `terminal.fontFeatures` 时同样继承此设置。
+    pub editor_font_features: Option<String>,
     /// 代码注释是否使用斜体，默认为是。
     pub editor_italic_comments: Option<bool>,
     /// 按住 Ctrl（macOS 为 ⌘）滚动滚轮时是否缩放编辑区、终端、Markdown 预览、PDF 和图片，
@@ -71,6 +76,8 @@ pub struct Config {
     /// 发送 `.http` 请求后是否把响应显示在请求文件旁边的窗格里（没有分屏时向右拆分），默认为否，
     /// 响应在当前窗格的标签中显示。
     pub http_split_response: Option<bool>,
+    /// 单击定义、实现、用法等位置浮窗中的一项时是否在旁边的窗格打开，默认为是。
+    pub open_places_beside: Option<bool>,
     /// 前台窗格最多同时打开的标签数；超出时关闭最久没有使用的、没有未保存修改且未固定的标签。
     /// 0 或未设置为不限制。可用范围见 [`Config::MAX_TABS_RANGE`]。
     pub max_tabs: Option<usize>,
@@ -109,6 +116,8 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::TAB_WIDTH_RANGE`]。
     pub tab_width: Option<usize>,
+    /// 按 Tab 键缩进时是否使用空格替代制表符（`editor.insertSpaces`）；未设置时按语言默认值。
+    pub insert_spaces: Option<bool>,
     /// 什么时候自动保存修改，默认不保存。
     pub auto_save: Option<AutoSave>,
     /// 热退出：退出时不逐个询问是否保存，未保存的内容在下次启动时恢复，默认为开。
@@ -138,8 +147,8 @@ pub struct Config {
     pub record_recent_files: Option<bool>,
     /// 新建的未命名文件的语言（语言的标识，如 `markdown`）；未设置时为纯文本。
     pub default_language: Option<String>,
-    /// 内置规则认不出的扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）
-    /// → 语言的标识。内置规则认得的扩展名不受影响。
+    /// 扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）→ 语言的标识。
+    /// 优先于内置规则对同一扩展名的识别。
     pub extension_languages: BTreeMap<String, String>,
     /// 向空的未命名纯文本文档粘贴时是否按内容识别语言，默认为是。
     pub detect_language_on_paste: Option<bool>,
@@ -154,7 +163,7 @@ pub struct Config {
     /// 已经打开了目录的窗口里再打开另一个目录时，`true` 在新窗口打开，`false` 在此窗口打开
     /// （替换当前目录）；没写时每次询问。
     ///
-    /// 提示框上勾选「不再询问」后写入当时的选择。
+    /// 提示框上勾选「不再询问」后写入当时的选择，可在设置中修改或恢复为每次询问。
     pub open_folder_in_new_window: Option<bool>,
     /// 从窗口外（系统、命令行、「打开」面板）打开不在任何窗口目录中的文件时，是否不加入当前
     /// 窗口，改在没有打开目录的窗口或新窗口中打开，默认为否。在某个窗口目录中的文件总是在该窗口
@@ -175,6 +184,8 @@ pub struct Config {
     pub mark_unsaved_changes: Option<bool>,
     /// 鼠标滚轮每滚一格平滑地滑到位，而不是立即跳到，默认为是。
     pub smooth_scrolling: Option<bool>,
+    /// 鼠标滚轮每格滚动距离的倍数，默认为 1。
+    pub mouse_wheel_scroll_sensitivity: Option<f32>,
     /// 光标移动时滑到新位置的方式，默认为不播放动画。
     pub smooth_caret_movement: Option<SmoothCaret>,
     /// 编辑区和差异视图中光标的形状，默认为竖线；开启 Vim 模式时只用于插入模式。
@@ -194,8 +205,10 @@ pub struct Config {
     pub render_control_characters: Option<bool>,
     /// 在错误和警告所在行的行尾显示说明，并为该行铺一层浅色，默认为否。
     pub inline_diagnostics: Option<bool>,
-    /// 悬停说明和诊断卡片优先放在所在行的上方，上方放不下时放在下方，默认为否。
+    /// 悬停卡片优先放在所在行的上方，上方放不下时放在下方，默认为否。
     pub hover_above: Option<bool>,
+    /// 指针停在图片路径上时预览本地或工作区中的图片，默认为否。
+    pub preview_images_on_hover: Option<bool>,
     /// 在颜色字面量（`#rrggbb`、`rgb()`、`hsl()` 等）之前显示该颜色的色块，默认为是。
     pub color_decorators: Option<bool>,
     /// 显示长行参考线的列：每一项 N 在第 N 列之后（距行首 N 个字符宽处）画一条竖线；为空时不显示。
@@ -206,6 +219,8 @@ pub struct Config {
     pub bracket_pair_colorization: Option<bool>,
     /// 自定义按词移动与双击选词的分词符集合；未设置或为空时使用内置规则。
     pub word_separators: Option<String>,
+    /// 编辑区缩进参考线：`true` 显示全部，`"active"` 只显示光标所在块，`false` 不显示；默认为全部。
+    pub indent_guides: Option<BracketGuides>,
     /// 竖向括号对引导线：`false` 不显示，`"active"` 只显示光标所在的括号对，`true` 显示所有
     /// 括号对；默认为不显示。
     pub bracket_pair_guides: Option<BracketGuides>,
@@ -217,19 +232,28 @@ pub struct Config {
     pub highlight_active_bracket_pair: Option<bool>,
     /// 差异单栏显示：新旧内容上下排列，默认为否（左右并排）。
     pub diff_inline: Option<bool>,
-    /// 差异中较长的未更改内容折叠为一行，默认为是；关闭后差异打开时就是全部展开的。
+    /// 并排的差异在每处改动较短的一侧留空，使未更改的行左右始终在同一排，默认为否（只在视口中线
+    /// 附近对齐）；单栏显示时不起作用。
+    pub diff_align_unchanged: Option<bool>,
+    /// 差异中较长的未更改内容折叠为一行，默认为是，关闭后差异打开时就是全部展开的。
     pub diff_collapse_unchanged: Option<bool>,
     /// 差异按缩进启发式切分纯新增/纯删除，默认为是（与 `git diff --indent-heuristic` 一致）。
     pub diff_indent_heuristic: Option<bool>,
-    /// 在行号栏显示行号，默认为是；关闭后折叠箭头、书签和改动标记仍然显示。
+    /// 在行号栏显示行号，默认为是，关闭后折叠箭头、书签和改动标记仍然显示。
     pub line_numbers: Option<bool>,
     /// 显示窗口底部的状态栏，默认为是。
     pub status_bar: Option<bool>,
-    /// 编辑器的标签按文件名加宽、显示完整的文件名，默认为是；关闭后标签有最大宽度，过长的文件名
+    /// 编辑器的标签按文件名加宽、显示完整的文件名，默认为是，关闭后标签有最大宽度，过长的文件名
     /// 截短。
     pub full_tab_names: Option<bool>,
+    /// 在标签栏最左侧显示后退和前进按钮，默认为是。
+    pub tab_bar_navigation: Option<bool>,
+    /// 在编辑器标签页上显示关闭按钮，默认为是。
+    pub tab_action_close_visibility: Option<bool>,
     /// 双击编辑器的标签时关闭该标签，不再用于保留预览标签，默认为否。
     pub close_tab_on_double_click: Option<bool>,
+    /// 单击当前标签时开始重命名其文件，默认为是，关闭后仍可在标签菜单中选择「重命名…」。
+    pub rename_on_tab_click: Option<bool>,
     /// 双击标签栏的空白处时新建未命名文件，默认为否；为否时与标题栏的其余空白处一样，按系统
     /// 设置缩放或最小化窗口。
     pub new_file_on_double_click: Option<bool>,
@@ -268,8 +292,7 @@ pub struct Config {
     /// Markdown 预览中文件开头的 front matter 是否排成一键一行的两列表，默认为否：键作表头、值在
     /// 第二行。
     pub markdown_front_vertical: Option<bool>,
-    /// Markdown 预览左侧是否显示标题目录（每个标题一条横线，鼠标停留时展开为标题列表），默认
-    /// 为是。
+    /// Markdown 预览左侧是否显示标题目录（每个标题一条横线，鼠标停留时展开为标题列表），默认为是。
     pub markdown_outline: Option<bool>,
     /// Markdown 预览是否为标题显示层级编号（1、1.1、1.1.1），默认为否：标题、标题目录和
     /// `[TOC]` 目录中显示，原文不变。
@@ -299,12 +322,17 @@ pub struct Config {
     ///
     /// 关闭后仍可从菜单「检查更新…」手动检查。
     pub update_auto_check: Option<bool>,
+    /// 是否发送轻量匿名统计（每天最多一次，只含随机标识、版本、系统环境与启动耗时区间，不含个人
+    /// 数据、路径或文档内容），默认为是。
+    ///
+    /// 关闭后停止后续上报并保留本地随机标识，重新开启时继续复用，不会重复计入新安装；设置环境
+    /// 变量 `DO_NOT_TRACK=1` 或 `WINC_TELEMETRY=0` 同样禁用。
+    pub telemetry_enabled: Option<bool>,
     /// 在文件树里拖动文件或目录时是否先确认，默认为是。
     ///
-    /// 提示框上勾选「不再询问」后写成 `false`。
+    /// 提示框上勾选「不再询问」后写成 `false`，可在设置中重新打开。
     pub confirm_drag_and_drop: Option<bool>,
-    /// 文件树、Git 改动列表和历史提交的文件列表是否把连续的单子目录合并显示为一行；未设置时
-    /// 合并。
+    /// 文件树、Git 改动列表和历史提交的文件列表是否把连续的单子目录合并显示为一行；未设置时合并。
     pub compact_folders: Option<bool>,
     /// 在文件树中单击文件时是否在预览标签中打开；未设置时为否。
     pub preview_on_click: Option<bool>,
@@ -366,12 +394,21 @@ pub struct Config {
     ///
     /// 可用范围同 [`Config::EDITOR_SIZE_RANGE`]。
     pub terminal_size: Option<f32>,
+    /// 终端行高与字号之比；未设置时为 20/13，即 13 号字配 20 像素的行高。
+    ///
+    /// 行高为字号乘该值后取整到整像素。可用范围同 [`Config::LINE_HEIGHT_RANGE`]。
+    pub terminal_line_height: Option<f32>,
     /// 终端文字的字重；未设置时跟随编辑区字重（[`Config::editor_font_weight`]）。
     ///
     /// 可用范围见 [`Config::FONT_WEIGHT_RANGE`]。
     pub terminal_font_weight: Option<u16>,
+    /// 终端文字启用的 OpenType 字体特性（写法同 [`Config::editor_font_features`]）；
+    /// 未设置时跟随编辑区字体特性。
+    pub terminal_font_features: Option<String>,
     /// 程序未指定时使用的终端光标形状，默认为方块。
     pub terminal_cursor_style: Option<CursorStyle>,
+    /// 终端的外观配色（`auto` 跟随主题、`light` 浅色、`dark` 深色），默认跟随主题。
+    pub terminal_theme: Option<ThemeChoice>,
     /// 程序未指定时终端光标是否闪烁，默认为是。
     pub terminal_cursor_blinking: Option<bool>,
     /// 终端回滚缓冲的行数。
@@ -387,6 +424,8 @@ pub struct Config {
     /// 终端运行的程序和参数，以空白分隔（如 `wsl.exe -d Ubuntu`）。未设置时运行系统默认的 shell；
     /// 打开的目录位于 WSL 发行版中时进入对应的发行版。
     pub terminal_shell: Option<String>,
+    /// 列在本机 shell 菜单中的自定义 shell：名称和启动命令，命令写法同 `terminal_shell`。
+    pub terminal_shells: BTreeMap<String, String>,
     /// 没有打开目录时新终端的启动目录：绝对路径，或以 `~` 开头、相对于用户主目录的路径。未设置、
     /// 写法不符或目录不存在时从用户主目录启动。打开了目录时新终端从该目录启动。
     pub terminal_start_folder: Option<String>,
@@ -396,6 +435,8 @@ pub struct Config {
     pub terminal_mark_errors: Option<bool>,
     /// 关闭还有程序在运行的终端标签前是否先确认，默认为是。
     pub terminal_confirm_close: Option<bool>,
+    /// 重新打开目录时，是否恢复上次的终端标签和工作目录，默认为是；关闭时从当前项目目录启动新终端。
+    pub terminal_restore_session: Option<bool>,
     /// 重新打开目录时，终端是否先显示上次最近的输出，默认为是。输出保存在状态文件旁。
     pub terminal_restore_output: Option<bool>,
     /// 用户自己没设提示符时，终端里换成 winc 的提示符（目录、Git 分支、上一条命令的成败），ls 带
@@ -428,6 +469,13 @@ pub struct Config {
     pub remote_local_folders: BTreeMap<String, String>,
     /// 远端的仓库没有设置提交者的姓名或邮箱时，是否用本机 Git 配置中的补上，默认为否。
     pub remote_git_identity: Option<bool>,
+    /// 所有远端主机默认的安装目录（如 `~/.local/share/winc-server`），放服务程序和其下 `shell`
+    /// 中的 shell 集成脚本，单台主机在 `remote.hosts` 中的 `serverDir` 优先；未设置时使用
+    /// `~/.winc-server`。
+    pub remote_server_dir: Option<String>,
+    /// 所有远端主机默认的环境变量，与单台主机在 `remote.hosts` 中的 `env` 合并，同名时以
+    /// 单台主机的为准。
+    pub remote_env: BTreeMap<String, String>,
     /// 各台远端主机的设置，键是连接时输入的主机写法，见 [`RemoteHost`]。
     pub remote_hosts: BTreeMap<String, RemoteHost>,
     /// 键位方案：`idea`、`vscode` 或 `eclipse`；没写时用 `idea`。
@@ -450,8 +498,16 @@ pub struct Config {
     pub system_proxy: Option<bool>,
     /// 联网命令使用的自定义代理地址。无效地址只保留供修改，不用于联网。
     pub network_proxy: Option<String>,
+    /// 用户自己的 `git` 命令是否使用代理设置，默认为是，关闭时这些命令不设代理。
+    pub network_proxy_git: Option<bool>,
+    /// 提交信息的 AI 请求是否使用代理设置，默认为是。
+    pub network_proxy_ai: Option<bool>,
     /// 是否在光标所在行的末尾淡淡地显示最后修改这一行的作者、时间和提交说明，默认为是。
     pub git_inline_blame: Option<bool>,
+    /// 鼠标悬停在行尾追溯信息上弹出提交详情卡片的延迟（毫秒），默认见
+    /// [`Config::GIT_INLINE_BLAME_HOVER_DELAY`]，可用范围见
+    /// [`Config::GIT_INLINE_BLAME_HOVER_DELAY_RANGE`]。
+    pub git_inline_blame_hover_delay: Option<u64>,
     /// 是否在提交视图的更改下方列出最近的提交和提交图，默认为否。
     pub git_commit_history: Option<bool>,
     /// 是否在提交视图中显示各文件和各组的增删行数，默认为是。
@@ -464,6 +520,8 @@ pub struct Config {
     /// 自建平台的域名（小写）→ 平台（`github`、`gitlab`、`bitbucket`、`gitea`），决定提交、分支的
     /// 网页链接怎么写；没写的域名按名字判断。
     pub git_forges: BTreeMap<String, String>,
+    /// 提交视图的更改列表是否按目录树显示，默认为否（平铺显示）。
+    pub git_commit_tree: Option<bool>,
     /// 提交视图是否使用暂存区视图（按暂存区分组，提交暂存区的内容），默认为否，用勾选决定提交的
     /// 内容。
     pub git_staging_area: Option<bool>,
@@ -475,6 +533,9 @@ pub struct Config {
     /// 在打开的目录下查找仓库的层数，默认见 [`Config::REPOSITORY_SCAN_DEPTH`]，可用范围见
     /// [`Config::REPOSITORY_SCAN_DEPTH_RANGE`]。
     pub repository_scan_depth: Option<usize>,
+    /// 忽略的 Git 仓库路径（`git.ignoredRepositories`），支持绝对路径和 `.gitignore` 写法的相对模式；
+    /// 项目配置中的规则追加在用户配置之后。
+    pub git_ignored_repositories: Vec<String>,
     /// 新建工作树的存放目录，按仓库分开：`<目录>/<仓库名>/<分支名>`。
     ///
     /// 开头的 `~/` 指仓库所在系统（本机或 WSL 发行版）中用户的主目录，相对路径相对于主工作树。
@@ -501,7 +562,8 @@ pub struct Config {
     pub ai_model: Option<String>,
     /// 随请求发送的推理强度，可用的值由模型决定；未设置时不发送。
     pub ai_reasoning_effort: Option<String>,
-    /// 接口的密钥；不需要认证的接口（如本地部署的模型）不设置。
+    /// 写在配置文件中的接口密钥。设置页把密钥保存在系统凭据存储中，那里没有时才使用本项；不需要
+    /// 认证的接口（如本地部署的模型）两处都不设置。
     pub ai_api_key: Option<String>,
     /// 等待模型响应的最长时间（秒），默认 [`Config::AI_TIMEOUT`]，可用范围见
     /// [`Config::AI_TIMEOUT_RANGE`]。
@@ -530,14 +592,21 @@ pub struct Config {
     pub format_commands: BTreeMap<String, String>,
     /// 保存时先修复（在格式化之前），默认为否。
     pub fix_on_save: Option<bool>,
+    /// 保存时由语言服务器整理导入（在修复之后、格式化之前），默认为否。
+    pub organize_imports_on_save: Option<bool>,
     /// 各语言的修复命令，键是语言的 id。
     ///
     /// 没写的语言自动选择工具，值为 [`NO_TOOL`] 的语言不修复。
     pub fix_commands: BTreeMap<String, String>,
-    /// 是否启用语言服务器模块（为打开的文件提供语言服务器），默认为否。
+    /// 是否启用语言服务器。没有写明时，有插件或设置提供服务器即启用。
     pub lsp_enabled: Option<bool>,
     /// 是否启用插件模块，默认为否。
     pub plugins_enabled: Option<bool>,
+    /// 是否启用调试。没有写明时，有插件或设置提供调试适配器即启用。调试在终端中运行程序，须同时启用
+    /// 终端模块。
+    pub debug_enabled: Option<bool>,
+    /// 各调试适配器在本机的命令，键是调试配置中 `type` 的值。
+    pub debug_adapters: BTreeMap<String, String>,
     /// 插件是否启用，按插件标识保存。项目中的值只在当前项目生效。
     pub plugins_active: BTreeMap<String, bool>,
     /// 插件设置的用户值，按插件和设置标识保存。
@@ -551,13 +620,22 @@ pub struct Config {
     pub lsp_auto_start: Option<bool>,
     /// 是否显示语言服务器的内联提示（类型、参数名等），默认为是。
     pub lsp_inlay_hints: Option<bool>,
+    /// 是否在状态栏显示问题面板的开关，默认为否。
+    pub lsp_problems: Option<bool>,
+    /// 语言服务器初始化握手的最长等待秒数，默认 15 秒，范围见
+    /// [`Config::LSP_INITIALIZE_TIMEOUT_RANGE`]。
+    pub lsp_initialize_timeout: Option<u64>,
     /// 按语言标识指定的语言服务器命令，同时运行的多个服务器按顺序排列。列表为空的语言不启动
     /// 服务器，配置文件中写作 `false`。
     ///
     /// 第一项为主服务器：只能取一个结果的请求先交给它。
     pub lsp_commands: BTreeMap<String, Vec<crate::LspCommand>>,
+    /// 项目按语言选用的服务器程序名（只在项目配置中读取）。
+    pub lsp_select: BTreeMap<String, String>,
     /// 各语言服务器的设置，键是服务器的程序名（不含扩展名，如 `rust-analyzer`）。
     pub lsp_servers: BTreeMap<String, LspServer>,
+    /// 窗口的标识色（`window.color`，只在项目配置中读取），用 `0xRRGGBB` 保存。
+    pub window_color: Option<u32>,
 }
 
 /// 一个语言服务器的设置（`lsp.servers` 中的一项）。内容按服务器自己的文档书写，原样交给服务器。
@@ -721,17 +799,21 @@ pub enum TreeSortOrder {
     Name,
     /// 目录在前，同类按修改时间倒序（最近修改的在前），时间相同时按名称自然排序。
     Modified,
+    /// 目录在前（按名称自然排序），随后文件按扩展名自然排序（不区分大小写，无扩展名的空扩展名
+    /// 组在前），同组按名称自然排序。
+    Type,
 }
 
 impl TreeSortOrder {
     /// 全部取值，按设置菜单中的顺序排列。
-    pub const ALL: [Self; 2] = [Self::Name, Self::Modified];
+    pub const ALL: [Self; 3] = [Self::Name, Self::Modified, Self::Type];
 }
 
 /// 复制路径时用的分隔符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathSeparator {
-    /// 保持路径原有的分隔符：本机路径用系统的写法，远端和 WSL 路径用 `/`。
+    /// 保持路径原有的分隔符：本机的路径和 Windows 主机上的绝对路径用系统的写法，其他远端和 WSL
+    /// 路径用 `/`。
     #[default]
     Auto,
     /// 全部写成 `/`。
@@ -912,7 +994,7 @@ pub struct VimMapping {
     pub mode: VimMapMode,
     /// 左侧的按键，按键记法。
     pub keys: String,
-    /// 右侧：按键记法，或命令的英文名。
+    /// 右侧：按键记法，或命令的英文名或界面上的名称。
     pub to: String,
 }
 
@@ -927,6 +1009,11 @@ pub enum ThemeChoice {
     Light,
 }
 
+impl ThemeChoice {
+    /// 全部选项（跟随 / 浅色 / 深色）。
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Auto, ThemeChoice::Light, ThemeChoice::Dark];
+}
+
 impl Config {
     /// 编辑区字号的合法范围（点）。
     ///
@@ -938,6 +1025,8 @@ impl Config {
     /// 留出约 0.2 个字号的间隙。上限 2 即双倍行距，取自调参：一屏的行数已降到默认的约 77%。
     /// 超出范围的值在读入时忽略并报告。
     pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.2..=2.0;
+    /// 鼠标滚轮每格滚动距离倍数的合法范围。
+    pub const WHEEL_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=5.0;
     /// 界面字号的合法范围（点）。
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
@@ -989,6 +1078,14 @@ impl Config {
     ///
     /// 超出范围的值在读入时忽略并报告；上限取自调参，更长的等待与服务失去响应无异。
     pub const AI_TIMEOUT_RANGE: std::ops::RangeInclusive<f32> = 10.0..=600.0;
+    /// 行尾 Git Blame 悬浮卡片显示延迟的默认值（毫秒）。
+    pub const GIT_INLINE_BLAME_HOVER_DELAY: u64 = 900;
+    /// 行尾 Git Blame 悬浮卡片显示延迟的合法范围（毫秒）。
+    pub const GIT_INLINE_BLAME_HOVER_DELAY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=5000.0;
+    /// 语言服务器初始化握手的默认最长等待时间（秒）。
+    pub const LSP_INITIALIZE_TIMEOUT: u64 = 15;
+    /// 语言服务器初始化超时秒数的合法范围（5 到 600 秒）。
+    pub const LSP_INITIALIZE_TIMEOUT_RANGE: std::ops::RangeInclusive<f32> = 5.0..=600.0;
     /// 查找仓库的默认层数：覆盖「目录 / 分组 / 项目」这样的常见结构；扫描在后台进行，有目录项总数
     /// 的上限，较深的层数不会拖慢界面。
     pub const REPOSITORY_SCAN_DEPTH: usize = 3;
@@ -1176,9 +1273,18 @@ impl Config {
             let old = old.and_then(Json::as_object);
             // 没有修改、新位置上也没有的项按从旧位置读入的值写出。
             let moved = |field: &Field| {
-                let root = root.filter(|_| !changed(field))?;
-                moved_from(root, name, field.key)?;
-                (field.write)(self)
+                let old = moved_from(root?, name, field.key)?;
+                if changed(field) {
+                    return None;
+                }
+                let mut disk = Config::default();
+                (field.read)(
+                    &mut disk,
+                    old,
+                    field.key,
+                    &mut problem::Pending::default().root(),
+                );
+                Some((field.write)(&disk).unwrap_or_else(|| old.clone()))
             };
             let mut items: Vec<(&str, Json)> = fields
                 .iter()
@@ -1289,6 +1395,7 @@ impl Config {
         self.ai_api_key.is_some()
             || !self.ai_headers.is_empty()
             || self.network_proxy.is_some()
+            || !self.remote_env.is_empty()
             || command_env(&self.lsp_commands)
             || self.lsp_servers.values().any(|server| {
                 !server.env.is_empty()
@@ -1310,6 +1417,7 @@ impl Config {
     /// # Errors
     ///
     /// 原文件无法读取、命令编辑与磁盘上的修改冲突、备份失败、目录创建失败或写入失败时返回错误。
+    /// 命令编辑的冲突可由 [`CommandConflict::of`] 取出。
     pub fn save_to(&self, path: &Path, base: &Config) -> std::io::Result<Saved> {
         let old = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -1331,7 +1439,8 @@ impl Config {
                 } else {
                     source
                 };
-                let edited = edit::prepare_command_save(self, base, root, source)?;
+                let edited = edit::prepare_command_save(self, base, root, source)
+                    .map_err(|e| edit::CommandConflict::wrap(&e, source))?;
                 let servers = if edited.is_none() {
                     edit::merge_lsp_server_settings(self, base, root)?
                 } else {
@@ -1357,26 +1466,6 @@ impl Config {
         }
         Ok(Saved { config, backup })
     }
-}
-
-/// [`Config::save_to`] 的结果。
-#[derive(Debug, PartialEq)]
-pub struct Saved {
-    /// 写入后文件中的配置：修改过的项是新值，其余项取自文件，可能刚在其他位置被手动修改过。
-    ///
-    /// 调用方改用写入后的配置，并以它作为下次写回时的 `base`。
-    pub config: Config,
-    /// 写入前另存的原文件：位置和原因；没有另存时为 `None`。
-    pub backup: Option<Backup>,
-}
-
-/// 写回之前另存的原文件（同目录下的 `config.json.bak`）。
-#[derive(Debug, PartialEq)]
-pub struct Backup {
-    /// 另存的位置。
-    pub path: PathBuf,
-    /// 原文件可以解析且含有注释时为真，普通保存会丢失注释。原文件无法解析时为假。
-    pub comments: bool,
 }
 
 /// 返回用户级配置文件的路径；无法确定用户目录时返回 `None`。

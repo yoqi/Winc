@@ -2,6 +2,34 @@
 
 use crate::lang::Language;
 
+/// `erlang` 的元数据。
+pub(in crate::lang) static ERLANG: Language = Language {
+    id: "erlang",
+    name: "Erlang",
+    extensions: &["erl", "hrl", "escript"],
+    file_names: &["rebar.config", "rebar.lock"],
+    interpreters: &["escript"],
+    limn: Some(limn::lang::erlang),
+    line_comments: &["%"],
+    single_quote_string: true,
+    indent_after: &['{', '(', '['],
+    ..crate::lang::DEFAULT
+};
+
+/// `fish` 的元数据。
+pub(in crate::lang) static FISH: Language = Language {
+    id: "fish",
+    name: "Fish",
+    extensions: &["fish"],
+    interpreters: &["fish"],
+    limn: Some(limn::lang::fish),
+    line_comments: &["#"],
+    single_quote_string: true,
+    backtick_string: true,
+    indent_after: &['{'],
+    ..crate::lang::DEFAULT
+};
+
 /// `fortran` 的元数据。
 pub(in crate::lang) static FORTRAN: Language = Language {
     id: "fortran",
@@ -462,35 +490,6 @@ pub(in crate::lang) static LESS: Language = Language {
     name_chars: &['-'],
     name_sigils: &['-', '@'],
     indent_after: &['{'],
-    indent_unit: "  ",
-    ..crate::lang::DEFAULT
-};
-
-/// `liquid` 的元数据。
-pub(in crate::lang) static LIQUID: Language = Language {
-    id: "liquid",
-    name: "Liquid",
-    extensions: &["liquid"],
-    limn: Some(limn::lang::liquid),
-    block_comments: &[("{% comment %}", "{% endcomment %}"), ("<!--", "-->")],
-    names_in_strings: true,
-    name_chars: &['-'],
-    indent_after: &['{'],
-    tag_indent: true,
-    indent_unit: "  ",
-    ..crate::lang::DEFAULT
-};
-
-/// `llvm` 的元数据。
-pub(in crate::lang) static LLVM: Language = Language {
-    id: "llvm",
-    name: "LLVM IR",
-    extensions: &["ll"],
-    limn: Some(limn::lang::llvm),
-    line_comments: &[";"],
-    name_chars: &['.'],
-    name_sigils: &['%', '@'],
-    indent_after: &['{', '(', '['],
     indent_unit: "  ",
     ..crate::lang::DEFAULT
 };

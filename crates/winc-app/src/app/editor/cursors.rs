@@ -1,12 +1,13 @@
 //! 多光标与列选择的界面命令：在上下行添加光标、添加下一处匹配、选中全部匹配、在行尾添加光标、
 //! 光标撤销、键盘列选择、把查找结果转为选区、只保留主光标，以及 `⌥` 单击添加光标、`⌥` 拖动
-//! 添加选区、`⇧⌥` 拖动（或中键拖动）进行列选择。
+//! 添加选区、`⇧⌥` 拖动（或中键拖动）进行列选择。IDEA 方案中 `⌥` 拖动也进行列选择。
 //!
 //! 多个选区的数据和在各选区上执行编辑命令见 `winc_editor` 的 `cursors` 模块。
 
 use winc_i18n::t;
 
 use super::*;
+use crate::app::diff::SelectUnit;
 
 impl App {
     /// 在最上方光标的上一行添加光标（`⌥⌘↑`）；`down` 为真时在最下方光标的下一行添加（`⌥⌘↓`）。
@@ -127,8 +128,20 @@ impl App {
         true
     }
 
-    /// `⌥` 拖动：从按下处 `origin`（字符偏移）选到鼠标所在处，作为新增的选区；其余选区不变。
-    pub(in crate::app) fn drag_add_selection(&mut self, x: f32, y: f32, origin: usize) {
+    /// 按住 `⌥` 拖动是否进行列选择：只在 IDEA 方案中如此，其他方案中添加一个选区。
+    pub(in crate::app) fn alt_drag_selects_columns() -> bool {
+        winc_keymap::current_preset() == winc_keymap::Preset::Idea
+    }
+
+    /// `⌥` 拖动：从按下时选中的 `origin`（起点，终点）按 `unit` 选到鼠标所在处，作为新增的选区，
+    /// 其余选区不变。
+    pub(in crate::app) fn drag_add_selection(
+        &mut self,
+        x: f32,
+        y: f32,
+        unit: SelectUnit,
+        origin: (usize, usize),
+    ) {
         let t = self.layout.text;
         let scrolled = self.scroll_while_dragging(Some(x), y);
         if let Some(pos) = self.pos_at(
@@ -136,7 +149,8 @@ impl App {
             y.clamp(t.y, (t.bottom() - 1.0).max(t.y)),
         ) && let Some(doc) = self.editor.active_mut()
         {
-            doc.set_primary(Selection::new(origin, pos));
+            let (anchor, head) = unit.extend(doc.text(), origin, pos);
+            doc.set_primary(Selection::new(anchor, head));
         }
         if scrolled {
             self.clamp_scroll();
@@ -169,24 +183,36 @@ impl App {
         self.cursors_changed();
     }
 
+    /// `⌥` 双击、三击：把 `pos`（字符偏移）处的词或整行添加为选区，继续按住拖动时按 `unit` 扩展。
+    pub(in crate::app) fn add_selection_at(&mut self, pos: usize, unit: SelectUnit) {
+        let Some(doc) = self.text_document() else {
+            return;
+        };
+        let origin = unit.around(doc.text(), pos);
+        doc.add_selection(Selection::new(origin.0, origin.1));
+        self.cursors_changed();
+        self.start_text_drag(Drag::AddSelect { unit, origin });
+    }
+
     /// 返回窗口坐标 (`x`, `y`)（逻辑像素）处的（行，显示列），用于列选择。
     ///
     /// 列按鼠标横坐标计算，可以超过行尾；位置在最后一行之下时取最后一行。
     /// 自动换行时换算为整行中的显示列，列选择以整行为单位。
-    pub(in crate::app) fn line_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+    pub(in crate::app) fn line_at_units(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let doc = self.editor.active()?;
         let t = self.layout.text;
         let row = (f64::from((y - t.y) / self.fonts.line_height) + doc.scroll_line)
             .floor()
             .max(0.0) as usize;
         let row = row.min(doc.row_count().saturating_sub(1));
-        let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
-            .round()
-            .max(0.0) as usize;
+        let units = self
+            .metrics
+            .text_x(t.x + self.text_pad() - doc.scroll_x)
+            .units(x);
         if doc.is_wrapping() {
-            return Some(doc.column_in_row(row, cell, self.editor.active_tab_width()));
+            return Some(doc.column_in_row_units(row, units, self.editor.active_tab_width()));
         }
-        Some((doc.line_of_row(row), cell))
+        Some((doc.line_of_row(row), units))
     }
 
     /// 处理列选择的拖动：从按下处 `anchor`（行，显示列）选到鼠标所在处；拖出边缘时自动滚动。
@@ -194,12 +220,12 @@ impl App {
         let t = self.layout.text;
         let scrolled = self.scroll_while_dragging(Some(x), y);
         let tab_width = self.editor.active_tab_width();
-        if let Some(head) = self.line_cell_at(
+        if let Some(head) = self.line_at_units(
             x.clamp(t.x, t.right()),
             y.clamp(t.y, (t.bottom() - 1.0).max(t.y)),
         ) && let Some(doc) = self.editor.active_mut()
         {
-            doc.select_columns(anchor, head, tab_width);
+            doc.select_columns_units(anchor, head, tab_width);
         }
         self.tell_cursors_capped();
         if scrolled {

@@ -70,6 +70,45 @@ fn a_project_file_opens_its_folders_and_records_changes() {
     assert_eq!(session.project.as_deref(), Some(file.as_path()));
     assert_eq!(app.state.recent.first(), Some(&file));
 
+    // 拖动附加顶层目录可重排顺序并写回项目文件，主目录位置与磁盘路径不变。
+    let extra_row = app
+        .editor
+        .workspace
+        .as_ref()
+        .unwrap()
+        .row_of(&extra)
+        .unwrap();
+    let docs_row = app
+        .editor
+        .workspace
+        .as_ref()
+        .unwrap()
+        .row_of(&docs)
+        .unwrap();
+    let tree = app.layout.tree;
+    let from_y = tree.y + (extra_row as f32 + 0.5) * winc_theme::TREE_ROW;
+    let to_y = tree.y + (docs_row as f32 + 0.1) * winc_theme::TREE_ROW;
+    let x = tree.x + 24.0;
+    app.panels.tree.drag = Some(crate::app::TreeDrag::new(
+        app.editor.workspace.as_ref().unwrap(),
+        extra_row,
+        (x, from_y),
+    ));
+    app.drag_tree_item(x, to_y);
+    assert!(app.tree_dragging().unwrap().folder_insert.is_some());
+    assert_eq!(app.tree_dragging().unwrap().target, None);
+    app.release_tree_item();
+    assert_eq!(app.editor.root(), Some(main.as_path()));
+    assert_eq!(app.extra_folders(), [extra.clone(), docs.clone()]);
+    let reordered = winc_config::read_project(&file).unwrap();
+    let paths: Vec<_> = reordered
+        .iter()
+        .map(|f| winc_config::files::canonicalize(&f.path).unwrap())
+        .collect();
+    assert_eq!(paths, [main.clone(), extra.clone(), docs.clone()]);
+    assert_eq!(reordered[2].name.as_deref(), Some("文档"));
+    assert!(docs.is_dir() && extra.is_dir());
+
     // 移除到只剩打开的目录：名字仍是项目的。
     app.remove_folder(&docs);
     app.remove_folder(&extra);
@@ -108,6 +147,30 @@ fn foreign_project_files_open_read_only() {
     let saved = winc_config::read_project(&main.join("team.winc-project")).unwrap();
     assert_eq!(saved.len(), 3);
     for dir in [&main, &docs, &extra] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 项目文件列出的目录不可用时，打开项目和增减其他目录都不把它从文件中删除。
+#[test]
+fn unavailable_folders_stay_in_the_project_file() {
+    let main = canonical(sample_folder("project-kept-main"));
+    let extra = canonical(sample_folder("project-kept-extra"));
+    let file = main.join("team.winc-project");
+    let gone = "{ \"path\": \"../project-kept-gone\", \"name\": \"web\" }";
+    let text = format!("{{\n    \"folders\": [{{ \"path\": \".\" }}, {gone}]\n}}\n");
+    std::fs::write(&file, &text).unwrap();
+
+    let mut app = blank_app(false);
+    app.open_path(&main);
+    app.open_from_outside(&file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+    app.add_folder(&extra);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(gone), "{saved}");
+    assert!(saved.contains("project-kept-extra"), "{saved}");
+    for dir in [&main, &extra] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

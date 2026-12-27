@@ -116,10 +116,18 @@ enum Frame {
 enum Span {
     /// 强调：结束标签名和标记（`**`、`*`、`~~`）。
     Mark(String, &'static str),
-    Code,
+    /// 行内代码：结束标签名。
+    Code(String),
     Link(String),
     /// 不改变样式的标签（如 `<b style="font-weight:normal">`），仅用于配对。
     Plain(String),
+}
+
+struct MathCapture {
+    display: bool,
+    in_annotation: bool,
+    tex: String,
+    script: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +150,12 @@ struct Writer {
     table: Option<Table>,
     /// 位于内容不输出的元素中的层数。
     skip: usize,
+    /// 位于 `KaTeX` `.katex-display` 块级公式容器中的 `<span>` 嵌套层数。
+    katex_display_depth: usize,
+    /// 位于 `KaTeX` `.katex-html` 视觉渲染副本中的 `<span>` 嵌套层数（跳过以免重复输出）。
+    katex_html_depth: usize,
+    /// 正在读取的 `MathML` `<math>` 或 `MathJax` `<script type="math/tex">` 公式。
+    math: Option<MathCapture>,
     /// 见 [`Converted::plain`]。
     plain: String,
 }
@@ -157,12 +171,63 @@ struct Table {
 
 impl Writer {
     fn open(&mut self, name: &str, attrs: &str) {
+        if self.katex_html_depth > 0 {
+            if name == "span" {
+                self.katex_html_depth += 1;
+            }
+            return;
+        }
+        if let Some(math) = self.math.as_mut() {
+            if !math.script
+                && name == "annotation"
+                && attr(attrs, "encoding")
+                    .is_none_or(|enc| enc.to_ascii_lowercase().contains("tex"))
+            {
+                math.in_annotation = true;
+            }
+            return;
+        }
+        if self.skip == 0
+            && name == "script"
+            && let Some(kind) = attr(attrs, "type")
+        {
+            let lower = kind.to_ascii_lowercase();
+            if lower.starts_with("math/tex") {
+                self.math = Some(MathCapture {
+                    display: lower.contains("mode=display"),
+                    in_annotation: true,
+                    tex: String::new(),
+                    script: true,
+                });
+                return;
+            }
+        }
         // 只按同类的开始、结束标签计层数，其中的其他标签不计入。
         if is_skipped(name) {
             self.skip += 1;
             return;
         }
         if self.skip > 0 {
+            return;
+        }
+        if name == "span" {
+            if has_class(attrs, "katex-html") {
+                self.katex_html_depth = 1;
+                return;
+            }
+            if self.katex_display_depth > 0 || has_class(attrs, "katex-display") {
+                self.katex_display_depth += 1;
+            }
+        }
+        if name == "math" {
+            let display = self.katex_display_depth > 0
+                || attr(attrs, "display").is_some_and(|d| d.eq_ignore_ascii_case("block"));
+            self.math = Some(MathCapture {
+                display,
+                in_annotation: false,
+                tex: String::new(),
+                script: false,
+            });
             return;
         }
         if let Some((text, lang)) = self.pre.as_mut() {
@@ -177,10 +242,17 @@ impl Writer {
             match name {
                 "table" => table.nested += 1,
                 "td" | "th" if table.nested == 0 => {
+                    // 表格标题里没有收尾的样式先关闭：之后再关闭会改动 `at` 之前的文字。
+                    self.end_cell();
                     let at = self.inline.len();
                     if let Some(table) = self.table.as_mut() {
                         table.cell = Some(at);
                     }
+                    return;
+                }
+                // `</td>`、`</tr>` 可以省略，下一行开始时前一行结束。
+                "tr" if table.nested == 0 => {
+                    self.end_row();
                     return;
                 }
                 "br" => {
@@ -266,6 +338,13 @@ impl Writer {
                 let checked = attrs.to_ascii_lowercase().contains("checked");
                 self.inline.push_str(if checked { "[x] " } else { "[ ] " });
             }
+            // 代码中的链接和强调只保留文字，标记在其中会原样显示。
+            "a" | "strong" | "b" | "em" | "i" | "del" | "s" | "strike" | "span"
+                if self.in_code() =>
+            {
+                let at = self.inline.len();
+                self.spans.push((Span::Plain(name.to_owned()), at));
+            }
             "a" => {
                 let href = attr(attrs, "href").unwrap_or_default();
                 let at = self.inline.len();
@@ -273,7 +352,12 @@ impl Writer {
             }
             "code" | "kbd" | "samp" | "tt" => {
                 let at = self.inline.len();
-                self.spans.push((Span::Code, at));
+                // 代码中的代码（`<kbd><kbd>Ctrl</kbd>+<kbd>C</kbd></kbd>`）合为一段。
+                let span = match self.in_code() {
+                    true => Span::Plain(name.to_owned()),
+                    false => Span::Code(name.to_owned()),
+                };
+                self.spans.push((span, at));
             }
             "strong" | "b" | "em" | "i" | "del" | "s" | "strike" | "span" => {
                 let style = attr(attrs, "style")
@@ -307,6 +391,25 @@ impl Writer {
     }
 
     fn close(&mut self, name: &str) {
+        if self.katex_html_depth > 0 {
+            if name == "span" {
+                self.katex_html_depth -= 1;
+            }
+            return;
+        }
+        if let Some(math) = self.math.as_mut() {
+            if (math.script && name == "script") || (!math.script && name == "math") {
+                if let Some(math) = self.math.take() {
+                    self.emit_math(&math.tex, math.display);
+                }
+            } else if !math.script && name == "annotation" {
+                math.in_annotation = false;
+            }
+            return;
+        }
+        if name == "span" && self.katex_display_depth > 0 {
+            self.katex_display_depth -= 1;
+        }
         if self.skip > 0 {
             if is_skipped(name) {
                 self.skip -= 1;
@@ -329,27 +432,18 @@ impl Writer {
             match name {
                 "table" if table.nested > 0 => table.nested -= 1,
                 "td" | "th" if table.nested == 0 => {
-                    self.close_spans(0);
-                    let Some(table) = self.table.as_mut() else {
-                        return;
-                    };
-                    if let Some(at) = table.cell.take() {
-                        let cell = self.inline.split_off(at.min(self.inline.len()));
-                        let cell = cell.trim().replace('|', "\\|").replace("\\\n", "<br>");
-                        match table.rows.last_mut() {
-                            Some(row) => row.push(cell),
-                            None => table.rows.push(vec![cell]),
-                        }
-                    }
+                    self.end_cell();
                     return;
                 }
                 "tr" if table.nested == 0 => {
-                    table.rows.push(Vec::new());
+                    self.end_row();
                     return;
                 }
                 "table" => {
+                    self.end_cell();
                     let table = self.table.take().unwrap_or_default();
                     self.inline.clear();
+                    self.spans.clear();
                     self.write_table(table.rows);
                     return;
                 }
@@ -397,7 +491,13 @@ impl Writer {
     }
 
     fn text(&mut self, text: &str) {
-        if self.skip > 0 {
+        if self.katex_html_depth > 0 || self.skip > 0 {
+            return;
+        }
+        if let Some(math) = self.math.as_mut() {
+            if math.in_annotation {
+                math.tex.push_str(text);
+            }
             return;
         }
         self.plain
@@ -406,7 +506,7 @@ impl Writer {
             pre.push_str(text);
             return;
         }
-        let code = self.spans.iter().any(|(s, _)| *s == Span::Code);
+        let code = self.in_code();
         let mut collapsed = String::with_capacity(text.len());
         let mut space = self.inline.is_empty() || self.inline.ends_with([' ', '\n']);
         for c in text.chars() {
@@ -427,6 +527,11 @@ impl Writer {
         }
     }
 
+    /// 是否位于行内代码中。
+    fn in_code(&self) -> bool {
+        self.spans.iter().any(|(s, _)| matches!(s, Span::Code(_)))
+    }
+
     /// 关闭第 `from` 层及更内层的行内样式。
     fn close_spans(&mut self, from: usize) {
         while self.spans.len() > from {
@@ -441,7 +546,7 @@ impl Writer {
                     let inner = inner.strip_prefix(mark).unwrap_or(&inner);
                     self.wrap(inner, mark, mark);
                 }
-                Span::Code => {
+                Span::Code(_) => {
                     let ticks = "`".repeat(longest_run(&inner, '`') + 1);
                     let pad = if inner.starts_with('`') || inner.ends_with('`') {
                         " "
@@ -464,6 +569,30 @@ impl Writer {
                     }
                 }
             }
+        }
+    }
+
+    /// 结束表格中尚未结束的单元格，把其内容存入当前行。
+    fn end_cell(&mut self) {
+        self.close_spans(0);
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        if let Some(at) = table.cell.take() {
+            let cell = self.inline.split_off(at.min(self.inline.len()));
+            let cell = cell.trim().replace('|', "\\|").replace("\\\n", "<br>");
+            match table.rows.last_mut() {
+                Some(row) => row.push(cell),
+                None => table.rows.push(vec![cell]),
+            }
+        }
+    }
+
+    /// 结束表格的当前行，之后的单元格属于新的一行。
+    fn end_row(&mut self) {
+        self.end_cell();
+        if let Some(table) = self.table.as_mut() {
+            table.rows.push(Vec::new());
         }
     }
 
@@ -598,10 +727,31 @@ impl Writer {
         self.rich = true;
     }
 
+    /// 将提取到的 TeX 公式写入输出：块级公式单独成块，行内公式用 `$...$` 包裹。
+    fn emit_math(&mut self, raw: &str, display: bool) {
+        let tex = raw.trim();
+        if tex.is_empty() {
+            return;
+        }
+        self.plain
+            .extend(tex.chars().filter(|c| !c.is_whitespace()));
+        self.rich = true;
+        if display && self.table.is_none() {
+            self.flush();
+            self.emit(&format!("$$\n{tex}\n$$"));
+        } else {
+            let inline_tex = tex.replace('\n', " ");
+            self.inline.push('$');
+            self.inline.push_str(&inline_tex);
+            self.inline.push('$');
+        }
+    }
+
     fn finish(mut self) -> Converted {
         if self.pre.is_some() {
             self.close("pre");
         }
+        self.end_cell();
         if let Some(table) = self.table.take() {
             self.write_table(table.rows);
         }
@@ -662,8 +812,7 @@ fn absolute(url: &str) -> bool {
 
 fn span_name(span: &Span) -> &str {
     match span {
-        Span::Mark(name, _) | Span::Plain(name) => name,
-        Span::Code => "code",
+        Span::Mark(name, _) | Span::Code(name) | Span::Plain(name) => name,
         Span::Link(_) => "a",
     }
 }
@@ -746,13 +895,46 @@ fn escaped(text: &str) -> bool {
     text.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
-/// 段首像标题、引用或列表记号时在前面加反斜杠。
+/// 属性字符串 `attrs` 的 `class` 属性中是否包含独立的类名 `wanted`。
+fn has_class(attrs: &str, wanted: &str) -> bool {
+    attr(attrs, "class").is_some_and(|classes| classes.split_whitespace().any(|c| c == wanted))
+}
+
+/// 段首像标题、引用或列表记号时加反斜杠：序号加在数字之后的标点前，其余加在最前面。
 fn escape_start(text: &str) -> String {
     let digits = text.chars().take_while(char::is_ascii_digit).count();
-    let listy = (digits > 0 && text[digits..].starts_with(". "))
-        || ["- ", "+ ", "> ", "#"].iter().any(|p| text.starts_with(p));
-    match listy {
+    let (number, rest) = text.split_at(digits);
+    if digits > 0 && (rest.starts_with(". ") || rest.starts_with(") ")) {
+        return format!("{number}\\{rest}");
+    }
+    match ["- ", "+ ", "> ", "#"].iter().any(|p| text.starts_with(p)) {
         true => format!("\\{text}"),
         false => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::from_html;
+
+    #[test]
+    fn katex_and_mathml_expressions_convert_to_markdown_math() {
+        let inline_html = r#"<p>能量公式 <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span>E=mc2</span></span></span> 成立。</p>"#;
+        let inline = from_html(inline_html);
+        assert!(inline.rich);
+        assert_eq!(inline.text, "能量公式 $E = mc^2$ 成立。\n");
+
+        let block_html = r#"<p>如下：</p><span class="katex-display"><span class="katex"><span class="katex-mathml"><math display="block"><semantics><mrow></mrow><annotation encoding="application/x-tex">\int_0^1 x^2 \, dx = \frac{1}{3}</annotation></semantics></math></span><span class="katex-html"><span>rendered</span></span></span></span>"#;
+        let block = from_html(block_html);
+        assert!(block.rich);
+        assert_eq!(
+            block.text,
+            "如下：\n\n$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$\n"
+        );
+
+        let mathjax =
+            from_html(r#"<script type="math/tex; mode=display">a^2 + b^2 = c^2</script>"#);
+        assert!(mathjax.rich);
+        assert_eq!(mathjax.text, "$$\na^2 + b^2 = c^2\n$$\n");
     }
 }

@@ -145,13 +145,15 @@ macro_rules! path_separator_field {
 }
 
 /// 配置文件中的各节（顶层值为对象的键）和其中的设置，按写出的顺序排列。
-pub(super) const SECTIONS: &[(&str, &[Field])] = &[
+/// 三张表使用静态存储，让解析和补全共用各字段的读写函数。
+pub(super) static SECTIONS: &[(&str, &[Field])] = &[
     ("editor", EDITOR),
     ("ui", UI),
     ("tree", TREE),
     ("markdown", MARKDOWN),
     ("latex", LATEX),
     ("update", UPDATE),
+    ("telemetry", TELEMETRY),
     ("terminal", TERMINAL),
     ("vim", VIM),
     ("git", GIT),
@@ -162,14 +164,17 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
     ("lsp", LSP),
+    ("debug", DEBUG),
     ("plugins", super::plugins::PLUGINS),
 ];
 
-pub(super) const PROJECT_SECTIONS: &[(&str, &[Field])] = &[
+pub(super) static PROJECT_SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
+    ("git", PROJECT_GIT),
     ("plugins", super::plugins::PROJECT_PLUGINS),
     ("lsp", PROJECT_LSP),
+    ("window", WINDOW),
 ];
 
 pub(super) fn user_only(key: &str) -> bool {
@@ -177,7 +182,7 @@ pub(super) fn user_only(key: &str) -> bool {
 }
 
 /// 顶层的单值设置，写在各节之后。
-pub(super) const TOP_LEVEL: &[Field] = &[
+pub(super) static TOP_LEVEL: &[Field] = &[
     Field {
         key: "theme",
         hint: Hint::String,
@@ -212,7 +217,7 @@ pub(super) const TOP_LEVEL: &[Field] = &[
                 problems.push(t!("config-language-invalid", name = name));
             }
         },
-        write: |config| Some(Json::String(config.language?.key().to_owned())),
+        write: |config| Some(Json::String(config.language.as_ref()?.key().to_owned())),
     },
 ];
 
@@ -313,6 +318,7 @@ const TREE: &[Field] = &[
             config.tree_sort_order = match value.as_str() {
                 Some("name") => Some(TreeSortOrder::Name),
                 Some("modified") => Some(TreeSortOrder::Modified),
+                Some("type") => Some(TreeSortOrder::Type),
                 _ => {
                     problems.push(t!("config-tree-sort-order-invalid", name = name));
                     None
@@ -323,6 +329,7 @@ const TREE: &[Field] = &[
             let value = match config.tree_sort_order? {
                 TreeSortOrder::Name => "name",
                 TreeSortOrder::Modified => "modified",
+                TreeSortOrder::Type => "type",
             };
             Some(Json::String(value.to_owned()))
         },
@@ -414,6 +421,9 @@ const LATEX: &[Field] = &[
 
 /// `update` 一节。
 const UPDATE: &[Field] = &[bool_field!("autoCheck", update_auto_check)];
+
+/// `telemetry` 一节。
+const TELEMETRY: &[Field] = &[bool_field!("enabled", telemetry_enabled)];
 
 /// `vim` 一节。
 const VIM: &[Field] = &[
@@ -668,14 +678,50 @@ const TERMINAL: &[Field] = &[
         },
         write: |config| config.terminal_size.map(number),
     },
+    Field {
+        key: "lineHeight",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("config-label-line-height");
+            config.terminal_line_height =
+                read_number(value, name, Config::LINE_HEIGHT_RANGE, label, problems)
+        },
+        write: |config| config.terminal_line_height.map(number),
+    },
     weight_field!(terminal_font_weight),
+    string_field!("fontFeatures", terminal_font_features),
+    Field {
+        key: "theme",
+        hint: Hint::String,
+        read: |config, value, name, problems| {
+            config.terminal_theme = match value.as_str() {
+                Some("auto") => Some(ThemeChoice::Auto),
+                Some("light") => Some(ThemeChoice::Light),
+                Some("dark") => Some(ThemeChoice::Dark),
+                _ => {
+                    problems.push(t!("config-theme-invalid", name = name));
+                    None
+                }
+            }
+        },
+        write: |config| {
+            let value = match config.terminal_theme? {
+                ThemeChoice::Auto => "auto",
+                ThemeChoice::Light => "light",
+                ThemeChoice::Dark => "dark",
+            };
+            Some(Json::String(value.into()))
+        },
+    },
     cursor_style_field!(terminal_cursor_style),
     bool_field!("cursorBlinking", terminal_cursor_blinking),
     string_field!("shell", terminal_shell),
+    terminal::SHELLS,
     string_field!("startFolder", terminal_start_folder),
     bool_field!("shellIntegration", terminal_shell_integration),
     bool_field!("markErrors", terminal_mark_errors),
     bool_field!("confirmClose", terminal_confirm_close),
+    bool_field!("restoreSession", terminal_restore_session),
     bool_field!("restoreOutput", terminal_restore_output),
     bool_field!("prompt", terminal_prompt),
     bool_field!("gitEditor", terminal_git_editor),
@@ -762,6 +808,46 @@ const TERMINAL: &[Field] = &[
     },
 ];
 
+/// 读取字符串数组；不是数组或含非字符串项时记录诊断。
+fn read_string_array(value: &Json, name: &str, problems: &mut Problems<'_>) -> Option<Vec<String>> {
+    let Some(items) = value.as_array() else {
+        problems.push(t!("config-not-array", name = name));
+        return None;
+    };
+    let strings = items.iter().enumerate().filter_map(|(index, item)| {
+        let problems = &mut problems.index(index);
+        let text = item.as_str();
+        if text.is_none() {
+            problems.push(t!("config-item-not-string", name = name));
+        }
+        text.map(str::to_owned)
+    });
+    Some(strings.collect())
+}
+
+/// 把字符串列表转为 JSON 数组。
+fn string_array_json(items: &[String]) -> Json {
+    Json::Array(items.iter().cloned().map(Json::String).collect())
+}
+
+/// 项目配置中允许的 `git` 一节字段。
+const PROJECT_GIT: &[Field] = &[GIT_IGNORED_REPOSITORIES];
+
+/// `git.ignoredRepositories` 字段，用户配置和项目配置共用。
+const GIT_IGNORED_REPOSITORIES: Field = Field {
+    key: "ignoredRepositories",
+    hint: Hint::Array,
+    read: |config, value, name, problems| {
+        if let Some(items) = read_string_array(value, name, problems) {
+            config.git_ignored_repositories = items;
+        }
+    },
+    write: |config| {
+        (!config.git_ignored_repositories.is_empty())
+            .then(|| string_array_json(&config.git_ignored_repositories))
+    },
+};
+
 /// `git` 一节。
 const GIT: &[Field] = &[
     bool_field!("enabled", git_enabled),
@@ -769,6 +855,25 @@ const GIT: &[Field] = &[
     bool_field!("rememberCredentials", git_remember_credentials),
     bool_field!("trustAllRepositories", git_trust_all_repositories),
     bool_field!("inlineBlame", git_inline_blame),
+    Field {
+        key: "inlineBlameHoverDelay",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("config-label-git-inline-blame-hover-delay");
+            config.git_inline_blame_hover_delay = read_u64(
+                value,
+                name,
+                Config::GIT_INLINE_BLAME_HOVER_DELAY_RANGE,
+                label,
+                problems,
+            );
+        },
+        write: |config| {
+            config
+                .git_inline_blame_hover_delay
+                .map(|ms| Json::Number(ms as f64))
+        },
+    },
     bool_field!("commitHistory", git_commit_history),
     bool_field!("lineCounts", git_line_counts),
     bool_field!("autoFetch", git_auto_fetch),
@@ -790,6 +895,7 @@ const GIT: &[Field] = &[
             })
         },
     },
+    bool_field!("commitTree", git_commit_tree),
     bool_field!("stagingArea", git_staging_area),
     bool_field!("confirmCommitAll", git_confirm_commit_all),
     bool_field!("combinedDiff", git_combined_diff),
@@ -817,6 +923,7 @@ const GIT: &[Field] = &[
                 .map(|depth| Json::Number(depth as f64))
         },
     },
+    GIT_IGNORED_REPOSITORIES,
     string_field!("path", git_path),
     string_field!("worktreeRoot", git_worktree_root),
     Field {
@@ -906,8 +1013,7 @@ const GIT: &[Field] = &[
         },
         write: |config| {
             let globs = &config.git_worktree_copy;
-            (!globs.is_empty())
-                .then(|| Json::Array(globs.iter().cloned().map(Json::String).collect()))
+            (!globs.is_empty()).then(|| string_array_json(globs))
         },
     },
 ];
@@ -916,14 +1022,19 @@ mod ai;
 use ai::AI;
 mod commands;
 mod editor;
-use commands::{commands_json, read_commands, read_server_commands, server_commands_json};
+use commands::{DEBUG, commands_json, read_commands, read_server_commands, server_commands_json};
 use editor::EDITOR;
 pub(super) mod hosts;
-use hosts::{hosts_json, read_hosts};
+use hosts::{hosts_json, read_env, read_hosts, read_trimmed};
+mod keyboard;
+use keyboard::KEYBOARD;
 mod network;
 use network::NETWORK;
+mod terminal;
+mod window;
+use window::WINDOW;
 pub(super) mod servers;
-pub use servers::set_settings_sections;
+pub use servers::add_settings_sections;
 use servers::{LSP, PROJECT_LSP, string_map};
 
 /// 挪过位置或改名的设置：（旧的节，旧的键，新的节，新的键）。旧的位置仍然读入，写回时只写新的
@@ -973,6 +1084,29 @@ const REMOTE: &[Field] = &[
         },
     },
     bool_field!("gitIdentity", remote_git_identity),
+    Field {
+        key: "serverDir",
+        hint: Hint::String,
+        read: |config, value, name, problems| {
+            config.remote_server_dir =
+                read_trimmed(value, name, problems).filter(|text| !text.is_empty());
+        },
+        write: |config| config.remote_server_dir.clone().map(Json::String),
+    },
+    Field {
+        key: "env",
+        hint: Hint::Object,
+        read: |config, value, name, problems| {
+            config.remote_env = read_env(value, name, problems);
+        },
+        write: |config| {
+            let env = &config.remote_env;
+            let pairs = env
+                .iter()
+                .map(|(key, value)| (key.as_str(), Json::String(value.clone())));
+            (!env.is_empty()).then(|| Json::object(pairs))
+        },
+    },
     Field {
         key: "hosts",
         hint: Hint::Object,
@@ -1064,68 +1198,6 @@ fn remote_folder_key(key: &str) -> Option<String> {
     Some(format!("{}:/{}", target.as_str(), segments.join("/")))
 }
 
-/// `keyboard` 一节：键位方案和改过的快捷键；命令名和按键写法由应用检查。
-const KEYBOARD: &[Field] = &[
-    Field {
-        key: "keymap",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.keymap = match value.as_str() {
-                Some(key @ ("idea" | "vscode" | "eclipse")) => Some(key.to_owned()),
-                _ => {
-                    problems.push(t!("config-keymap-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| config.keymap.clone().map(Json::String),
-    },
-    Field {
-        key: "shortcuts",
-        hint: Hint::Object,
-        read: |config, value, name, problems| {
-            let Some(object) = value.as_object() else {
-                problems.push(t!("config-shortcuts-invalid", name = name));
-                return;
-            };
-            let mut entries = BTreeMap::new();
-            let mut valid = true;
-            for (command, keys) in object {
-                let problems = &mut problems.key(command);
-                let Some(keys) = keys.as_array() else {
-                    problems.push(t!("config-not-array", name = command.as_str()));
-                    valid = false;
-                    continue;
-                };
-                let mut list = Vec::new();
-                for (index, key) in keys.iter().enumerate() {
-                    if let Some(key) = key.as_str() {
-                        list.push(key.to_owned());
-                    } else {
-                        problems
-                            .index(index)
-                            .push(t!("config-not-string", name = command.as_str()));
-                        valid = false;
-                    }
-                }
-                entries.insert(command.clone(), list);
-            }
-            if valid {
-                config.shortcuts = entries;
-            }
-        },
-        write: |config| {
-            (!config.shortcuts.is_empty()).then(|| {
-                let keys = |keys: &Vec<String>| {
-                    Json::Array(keys.iter().cloned().map(Json::String).collect())
-                };
-                let object = config.shortcuts.iter().map(|(k, v)| (k.clone(), keys(v)));
-                Json::Object(object.collect())
-            })
-        },
-    },
-];
-
 /// `files` 一节，用户配置和项目配置共用。
 pub(super) const FILES: &[Field] = &[
     bool_field!("trimTrailingWhitespace", files_trim_trailing_whitespace),
@@ -1134,26 +1206,11 @@ pub(super) const FILES: &[Field] = &[
         key: "exclude",
         hint: Hint::Array,
         read: |config, value, name, problems| {
-            let Some(items) = value.as_array() else {
-                problems.push(t!("config-not-array", name = name));
-                return;
-            };
-            let strings = items.iter().enumerate().filter_map(|(index, item)| {
-                let problems = &mut problems.index(index);
-                let text = item.as_str();
-                if text.is_none() {
-                    problems.push(t!("config-item-not-string", name = name));
-                }
-                text.map(str::to_owned)
-            });
-            config.files_exclude = Some(strings.collect());
+            if let Some(items) = read_string_array(value, name, problems) {
+                config.files_exclude = Some(items);
+            }
         },
-        write: |config| {
-            let patterns = config.files_exclude.as_ref()?;
-            Some(Json::Array(
-                patterns.iter().cloned().map(Json::String).collect(),
-            ))
-        },
+        write: |config| config.files_exclude.as_deref().map(string_array_json),
     },
 ];
 
@@ -1197,6 +1254,7 @@ pub(super) const FORMAT: &[Field] = &[
         write: |config| commands_json(&config.format_commands),
     },
     bool_field!("fixOnSave", fix_on_save),
+    bool_field!("organizeImportsOnSave", organize_imports_on_save),
     Field {
         key: "fixCommands",
         hint: Hint::Object,
@@ -1295,8 +1353,10 @@ fn read_extension_languages(
     }
 }
 
-/// 把用户写的语言（id 或名字）转成语言的 id，无法识别时记入 `problems` 并返回 `None`。
+/// 把用户写的语言（id 或名字）转成语言的 id，不是内置语言时记入 `problems`。
 ///
+/// 符合插件语言 id 格式的原样保留：读取设置时插件语言尚未加载，是否有插件提供由窗口判断，见
+/// [`ConfigProblem::language`](crate::ConfigProblem::language)。其他写法返回 `None`。
 /// 文案中用 `name` 指代所在的设置。
 fn language_id(
     language: &str,
@@ -1304,23 +1364,20 @@ fn language_id(
     on_key: bool,
     problems: &mut Problems,
 ) -> Option<String> {
-    let id = winc_syntax::find(language).map(|l| l.id.to_owned());
-    if id.is_none() {
-        let ids = winc_syntax::languages().iter().map(|l| l.id);
-        let message = match crate::plugin::issue::suggestion(language, ids) {
-            Some(suggestion) => t!(
-                "config-language-suggest",
-                language = language,
-                suggestion = suggestion
-            ),
-            None => t!("config-unknown-language", name = name, language = language),
-        };
-        if on_key {
-            problems.on_key(message);
-        } else {
-            problems.with_value(message);
-        }
+    if let Some(found) = winc_syntax::find(language) {
+        return Some(found.id.to_owned());
     }
+    let ids = winc_syntax::languages().iter().map(|l| l.id);
+    let message = match crate::plugin::issue::suggestion(language, ids) {
+        Some(suggestion) => t!(
+            "config-language-suggest",
+            language = language,
+            suggestion = suggestion
+        ),
+        None => t!("config-unknown-language", name = name, language = language),
+    };
+    let id = crate::plugin::valid_language_id(language).then(|| language.to_owned());
+    problems.language(message, on_key, id.clone());
     id
 }
 
@@ -1356,6 +1413,26 @@ pub(super) fn read_bool(value: &Json, key: &str, problems: &mut Problems) -> Opt
 /// 读取数字设置并检查范围，类型不符或超出 `range` 时向 `problems` 记录问题并返回 `None`。
 ///
 /// 整数写法同样接受（如 `"size": 14`）；`label` 用于问题文案中的名称。
+/// 读入一个指定范围内的整数秒（或整数 `u64`）；不是数字、超出范围或含小数时记入问题并返回 `None`。
+pub(super) fn read_u64(
+    value: &Json,
+    name: &str,
+    range: std::ops::RangeInclusive<f32>,
+    label: &str,
+    problems: &mut Problems,
+) -> Option<u64> {
+    read_number(value, name, range, label, problems)
+        .filter(|v| {
+            let whole = v.fract() == 0.0;
+            if !whole {
+                let value = v.to_string();
+                problems.with_value(t!("config-not-integer", name = name, value = value));
+            }
+            whole
+        })
+        .map(|v| v as u64)
+}
+
 fn read_number(
     value: &Json,
     key: &str,

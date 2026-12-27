@@ -8,19 +8,6 @@ use winc_syntax::{LanguageRegistry, LanguageStatus, TokenKind};
 
 use super::*;
 
-const VERSION: &str = "1.0.0";
-
-fn enable(app: &mut App, ids: &[&str], catalog: Arc<PluginCatalog>) {
-    app.config.plugins_enabled = Some(true);
-    for id in ids {
-        app.config.plugins_active.insert((*id).to_owned(), true);
-        let development = catalog.development_folder(id);
-        let key = winc_config::ApprovalKey { id, development };
-        app.state.approve_plugin(key, VERSION, &[]);
-    }
-    app.receive_plugins(Some(catalog));
-}
-
 fn notifications(registry: &LanguageRegistry) -> Receiver<()> {
     let (send, receive) = mpsc::channel();
     registry.set_waker(move || {
@@ -99,7 +86,7 @@ fn plugin_highlighting_problems_keep_languages_available_as_plain_text() {
     fs::write(&file, b"name\n").unwrap();
 
     let mut app = app_with(&file, false);
-    enable(
+    enable_catalog(
         &mut app,
         &["problems"],
         Arc::new(PluginCatalog::load(root, &[], || true)),
@@ -166,7 +153,7 @@ fn plugin_highlighting_rejects_a_link_outside_the_plugin_folder() {
     fs::write(&outside, b"language linked\nmode code\n  /name/ keyword\n").unwrap();
     std::os::unix::fs::symlink(outside, root.join("linked/link.syntax")).unwrap();
     let mut app = app_with(&dir, false);
-    enable(
+    enable_catalog(
         &mut app,
         &["linked"],
         Arc::new(PluginCatalog::load(root, &[], || true)),
@@ -174,5 +161,35 @@ fn plugin_highlighting_rejects_a_link_outside_the_plugin_folder() {
     assert!(app.editor.find_language("linked").is_some());
     assert!(app.plugin_registry().is_none());
     assert!(plugin_has_problem(&app, 0, "link.syntax:1:"));
+    delete_for_test(&dir).unwrap();
+}
+
+#[test]
+fn a_plugin_language_extending_a_built_in_language_uses_its_highlighting() {
+    let dir = search_folder("plugin-highlight-extends");
+    let root = dir.join("plugins");
+    manifest(
+        &root,
+        "processing",
+        r#"{
+        "id":"processing","name":"Processing","version":"1.0.0","winc":">=0.2.0",
+        "contributes":{"languages":[
+            {"id":"processing","name":"Processing","extends":"java","extensions":["pde"]}
+        ]}
+    }"#,
+    );
+    let file = dir.join("sketch.pde");
+    fs::write(&file, b"public class Sketch {}\n").unwrap();
+
+    let mut app = app_with(&file, false);
+    enable_catalog(
+        &mut app,
+        &["processing"],
+        Arc::new(PluginCatalog::load(root, &[], || true)),
+    );
+    let language = app.editor.active().unwrap().highlighter.language();
+    assert_eq!(language.id, "processing");
+    assert!(app.plugin_registry().is_none());
+    assert!(tokens(&mut app, 0).contains(&TokenKind::Keyword));
     delete_for_test(&dir).unwrap();
 }

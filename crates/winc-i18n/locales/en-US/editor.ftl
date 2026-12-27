@@ -9,6 +9,17 @@ editor-reading-failed = Couldn’t load “{ $name }”
 editor-open-in-browser = View in Browser
 editor-open-anyway = Open as Text
 editor-retry = Retry
+editor-page-starting = Starting { $name }…
+editor-page-control-play = Play
+editor-page-control-pause = Pause
+editor-page-control-repeat = Repeat
+editor-page-play = Play Animation
+editor-page-pause = Pause Animation
+editor-page-previous-frame = Previous Frame
+editor-page-next-frame = Next Frame
+editor-page-restart = Restart
+editor-page-show-log = Show Output
+editor-page-gone = The plugin for this page is no longer available.
 editor-welcome-open = Open File or Folder
 editor-welcome-open-file = Open File
 editor-welcome-open-folder = Open Folder
@@ -27,7 +38,6 @@ editor-no-other-match = No other matches
 editor-no-match = No matches
 editor-too-many-matches = Too many matches; selected only the first { $count }
 editor-too-many-cursors = Too many cursors; kept only { $count }
-editor-find-large-filter = The file is too large to show only matching lines
 editor-replace-none = No matches to replace
 editor-replaced = Replaced { $count ->
         [one] { $count } occurrence
@@ -72,12 +82,16 @@ editor-symbol-section = Section
 editor-definition-no-name = No name to look up at the cursor
 editor-no-link = No link at the cursor
 editor-usages-not-found = No other usages of “{ $name }” found
+editor-header-source-not-found = No matching header or source file found
+editor-related-file-not-found = No related file in this folder
 editor-definition-at-caret = The cursor is already at the definition of “{ $name }”
 editor-definition-not-found = No definition of “{ $name }” found
 editor-implementation-not-found = No implementation of “{ $name }” found
+editor-supertypes-not-found = No supertype of “{ $name }” found
 editor-declaration-not-found = No declaration of “{ $name }” found
 editor-type-definition-not-found = No type definition of “{ $name }” found
 editor-implementation-unavailable = The language server can’t find implementations
+editor-supertypes-unavailable = The language server can’t find supertypes
 editor-declaration-unavailable = The language server can’t find declarations
 editor-type-definition-unavailable = The language server can’t find type definitions
 editor-open-folder-first = Open a folder first
@@ -92,6 +106,10 @@ editor-places-usages-count = { $count ->
 editor-places-implementations-count = { $count ->
         [one] { $count } implementation
        *[other] { $count } implementations
+    }
+editor-places-supertypes-count = { $count ->
+        [one] { $count } supertype
+       *[other] { $count } supertypes
     }
 editor-places-declarations-count = { $count ->
         [one] { $count } declaration
@@ -117,10 +135,12 @@ editor-places-no-match = No matching locations
 editor-places-usages-suffix = { " " }usages
 editor-places-definitions-suffix = { " " }definitions
 editor-places-implementations-suffix = { " " }implementations
+editor-places-supertypes-suffix = { " " }supertypes
 editor-places-declarations-suffix = { " " }declarations
 editor-places-type-definitions-suffix = { " " }type definitions
 editor-places-definitions = Definitions
 editor-places-implementations = Implementations
+editor-places-supertypes = Supertypes
 editor-places-declarations = Declarations
 editor-places-type-definitions = Type Definitions
 editor-places-usages = Usages
@@ -169,6 +189,7 @@ editor-file-no-path = The file has no path yet
 editor-original-changed = The file on disk was changed by another program after it was opened
 editor-large-identity = The file has multiple hard links or belongs to another user, and saving a large file replaces it, which would break the links or change the owner
 editor-large-handed-save = Large files can’t be saved as administrator
+editor-remote-path-unavailable = Could not expand $PATH on the remote host
 editor-moved-while-saving = The file was moved while it was being saved
 editor-large-cannot-compare = The file is too large to compare
 editor-compare-no-text = This tab has no text to compare
@@ -206,7 +227,9 @@ editor-unreadable-permission = No permission to read the file
 editor-unreadable-failed = Reading failed ({ $error })
 editor-unsupported-image = Image
 editor-unsupported-workbook = Workbook
+editor-unsupported-sqlite = SQLite database
 editor-unsupported-docx = Word document
+editor-unsupported-pptx = PowerPoint presentation
 editor-unsupported-epub = EPUB book
 editor-unsupported-pdf = PDF document
 editor-unsupported-binary = Binary file or unsupported text encoding ({ $size }); can’t show a preview
@@ -252,9 +275,26 @@ editor-vim-no-substitute = No previous substitute
 editor-vim-no-command = No previous command line
 editor-vim-interrupted = Stopped: too many steps or too much time
 editor-vim-unknown-option = Unknown option { $name }
-editor-vim-substituted = { $count } substitutions
-editor-vim-substituted-lines = { $count } substitutions on { $lines } lines
-editor-vim-matched = { $count } matches on { $lines } lines
+editor-vim-substituted = { $count ->
+    [one] { $count } substitution
+   *[other] { $count } substitutions
+}
+editor-vim-substituted-lines =
+    { $count ->
+        [one] { $count } substitution
+       *[other] { $count } substitutions
+    } on { $lines ->
+        [one] { $lines } line
+       *[other] { $lines } lines
+    }
+editor-vim-matched =
+    { $count ->
+        [one] { $count } match
+       *[other] { $count } matches
+    } on { $lines ->
+        [one] { $lines } line
+       *[other] { $lines } lines
+    }
 editor-vim-more-lines = { $count } more lines
 editor-vim-fewer-lines = { $count } fewer lines
 editor-vim-no-buffer = No such document
@@ -308,6 +348,7 @@ editor-paste-failed = Couldn’t paste “{ $name }”: { $error }
 editor-paste-image-save-first = Save this file first; the image will be saved in its folder
 editor-paste-image-markdown-only = Images can only be pasted into Markdown files or the file tree
 editor-paste-image-save-failed = Couldn’t save the image to “{ $folder }”: { $error }
+editor-paste-image-no-project-root = Couldn’t resolve { "${ProjectRoot}" }: the current file is not inside an open project folder
 editor-paste-link-skipped = The document changed before the paste finished; the files were saved, but no links were inserted
 editor-paste-clipboard-empty = The clipboard is empty
 editor-paste-clipboard-unavailable = Couldn’t write to the system clipboard
@@ -317,6 +358,7 @@ editor-paste-copy-name = { $stem } copy{ $ext }
 editor-paste-copy-name-numbered = { $stem } copy { $number }{ $ext }
 
 editor-show-hex = Open as Hex
+editor-search-marketplace = Search for Plugins
 editor-encoding-hex = Hexadecimal
 hex-offset = Offset
 hex-status-offset = Offset { $offset }
@@ -324,7 +366,7 @@ hex-status-selected = Offset { $offset } · { $count } bytes selected
 hex-copy-too-large = The selection is larger than { $limit }, so it wasn't copied
 hex-copy-failed = Couldn’t read the selected bytes: { $error }
 hex-goto-title = Go to Offset
-hex-goto-placeholder = 0x4E or 78
+hex-goto-placeholder = 0x4E, 78, or 0x10+8
 hex-goto-total = { $size } in total
 editor-readonly-hex = The hex view is read-only
 editor-definition-in-dependencies = “{ $name }” isn’t defined in the project; searching dependencies…

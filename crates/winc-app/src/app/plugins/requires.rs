@@ -12,6 +12,7 @@ use winc_editor::format::{Formatter, ProgramDirs, ToolPlace};
 
 use super::*;
 
+mod install;
 pub(in crate::app) mod page;
 
 /// 一项需要的程序，引用的设置已按当前值代入。
@@ -25,6 +26,8 @@ pub(crate) struct Need {
     pub(crate) url: Option<String>,
     /// 引用设置的项所引用的设置，程序名写在清单中时为 `None`。
     pub(crate) setting: Option<FromSetting>,
+    /// 安装该程序的命令的完整标识，清单没有写 `install` 时为 `None`。
+    pub(crate) install: Option<String>,
 }
 
 /// 需要的程序所引用的设置。
@@ -51,6 +54,8 @@ pub(crate) struct Required {
     value: String,
     /// `program` 引用的设置，`program` 是程序名时为 `None`。
     setting: Option<FromSetting>,
+    /// 安装该程序的命令的完整标识。
+    install: Option<String>,
 }
 
 /// 插件和命令需要的程序，见 [`Required`]。
@@ -74,10 +79,12 @@ pub(in crate::app) fn required(
                     .map_or_else(|| key.to_owned(), |setting| setting.title.clone()),
                 set: !value.trim().is_empty(),
             });
+            let install = (requirement.install.as_deref()).map(|id| format!("{}.{id}", owner.id));
             Required {
                 requirement: requirement.clone(),
                 value,
                 setting,
+                install,
             }
         })
         .collect()
@@ -91,12 +98,14 @@ pub(in crate::app) fn needs(requires: &[Required], platform: Option<Platform>) -
             requirement,
             value,
             setting,
+            install,
         } = required;
         Some(Need {
             wanted: requirement.wanted(|_| Some(value), platform)?,
             message: requirement.message.clone(),
             url: requirement.url.clone(),
             setting: setting.clone(),
+            install: install.clone(),
         })
     });
     found.collect()
@@ -129,14 +138,20 @@ pub(crate) fn missing_text(need: &Need) -> String {
 }
 
 /// 返回找不到需要的程序 `need` 时提示条上的按钮：程序取自有值的插件设置时打开这个设置，否则
-/// 有地址时在浏览器中打开安装页面。
-fn missing_action(need: &Need) -> Option<NoticeAction> {
+/// `install` 命令存在（`installable`）时运行它，没有时有地址就在浏览器中打开安装页面。
+fn missing_action(need: &Need, installable: bool) -> Option<NoticeAction> {
     match need.setting.as_ref().filter(|setting| setting.set) {
         Some(setting) => {
             let found = (setting.plugin.clone(), setting.key.clone());
             Some(NoticeAction::ShowPluginSetting(Box::new(found)))
         }
-        None => need.url.clone().map(NoticeAction::OpenUrl),
+        None => match need.install.clone().filter(|_| installable) {
+            Some(command) => Some(NoticeAction::InstallRequired {
+                command,
+                url: need.url.clone(),
+            }),
+            None => need.url.clone().map(NoticeAction::OpenUrl),
+        },
     }
 }
 
@@ -207,6 +222,12 @@ pub(crate) enum RequiresFound {
     Page(u64, Vec<Option<bool>>),
     /// 带 `discover` 的选项菜单查找到的一部分。
     Discover(super::discover::DiscoverFound),
+    /// 安装命令（完整标识）成功结束后重新查找的结果：该命令安装的各个程序及其是否找到。
+    Installed(String, Vec<(Need, Option<bool>)>),
+    /// 快速打开面板的来源列出的候选项。
+    Picker(super::pickers::PickerFound),
+    /// 其他窗口的安装命令结束后，本窗口已刷新查找程序所用的 `PATH`。
+    Refreshed,
 }
 
 /// 一个窗口中查找需要的程序的状态。
@@ -263,7 +284,7 @@ impl App {
         force_dialog: bool,
         overrides: &BTreeMap<String, ResolvedInput>,
     ) -> Result<(), bool> {
-        let runs = &mut self.plugin_command_runs.requires;
+        let runs = &mut self.plugin_runtime.command_runs.requires;
         if runs.passed.take_if(|id| *id == command.id).is_some() {
             return Ok(());
         }
@@ -306,7 +327,7 @@ impl App {
             return Ok(());
         };
         let root = (self.plugin_command_context_at(target).root()).map(Path::to_path_buf);
-        let runs = &mut self.plugin_command_runs.requires;
+        let runs = &mut self.plugin_runtime.command_runs.requires;
         runs.requests += 1;
         let request = runs.requests;
         runs.pending.push(Pending {
@@ -332,8 +353,8 @@ impl App {
                 Err(true)
             }
             #[cfg(test)]
-            None if self.plugin_command_runs.requires.held.is_some() => {
-                let held = self.plugin_command_runs.requires.held.as_mut();
+            None if self.plugin_runtime.command_runs.requires.held.is_some() => {
+                let held = self.plugin_runtime.command_runs.requires.held.as_mut();
                 held.into_iter().for_each(|held| held.push(work()));
                 Err(true)
             }
@@ -353,8 +374,21 @@ impl App {
                 self.receive_discovered(found);
                 return false;
             }
+            RequiresFound::Installed(command, found) => {
+                self.plugin_install_checked(&command, found);
+                return false;
+            }
+            RequiresFound::Picker(found) => {
+                self.receive_picker_items(found);
+                return false;
+            }
+            RequiresFound::Refreshed => {
+                self.look_up_plugin_requires(true);
+                self.clear_missing_code_programs();
+                return false;
+            }
         };
-        let runs = &mut self.plugin_command_runs.requires;
+        let runs = &mut self.plugin_runtime.command_runs.requires;
         let Some(at) = runs.pending.iter().position(|item| item.request == request) else {
             return false;
         };
@@ -378,7 +412,13 @@ impl App {
             }
             (Some(need), Resume::Save(_)) => {
                 let key = (need.wanted.name().to_owned(), root);
-                if self.plugin_command_runs.requires.notified.insert(key) {
+                if self
+                    .plugin_runtime
+                    .command_runs
+                    .requires
+                    .notified
+                    .insert(key)
+                {
                     self.notify_blocked_command(&need, &command);
                 }
                 true
@@ -392,7 +432,7 @@ impl App {
                 },
             ) => {
                 let at = target.as_target();
-                if let PluginTarget::Tab(id) = at
+                if let Some(id) = at.tab()
                     && self.editor.document(id).is_none()
                 {
                     let title = command.command.run.name.as_str();
@@ -401,10 +441,10 @@ impl App {
                     self.request_redraw();
                     return true;
                 }
-                self.plugin_command_runs.requires.passed = Some(command.id.clone());
+                self.plugin_runtime.command_runs.requires.passed = Some(command.id.clone());
                 let started =
                     self.run_plugin_command_with_overrides(index, at, force_dialog, &overrides);
-                self.plugin_command_runs.requires.passed = None;
+                self.plugin_runtime.command_runs.requires.passed = None;
                 started
             }
             // 查找结束后开始的运行同样记为由保存该文档触发。
@@ -424,7 +464,7 @@ impl App {
     /// [`missing_action`]。
     pub(crate) fn notify_missing_program(&mut self, need: &Need) {
         let message = missing_text(need);
-        let action = missing_action(need);
+        let action = missing_action(need, self.install_exists(need.install.as_deref()));
         self.notify_optional(NoticeKind::Warning, message, need.message.clone(), action);
     }
 
@@ -437,8 +477,20 @@ impl App {
             plugin = &*command.source,
             program = need.wanted.name()
         );
-        let action = missing_action(need);
+        let action = missing_action(need, self.install_exists(need.install.as_deref()));
         self.notify_optional(NoticeKind::Warning, message, need.message.clone(), action);
+    }
+
+    /// 安装命令 `id`（完整标识）是否是当前存在、支持运行主机系统的插件命令。独立设置窗口把命令
+    /// 交给编辑窗口运行，不知道那里的主机，只看命令是否存在。
+    pub(in crate::app) fn install_exists(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| {
+            let platform = program_platform(self.plugin_folder());
+            self.plugin_commands().iter().any(|command| {
+                command.id == id
+                    && (self.is_settings_window() || matches_platform(command.platforms, platform))
+            })
+        })
     }
 
     /// 打开标识为 `plugin` 的插件的设置页，滚动到键为 `key` 的设置并选中它。设置已不存在时只
@@ -456,7 +508,9 @@ impl App {
         };
         let setting = (manifest.settings.iter().enumerate())
             .find(|(_, setting)| setting.key == key)
-            .map(|(row, setting)| Setting::PluginValue(index, row, setting.kind));
+            .map(|(row, setting)| {
+                Setting::PluginValue(index, row, setting.kind, SettingsPage::Plugins)
+            });
         self.open_plugin_search_hit(setting.unwrap_or(Setting::Plugin(index)));
     }
 
@@ -467,7 +521,13 @@ impl App {
             need.wanted.name().to_owned(),
             self.editor.root().map(Path::to_path_buf),
         );
-        if self.plugin_command_runs.requires.notified.insert(key) {
+        if self
+            .plugin_runtime
+            .command_runs
+            .requires
+            .notified
+            .insert(key)
+        {
             self.notify_missing_program(need);
         }
     }

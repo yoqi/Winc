@@ -36,6 +36,10 @@ pub(crate) struct DockState {
     pub motion: Option<PanelMotion>,
     /// 最大化、还原的过渡：面板在平常的大小和整栏之间伸缩。
     pub grow: Option<Clock>,
+    /// 上一帧该面板卡片的目标底色；变化时启动 [`Self::theme_fade`] 过渡。
+    pub last_bg: Option<cpui_render::Color>,
+    /// 终端独立配色与窗口主题切换时的底色过渡：`（起始色, 目标色, 时钟）`。
+    pub theme_fade: Option<(cpui_render::Color, cpui_render::Color, Clock)>,
 }
 
 impl DockState {
@@ -47,6 +51,50 @@ impl DockState {
             None if self.maximized => 1.0,
             None => 0.0,
         }
+    }
+
+    /// 返回当前帧卡片应使用的底色；正在过渡时按进度插值。
+    pub(crate) fn current_bg(&self, target: cpui_render::Color) -> cpui_render::Color {
+        let Some((from, to, clock)) = self.theme_fade else {
+            return target;
+        };
+        let t = clock.progress();
+        cpui_render::Color {
+            r: from.r + (to.r - from.r) * t,
+            g: from.g + (to.g - from.g) * t,
+            b: from.b + (to.b - from.b) * t,
+            a: from.a + (to.a - from.a) * t,
+        }
+    }
+}
+
+impl App {
+    /// 更新停靠面板 `dock` 的卡片目标底色并返回当前帧用于绘制的插值底色；`target` 为 `None`
+    /// 表示面板不可见，清除状态。目标底色变化时启动 160 ms 的平滑过渡。
+    pub(crate) fn terminal_dock_bg(
+        &mut self,
+        dock: Dock,
+        target: Option<cpui_render::Color>,
+    ) -> Option<cpui_render::Color> {
+        let Some(target) = target else {
+            let state = self.terminal.dock_mut(dock);
+            state.last_bg = None;
+            state.theme_fade = None;
+            return None;
+        };
+        if let Some(prev) = self
+            .terminal
+            .dock(dock)
+            .last_bg
+            .filter(|&prev| prev != target)
+        {
+            let from = self.terminal.dock(dock).current_bg(prev);
+            let clock = self.clock(crate::app::animation::TREE_ANIMATION);
+            self.terminal.dock_mut(dock).theme_fade = clock.map(|clock| (from, target, clock));
+        }
+        let state = self.terminal.dock_mut(dock);
+        state.last_bg = Some(target);
+        Some(state.current_bg(target))
     }
 }
 
@@ -170,8 +218,10 @@ impl App {
 
     /// 正在用的一栏的网格放不下一整行的零头（见 [`grid_slack`]）。
     pub(super) fn terminal_slack(&self) -> f32 {
-        let card = self.terminal_group_card_in(self.active_terminal_dock_card());
-        grid_slack(card, self.fonts.terminal_line_height)
+        grid_slack(
+            self.terminal_content_card(),
+            self.fonts.terminal_line_height,
+        )
     }
 
     /// 按各可见栏的网格尺寸启动终端，避免用另一侧面板的尺寸绘制第一屏。
@@ -222,10 +272,21 @@ impl App {
         let from = self.dock_shown(dock).0;
         let selected =
             !self.terminal_in_editor() && self.terminal.group_dock(self.terminal.group_at) == dock;
-        let aux_focus = self.focus_in_docked_search()
-            || (self.focus == Focus::Outline && self.outline_docked());
-        if !open && self.shown_aux_tab_in(dock).is_some() && aux_focus {
+        let aux_focus = match self.shown_aux_tab_in(dock) {
+            Some(crate::app::AuxTab::Result(_)) => self.focus_in_docked_search(),
+            Some(crate::app::AuxTab::Outline) => {
+                self.focus == Focus::Outline && self.outline_docked()
+            }
+            Some(crate::app::AuxTab::Debug | crate::app::AuxTab::Problems) => {
+                self.focus == Focus::Debug
+            }
+            Some(crate::app::AuxTab::Page(_)) | None => false,
+        };
+        if !open && aux_focus {
             self.set_focus(Focus::Editor);
+        }
+        if !open && dock == Dock::Primary {
+            self.blur_dock_page();
         }
         self.terminal.dock_mut(dock).open = open;
         if open {
@@ -264,11 +325,12 @@ impl App {
                 });
     }
 
-    /// 状态栏上的终端按钮和 ⌘J：默认面板开着就收起，收起时就打开（没有标签时开一个）。
+    /// 状态栏上的终端按钮和 ⌘J：默认面板正显示终端时收起，收起或正显示辅助标签（问题、调试等）
+    /// 时切换到终端（没有标签时开一个）。
     ///
     /// 与焦点位置无关，收起时焦点在面板外的留在原处。
     pub(in crate::app) fn click_terminal_button(&mut self) {
-        if self.terminal.primary.open {
+        if self.terminal.primary.open && self.shown_aux_tab_in(Dock::Primary).is_none() {
             self.set_terminal_open(false);
         } else {
             self.open_terminal_panel();
@@ -282,7 +344,7 @@ impl App {
     pub(in crate::app) fn toggle_other_terminal_dock(&mut self) {
         if self.terminal.other.open {
             self.set_dock_open(Dock::Other, false);
-        } else if self.terminal.dock_has_tabs(Dock::Other) {
+        } else if self.terminal_enabled() && self.terminal.dock_has_tabs(Dock::Other) {
             self.reveal_terminal_dock(Dock::Other);
             self.set_dock_open(Dock::Other, true);
             self.focus_terminal_dock(Dock::Other);
@@ -394,14 +456,28 @@ impl App {
     /// 大小逐渐变化，shell 随尺寸更新重排，与拖动分隔条时相同。默认面板收起时打开并直接最大化。
     /// 最大化后编辑区和另一侧面板不可见，焦点放进目标面板。
     pub(in crate::app) fn toggle_terminal_maximized(&mut self) {
-        let dock = self.terminal_action_dock();
+        self.toggle_terminal_maximized_dock(self.terminal_action_dock());
+    }
+
+    /// 最大化或还原指定面板 `dock`。
+    pub(in crate::app) fn toggle_terminal_maximized_dock(&mut self, dock: Dock) {
         if !self.terminal.dock(dock).open {
-            self.terminal.primary.maximized = true;
-            self.open_terminal_panel();
+            if dock == Dock::Primary {
+                self.terminal.primary.maximized = true;
+                self.open_terminal_panel();
+            } else {
+                self.set_terminal_maximized(dock, true);
+                self.focus_maximized_dock(dock);
+            }
         } else {
             let maximized = !self.terminal.dock(dock).maximized;
             self.set_terminal_maximized(dock, maximized);
-            if maximized && (!self.focus.in_terminal() || self.terminal_in_editor()) {
+            if maximized
+                && (self.shown_aux_tab_in(dock).is_some()
+                    || !self.focus.in_terminal()
+                    || self.terminal_in_editor()
+                    || self.terminal.group_dock(self.terminal.group_at) != dock)
+            {
                 self.focus_maximized_dock(dock);
             }
         }
@@ -410,12 +486,17 @@ impl App {
         self.request_redraw();
     }
 
-    /// 最大化面板 `dock` 后焦点放进其中：正显示辅助标签时放进它（结果列表或大纲），标签不换成
-    /// 终端。
+    /// 最大化面板 `dock` 后焦点放进其中：正显示辅助标签时放进它（结果列表、大纲等），标签不换成
+    /// 终端。调试面板和问题面板最大化时以 [`Focus::Debug`] 占位，避免按键和输入法写入被遮挡的
+    /// 编辑区。
     pub(in crate::app) fn focus_maximized_dock(&mut self, dock: Dock) {
         match self.shown_aux_tab_in(dock) {
             Some(crate::app::AuxTab::Result(_)) => self.set_focus(Focus::SearchDock),
             Some(crate::app::AuxTab::Outline) => self.set_focus(Focus::Outline),
+            Some(crate::app::AuxTab::Page(_)) => self.set_focus(Focus::DockPage),
+            Some(crate::app::AuxTab::Debug | crate::app::AuxTab::Problems) => {
+                self.set_focus(Focus::Debug);
+            }
             None => self.focus_terminal_dock(dock),
         }
     }
@@ -426,6 +507,8 @@ impl App {
     pub(in crate::app) fn set_terminal_maximized(&mut self, dock: Dock, maximized: bool) {
         if maximized {
             self.reveal_terminal_dock(dock);
+        } else if self.focus == Focus::Debug {
+            self.set_focus(Focus::Editor);
         }
         if self.terminal.dock(dock).maximized != maximized {
             let grow = match self.terminal.dock(dock).grow.filter(|clock| !clock.done()) {
@@ -452,6 +535,7 @@ impl App {
         self.config.terminal_right = Some(!self.terminal_right());
         self.save_config();
         self.terminal_position_changed();
+        self.keep_one_aux_tab();
         self.relayout();
         self.remember_session();
         self.request_redraw();
@@ -470,5 +554,6 @@ impl App {
                     clock,
                 });
         }
+        self.collapse_empty_docks(true);
     }
 }

@@ -5,7 +5,7 @@
 use crate::app::scroll::set_scroll_line;
 use ropey::Rope;
 use winc_core::{Lines, Selection};
-use winc_editor::diff_view::{DiffView, RIGHT, ReadSelection};
+use winc_editor::diff_view::{DiffView, ReadSelection};
 use winc_editor::{Document, DocumentId};
 
 use super::{CaretShape, VimState};
@@ -23,19 +23,20 @@ pub(super) struct Side {
     text: Rope,
     /// 文本与该侧共用的只读文档，其选区即该侧的选区。
     pub(super) doc: Document,
-    /// Vim 层上一次空闲（普通模式、没有未完成的按键与输入条）之后在该侧按下的键。
-    keys: Vec<Key>,
+    /// Vim 层上一次空闲（普通模式、没有未完成的按键与输入条）之后在该侧按下的键，以及各键是否
+    /// 经过用户的映射。
+    keys: Vec<(Key, bool)>,
     /// 按下 `keys` 中第一个键之前副本的选区。
     start: Selection,
 }
 
 impl Side {
-    /// 记下按下的键 `key`，之前没有记下的键时同时记下此刻的选区。
-    pub(super) fn record(&mut self, key: Key) {
+    /// 记下按下的键 `key` 及其是否经过映射，之前没有记下的键时同时记下此刻的选区。
+    pub(super) fn record(&mut self, key: Key, remap: bool) {
         if self.keys.is_empty() {
             self.start = self.doc.selection;
         }
-        self.keys.push(key);
+        self.keys.push((key, remap));
     }
 }
 
@@ -54,7 +55,7 @@ impl App {
     pub(super) fn vim_side(&self) -> Option<(usize, usize)> {
         let index = self.editor.active?;
         let view = self.editor.documents[index].diff.as_deref()?;
-        let (side, _) = view.read_caret().filter(|_| !view.editing)?;
+        let (side, _) = view.read_caret().filter(|_| view.editing.is_none())?;
         Some((index, side))
     }
 
@@ -64,7 +65,7 @@ impl App {
         if self.focus != Focus::Editor || !state.is_some_and(|state| state.side.is_some()) {
             return false;
         }
-        let keys = self.vim_equivalent(crate::keymap::Action::Copy);
+        let keys = self.vim_equivalent(winc_keymap::Action::Copy);
         keys.is_some_and(|keys| {
             self.vim_feed(keys);
             true
@@ -139,12 +140,12 @@ impl App {
         &self,
         state: &mut VimState,
         messages: &[Message],
-    ) -> Option<(Selection, Vec<Key>)> {
+    ) -> Option<(Selection, Vec<(Key, bool)>)> {
         let held = state.side.as_deref_mut()?;
         let editable = (self.editor.document(held.tab))
             .and_then(|tab| tab.diff.as_deref())
-            .is_some_and(|view| view.new.path.is_some());
-        if held.side == RIGHT && editable && messages.contains(&Message::ReadOnly) {
+            .is_some_and(|view| view.editable_path(held.side).is_some());
+        if editable && messages.contains(&Message::ReadOnly) {
             return Some((held.start, std::mem::take(&mut held.keys)));
         }
         let vim = &state.vim;
@@ -156,19 +157,25 @@ impl App {
 
     /// 打开差异右侧的文件，光标或选区放在 `start` 处，再在文件的文档中依次按下 `keys`。`submit`
     /// 是之后提交给输入条的文字（命令行的命令被拒绝时）。文件读好之前（远端文件）提示只读。
-    pub(super) fn vim_side_edit(&mut self, start: Selection, keys: &[Key], submit: Option<&str>) {
+    pub(super) fn vim_side_edit(
+        &mut self,
+        start: Selection,
+        keys: &[(Key, bool)],
+        submit: Option<&str>,
+    ) {
         let view = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut());
-        if let Some(view) = view {
-            let range = (start.anchor, start.head);
-            view.read_selection = Some(ReadSelection { side: RIGHT, range });
+        if let Some(view) = view
+            && let Some(read) = &mut view.read_selection
+        {
+            read.range = (start.anchor, start.head);
         }
         self.edit_at_read_caret();
         if self.vim_side().is_some() || self.vim_target().is_none() {
             self.flash(t!("editor-vim-diff-read-only"));
             return;
         }
-        for &key in keys {
-            self.vim_press(key);
+        for &(key, remap) in keys {
+            self.vim_press_as(key, remap);
         }
         let Some(text) = submit else {
             return;
@@ -197,7 +204,7 @@ impl App {
     pub(super) fn vim_side_push(&mut self, held: &Side, top: f64) -> f64 {
         let index = self.editor.index_of(held.tab);
         let view = index.and_then(|index| self.editor.documents[index].diff.as_deref_mut());
-        if let Some(view) = view.filter(|view| !view.editing) {
+        if let Some(view) = view.filter(|view| view.editing.is_none()) {
             let selection = held.doc.selection;
             view.read_selection = Some(ReadSelection {
                 side: held.side,
@@ -213,14 +220,11 @@ impl App {
     /// 绘制期间差异视图不在标签中，因此由调用方给出。
     pub(crate) fn vim_diff_caret(&self, view: &DiffView) -> Option<(usize, usize, CaretShape)> {
         let state = self.vim.as_ref()?;
-        if view.editing {
-            let path = view.new.path.as_ref()?;
-            let mut documents = self.editor.documents.iter();
-            let doc =
-                documents.find(|doc| doc.diff.is_none() && doc.path.as_ref() == Some(path))?;
+        if let Some(side) = view.editing {
+            let doc = self.diff_editing_doc(view)?;
             let own = state.doc == Some(doc.id) && state.side.is_none();
             let (pos, shape) = self.vim_caret_in(state, doc).filter(|_| own)?;
-            return Some((RIGHT, pos, shape));
+            return Some((side, pos, shape));
         }
         let held = state.side.as_deref()?;
         let (side, _) = view.read_caret()?;

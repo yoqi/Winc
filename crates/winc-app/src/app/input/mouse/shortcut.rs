@@ -1,6 +1,6 @@
 //! 绑定到快捷键的鼠标键：中键和两个侧键（见 `Stroke::from_mouse`），可以带修饰键。
 
-use crate::keymap::{self, Context, Lookup, Stroke};
+use winc_keymap::{Context, Lookup, Stroke};
 
 use super::*;
 
@@ -51,11 +51,11 @@ impl App {
         };
         // 切换之后才知道按下处的区域：编辑区和终端里限定区域的绑定都留给切换之后。
         let switch = global.then(|| self.press_switch_context(x, y)).flatten();
-        let table = keymap::current();
+        let table = winc_keymap::current();
         let has_scoped = |context| {
-            let area = |b: &keymap::Binding| !b.when.covers(Context::Other);
+            let area = |b: &winc_keymap::Binding| !b.when.covers(Context::Other);
             matches!(
-                keymap::lookup_allowed(&table, stroke, None, context, area),
+                winc_keymap::lookup_allowed(&table, stroke, None, context, area),
                 Lookup::Run(_)
             )
         };
@@ -69,7 +69,7 @@ impl App {
         if scoped && global {
             return false;
         }
-        let Lookup::Run(actions) = keymap::lookup(&table, stroke, None, context) else {
+        let Lookup::Run(actions) = winc_keymap::lookup(&table, stroke, None, context) else {
             return false;
         };
         if scoped
@@ -90,6 +90,9 @@ impl App {
     /// 在 (`x`, `y`) 处按下时 [`Self::on_mouse_down`] 是否先切换前台：换到终端的另一栏或另一个
     /// 终端时返回 [`Context::Terminal`]，换到前台以外的窗格时返回 [`Context::Editor`]。
     fn press_switch_context(&self, x: f32, y: f32) -> Option<Context> {
+        if self.panel_covers(x, y) {
+            return None;
+        }
         if self.terminal_group_to_focus(x, y).is_some()
             || self.terminal_pane_to_focus(x, y).is_some()
         {

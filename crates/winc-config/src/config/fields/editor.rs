@@ -27,9 +27,11 @@ pub(super) const EDITOR: &[Field] = &[
     },
     weight_field!(editor_font_weight),
     bool_field!("fontLigatures", editor_font_ligatures),
+    string_field!("fontFeatures", editor_font_features),
     bool_field!("italicComments", editor_italic_comments),
     bool_field!("wheelZoom", wheel_zoom),
     bool_field!("httpResponseBeside", http_split_response),
+    bool_field!("openPlacesBeside", open_places_beside),
     Field {
         key: "rulers",
         hint: Hint::Array,
@@ -80,6 +82,7 @@ pub(super) const EDITOR: &[Field] = &[
         },
         write: |config| config.tab_width.map(|width| Json::Number(width as f64)),
     },
+    bool_field!("insertSpaces", insert_spaces),
     Field {
         key: "maxTabs",
         hint: Hint::Number,
@@ -230,9 +233,18 @@ pub(super) const EDITOR: &[Field] = &[
     bool_field!("renderControlCharacters", render_control_characters),
     bool_field!("inlineDiagnostics", inline_diagnostics),
     bool_field!("hoverAbove", hover_above),
+    bool_field!("previewImagesOnHover", preview_images_on_hover),
     bool_field!("colorDecorators", color_decorators),
     bool_field!("bracketPairColorization", bracket_pair_colorization),
     string_field!("wordSeparators", word_separators),
+    Field {
+        key: "indentGuides",
+        hint: Hint::Bool,
+        read: |config, value, name, problems| {
+            config.indent_guides = read_bracket_guides(value, name, problems);
+        },
+        write: |config| config.indent_guides.map(bracket_guides_json),
+    },
     Field {
         key: "bracketPairGuides",
         hint: Hint::Bool,
@@ -255,6 +267,16 @@ pub(super) const EDITOR: &[Field] = &[
     },
     bool_field!("highlightActiveBracketPair", highlight_active_bracket_pair),
     bool_field!("smoothScrolling", smooth_scrolling),
+    Field {
+        key: "mouseWheelScrollSensitivity",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-mouse-wheel-speed");
+            config.mouse_wheel_scroll_sensitivity =
+                read_number(value, name, Config::WHEEL_SPEED_RANGE, label, problems)
+        },
+        write: |config| config.mouse_wheel_scroll_sensitivity.map(number),
+    },
     Field {
         key: "smoothCaretMovement",
         hint: Hint::String,
@@ -316,12 +338,16 @@ pub(super) const EDITOR: &[Field] = &[
     cursor_style_field!(cursor_style),
     bool_field!("cursorBlinking", cursor_blinking),
     bool_field!("diffInline", diff_inline),
+    bool_field!("diffAlignUnchanged", diff_align_unchanged),
     bool_field!("diffCollapseUnchanged", diff_collapse_unchanged),
     bool_field!("diffIndentHeuristic", diff_indent_heuristic),
     bool_field!("lineNumbers", line_numbers),
     bool_field!("statusBar", status_bar),
     bool_field!("fullTabNames", full_tab_names),
+    bool_field!("tabBarNavigation", tab_bar_navigation),
+    bool_field!("tabActionCloseVisibility", tab_action_close_visibility),
     bool_field!("closeTabOnDoubleClick", close_tab_on_double_click),
+    bool_field!("renameOnTabClick", rename_on_tab_click),
     bool_field!("newFileOnDoubleClick", new_file_on_double_click),
     bool_field!("restoreWindow", restore_window),
 ];

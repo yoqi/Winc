@@ -14,6 +14,21 @@ pub(in crate::lang) static ADA: Language = Language {
     ..crate::lang::DEFAULT
 };
 
+/// `angular` 的元数据。
+pub(in crate::lang) static ANGULAR: Language = Language {
+    id: "angular",
+    name: "Angular",
+    extensions: &["component.html"],
+    limn: Some(limn::lang::angular),
+    block_comments: &[("<!--", "-->")],
+    names_in_strings: true,
+    name_chars: &['-'],
+    indent_after: &['{'],
+    tag_indent: true,
+    indent_unit: "  ",
+    ..crate::lang::DEFAULT
+};
+
 /// `antlr` 的元数据。
 pub(in crate::lang) static ANTLR: Language = Language {
     id: "antlr",
@@ -104,6 +119,20 @@ pub(in crate::lang) static ASTRO: Language = Language {
     tag_indent: true,
     indent_unit: "  ",
     first_line: true,
+    ..crate::lang::DEFAULT
+};
+
+/// `autohotkey` 的元数据。
+pub(in crate::lang) static AUTOHOTKEY: Language = Language {
+    id: "autohotkey",
+    name: "AutoHotkey",
+    extensions: &["ahk", "ahk2", "ah2"],
+    limn: Some(limn::lang::ahk),
+    ignore_case: true,
+    line_comments: &[";"],
+    block_comments: &[("/*", "*/")],
+    single_quote_string: true,
+    indent_after: &['{', '(', '['],
     ..crate::lang::DEFAULT
 };
 
@@ -408,33 +437,5 @@ pub(in crate::lang) static ELM: Language = Language {
     single_quote_string: true,
     triple_quotes: true,
     indent_after: &['=', '(', '[', '{'],
-    ..crate::lang::DEFAULT
-};
-
-/// `erlang` 的元数据。
-pub(in crate::lang) static ERLANG: Language = Language {
-    id: "erlang",
-    name: "Erlang",
-    extensions: &["erl", "hrl", "escript"],
-    file_names: &["rebar.config", "rebar.lock"],
-    interpreters: &["escript"],
-    limn: Some(limn::lang::erlang),
-    line_comments: &["%"],
-    single_quote_string: true,
-    indent_after: &['{', '(', '['],
-    ..crate::lang::DEFAULT
-};
-
-/// `fish` 的元数据。
-pub(in crate::lang) static FISH: Language = Language {
-    id: "fish",
-    name: "Fish",
-    extensions: &["fish"],
-    interpreters: &["fish"],
-    limn: Some(limn::lang::fish),
-    line_comments: &["#"],
-    single_quote_string: true,
-    backtick_string: true,
-    indent_after: &['{'],
     ..crate::lang::DEFAULT
 };

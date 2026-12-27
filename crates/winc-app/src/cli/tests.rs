@@ -108,6 +108,11 @@ fn winc_links_open_files_at_a_line() {
         "winc://file//host/share/a.rs".to_owned(),
         "winc://file/%5C%5Chost%5Cshare%5Ca.rs".to_owned(),
         "winc://file/%2F%2Fhost/share/a.rs".to_owned(),
+        // 虚拟路径指定连接的主机，消去 `..` 之后才成为虚拟路径的同样不接受。
+        #[cfg(unix)]
+        "winc://file/dev/null/winc-remote:me@host/x".to_owned(),
+        #[cfg(unix)]
+        "winc://file/x/../dev/null/winc-remote:me@host/x".to_owned(),
     ] {
         assert_eq!(link(&bad), None, "{bad}");
     }
@@ -207,4 +212,33 @@ fn ssh_arguments_name_a_remote_folder_and_files() {
     ] {
         assert!(args(list).is_err(), "{list:?}");
     }
+}
+
+/// `文件 行 列` 三个独立参数（`launch-editor` 对未知编辑器的调用）是同一个文件的位置，没有文件
+/// 参数在前时数字照常是目标，`-g` 之后的 `文件:行:列` 照常拆分。
+#[test]
+fn numbers_after_a_file_are_its_line_and_column() {
+    let parsed = args(&[
+        "a.vue", "2", "7", "b.rs", "5", "-g", "c.rs:4:2", "d.rs", "0",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed.targets,
+        [
+            at("a.vue", Some(1), Some(6)),
+            at("b.rs", Some(4), None),
+            at("c.rs", Some(3), Some(1)),
+            at("d.rs", None, None),
+            at("0", None, None),
+        ]
+    );
+    for paths in [
+        &["2", "3"][..],
+        &[".", "7"],
+        &["new-dir/", "7"],
+        &["a.rs", "18446744073709551615", "2"],
+    ] {
+        assert_eq!(args(paths).unwrap().targets.len(), paths.len());
+    }
+    assert_eq!(args(&["--", "a.rs", "2"]).unwrap().targets.len(), 2);
 }

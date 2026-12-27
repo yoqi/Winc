@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use cpui_render::Color;
 
 use super::*;
-use crate::layout::scrollbar_thumb;
+use winc_layout::DebugPane;
+use winc_layout::scrollbar_thumb;
 
 /// 滚动停止（或鼠标离开滚动条）后，滚动条保持完全显示的时长（取自调参）。
 const SCROLLBAR_HOLD: Duration = Duration::from_millis(800);
@@ -53,6 +54,14 @@ pub(crate) enum ScrollArea {
     GitPanel,
     /// 文件视图底部大纲的符号列表。
     Outline,
+    /// 调试面板的调用栈。
+    DebugStack,
+    /// 调试面板的变量。
+    DebugVariables,
+    /// 调试面板的输出。
+    DebugConsole,
+    /// 问题面板的列表。
+    Problems,
     /// Git 日志左侧的分支面板。
     LogBranches,
     /// 设置页的内容，包括快捷键列表。
@@ -87,11 +96,17 @@ pub(crate) enum ScrollArea {
     LspDoc,
     /// 「在文件中查找」预览区中代码的水平滚动条。
     SearchPreview,
+    /// 插件输入与选择安装插件对话框的列表滚动条。
+    PluginInput,
+    /// 窗口内提示框的正文滚动条。
+    Alert,
 }
 
 impl ScrollArea {
     /// 全部区域，遍历时用。浮在其他区域之上的选择面板和查找对话框排在前面，悬停时先匹配。
-    const ALL: [ScrollArea; 30] = [
+    const ALL: [ScrollArea; 36] = [
+        ScrollArea::Alert,
+        ScrollArea::PluginInput,
         ScrollArea::Picker,
         ScrollArea::SearchResults,
         ScrollArea::Editor,
@@ -105,6 +120,10 @@ impl ScrollArea {
         ScrollArea::CommitHistory,
         ScrollArea::GitPanel,
         ScrollArea::Outline,
+        ScrollArea::DebugStack,
+        ScrollArea::DebugVariables,
+        ScrollArea::DebugConsole,
+        ScrollArea::Problems,
         ScrollArea::LogBranches,
         ScrollArea::Settings,
         ScrollArea::SettingsNav,
@@ -136,6 +155,7 @@ impl ScrollArea {
             ScrollArea::Panel => Some(Scrollbar::Panel),
             ScrollArea::Picker => Some(Scrollbar::Picker),
             ScrollArea::SearchResults => Some(Scrollbar::SearchResults),
+            ScrollArea::SearchPreview => Some(Scrollbar::SearchPreview),
             ScrollArea::Commit => Some(Scrollbar::Commit),
             ScrollArea::CommitHistory => Some(Scrollbar::CommitHistory),
             ScrollArea::GitPanel => Some(Scrollbar::GitPanel),
@@ -152,11 +172,16 @@ impl ScrollArea {
             ScrollArea::EditorOutline => Some(Scrollbar::EditorOutline),
             ScrollArea::Table => Some(Scrollbar::Table),
             ScrollArea::TableHorizontal => Some(Scrollbar::TableHorizontal),
+            ScrollArea::DebugStack => Some(Scrollbar::Debug(DebugPane::Stack)),
+            ScrollArea::DebugVariables => Some(Scrollbar::Debug(DebugPane::Variables)),
+            ScrollArea::DebugConsole => Some(Scrollbar::Debug(DebugPane::Console)),
+            ScrollArea::Problems => Some(Scrollbar::Problems),
             ScrollArea::Suggest
             | ScrollArea::LspTip
             | ScrollArea::LspHint
             | ScrollArea::LspDoc
-            | ScrollArea::SearchPreview => None,
+            | ScrollArea::PluginInput
+            | ScrollArea::Alert => None,
         }
     }
 
@@ -197,7 +222,7 @@ impl Tween {
 
 /// 一个区域的滚动条显示状态。
 #[derive(Debug, Clone, Copy, Default)]
-struct Reveal {
+pub(crate) struct Reveal {
     /// 上一帧绘制时区域中显示的对象和滚动位置，用来发现滚动。
     seen: Option<(u64, f32)>,
     /// 开始计时的时刻：最近一次滚动，或鼠标离开、拖动结束的时刻。
@@ -211,6 +236,18 @@ struct Reveal {
     opacity: Tween,
     /// 颜色加深程度的过渡。
     heat: Tween,
+}
+
+impl Reveal {
+    /// 返回保持显示的截止时刻。
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.since.map(|since| since + SCROLLBAR_HOLD)
+    }
+
+    /// 滑块是否仍在淡入、淡出或变色。
+    pub(crate) fn animating(&self) -> bool {
+        self.opacity.running() || self.heat.running()
+    }
 }
 
 /// 编辑区窗格里的滚动条：拆分后每个窗格各有一份显示状态。
@@ -230,11 +267,20 @@ pub(crate) const PANE_AREAS: [ScrollArea; 12] = [
 ];
 
 /// 各区域滚动条的显示状态，以及鼠标所在的滚动条。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Scrollbars {
     reveals: [Reveal; ScrollArea::ALL.len()],
     /// 鼠标所在的滚动条：位于某个区域靠右边缘（水平滚动条为下边缘）[`SCROLLBAR_HIT`] 的范围内。
     hovered: Option<ScrollArea>,
+}
+
+impl Default for Scrollbars {
+    fn default() -> Self {
+        Self {
+            reveals: std::array::from_fn(|_| Reveal::default()),
+            hovered: None,
+        }
+    }
 }
 
 impl Scrollbars {
@@ -291,11 +337,28 @@ impl App {
         scroll: f32,
         rect: Option<Rect>,
     ) -> ThumbLook {
-        let now = Instant::now();
         let active = area.bar().is_some_and(|bar| self.scrollbar_active(bar));
         let held = self.scroll.bars.hovered == Some(area) || active;
-        let reveal = &mut self.scroll.bars.reveals[area as usize];
+        let mut reveal = self.scroll.bars.reveals[area as usize];
+        // 模态对话框（插件输入、窗口内提示框）的滚动条在悬停时也加深滑块。
+        let heated =
+            active || (matches!(area, ScrollArea::PluginInput | ScrollArea::Alert) && held);
+        let look = self.thumb_look(&mut reveal, owner, scroll, rect, held, heated);
+        self.scroll.bars.reveals[area as usize] = reveal;
+        look
+    }
 
+    /// 固定区域与页面内的滚动条共用显示时长和过渡曲线。
+    pub(crate) fn thumb_look(
+        &mut self,
+        reveal: &mut Reveal,
+        owner: u64,
+        scroll: f32,
+        rect: Option<Rect>,
+        held: bool,
+        heated: bool,
+    ) -> ThumbLook {
+        let now = Instant::now();
         let changed = reveal.seen.is_some_and(|(o, _)| o != owner);
         let scrolled = matches!(reveal.seen, Some((o, s)) if o == owner && s != scroll);
         // 换了显示的对象（例如切换文档）时，上一个对象的滚动条立即隐藏，不做过渡。鼠标离开或
@@ -319,9 +382,8 @@ impl App {
             SCROLLBAR_HIDE
         };
         let opacity = self.retarget(opacity, if visible { 1.0 } else { 0.0 }, duration);
-        let heat = self.retarget(heat, if active { 1.0 } else { 0.0 }, SCROLLBAR_HEAT);
+        let heat = self.retarget(heat, if heated { 1.0 } else { 0.0 }, SCROLLBAR_HEAT);
 
-        let reveal = &mut self.scroll.bars.reveals[area as usize];
         reveal.opacity = opacity;
         reveal.heat = heat;
         ThumbLook {
@@ -352,12 +414,15 @@ impl App {
     /// 设置浮层打开时只认设置页的滚动条，浮层下方的区域不响应。
     pub(in crate::app) fn update_scrollbar_hover(&mut self, x: f32, y: f32) {
         let settings = self.settings.open;
-        let covered = self.overlays.form_dialog.is_some() || self.modal_open();
+        let covered = self.overlays.has_dialog() || self.modal_open();
         let hovered = ScrollArea::ALL.into_iter().find(|&area| {
             let in_settings = matches!(area, ScrollArea::Settings | ScrollArea::SettingsNav);
-            // 对话框中选择基准的面板盖在对话框之上，它的滚动条照常响应。
-            let above = area == ScrollArea::Picker && self.picker_chooses_form_base();
-            if (covered && !above) || settings != in_settings {
+            // 窗口内提示框、插件输入/选择对话框与对话框基准面板盖在模态层之上，其滚动条照常响应。
+            let modal_dialog = (area == ScrollArea::Alert && self.overlays.alert.is_some())
+                || (area == ScrollArea::PluginInput && self.overlays.plugin_input.is_some());
+            let above =
+                modal_dialog || (area == ScrollArea::Picker && self.picker_chooses_form_base());
+            if (covered && !above) || (!modal_dialog && settings != in_settings) {
                 return false;
             }
             // 鼠标在展开了完整名称的一行上：不唤出文件树的滚动条。
@@ -442,10 +507,6 @@ impl App {
 
     /// 是否有滚动条正在淡入、淡出或变色，需要逐帧重绘。
     pub(in crate::app) fn scrollbars_animating(&self) -> bool {
-        self.scroll
-            .bars
-            .reveals
-            .iter()
-            .any(|reveal| reveal.opacity.running() || reveal.heat.running())
+        self.scroll.bars.reveals.iter().any(Reveal::animating)
     }
 }

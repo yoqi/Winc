@@ -5,6 +5,7 @@
 //! 滚动使用文档的通用逻辑；左侧为提交列表（提交图、说明、作者、时间），右侧为选中提交的详情。
 
 mod arrive;
+mod blamed;
 mod branches;
 pub(crate) mod columns;
 mod compare;
@@ -14,10 +15,13 @@ mod filter;
 mod follow;
 mod frame;
 mod keys;
+mod load;
 pub(crate) mod menus;
 mod parts;
 mod picked;
 mod repository;
+mod select;
+pub(crate) use select::{LogChoice, LogChoices};
 mod time;
 mod tree;
 
@@ -52,14 +56,16 @@ use std::time::{Duration, Instant};
 
 use cpui_render::Rect;
 use winc_editor::diff_view::{BlameSource, DiffSide, DiffView};
-use winc_editor::encoding::decode_unknown;
 use winc_editor::format::Cancel;
-use winc_editor::git::log::{Arrival, Compare, Details, Part, Recount, Span};
-use winc_editor::git::{BranchScope, Commit, CommitFile, Git, LogQuery, LogStream, Ref};
-use winc_editor::{DocumentId, LARGE_FILE, looks_binary};
+use winc_editor::git::log::{
+    Arrival, CommitKey, Compare, Details, LogView, Part, Recount, RepositoryLog, Span,
+};
+use winc_editor::git::{BranchScope, Commit, CommitFile, Git, LogQuery, Ref};
+use winc_editor::{DocumentId, LARGE_FILE};
 use winc_i18n::t;
 use winit::keyboard::{Key, NamedKey};
 
+use super::branch::run_switch;
 use super::unusable;
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 use crate::app::{App, Focus, UserEvent};
@@ -90,6 +96,9 @@ pub(crate) type AuthorFitKey = (DocumentId, u64, bool, usize, u32);
 pub enum LogTarget {
     /// 一个提交（`commits` 的下标）。
     Row(usize),
+    /// 提交图中的圆点（`commits` 的下标）：点击与右键等同于该行，悬停时保持该提交所在连线高亮，
+    /// 沿连线移动经过圆点时不闪烁。
+    Dot(usize),
     /// 提交行中的作者头像：悬停时提示作者的名字和邮箱（列表较窄、只绘制头像时用于辨认作者），
     /// 点击头像等同于点击该行。
     Avatar(usize),
@@ -120,20 +129,26 @@ pub enum LogTarget {
     ToggleMessage,
     /// 详情中「所在分支」超出 3 行时的「等另外 N 个」/「收起」。
     ToggleBranches,
-    /// 列表标题栏右端的「刷新」。
+    /// 左侧竖栏：「刷新」。
     Refresh,
+    /// 左侧竖栏：「获取」。
+    Fetch,
+    /// 左侧竖栏：「与本地工作区比较」（选中提交时可用）。
+    CompareWorktree,
+    /// 左侧竖栏：「拣选」（选中提交且空闲时可用）。
+    CherryPick,
+    /// 左侧竖栏：「定位到当前 HEAD」。
+    LocateHead,
+    /// 左侧竖栏：「全部展开分支树」。
+    BranchesExpandAll,
+    /// 左侧竖栏：「全部折叠分支树」。
+    BranchesCollapseAll,
     /// 列表标题栏的提交筛选输入框。
     Search,
     /// 左侧标题栏的分支、标签搜索输入框。
     BranchSearch,
-    /// 标题栏的「分支」下拉，点击时弹出分支菜单。
-    Branch,
-    /// 标题栏的「作者」下拉，点击时弹出作者菜单。
-    Author,
-    /// 标题栏的「日期」下拉，点击时弹出日期菜单。
-    Date,
-    /// 标题栏的「路径」下拉，点击时弹出路径菜单。
-    Path,
+    /// 标题栏的筛选下拉。
+    Filter(LogPill),
     /// 详情里改动的文件一行右端的按钮：平铺与树之间切换。
     FilesLayout,
     /// 详情里改动的文件一行右端的「全部折叠」「全部展开」：有展开着的目录时全部折叠，否则
@@ -153,8 +168,8 @@ pub enum LogTarget {
     RefsEdge,
     /// 分支面板的第几行（[`App::log_branch_rows`] 的下标）。
     BranchRow(usize),
-    /// 分支面板第几行分支的拉取按钮。
-    PullBranch(usize),
+    /// 分支面板第几行左侧的收藏星标按钮（切换收藏状态）。
+    StarBranch(usize),
     /// 列表标题栏的「清除筛选」：只清除提交列表的筛选条件，不影响分支、标签搜索。
     ClearFilters,
     /// 列表与详情之间的分隔线：左右拖动改变详情一栏的宽度，双击恢复默认宽度。
@@ -241,6 +256,8 @@ pub enum LogConfirmed {
     ///
     /// 参数是完整的提交号。
     Detach(String),
+    /// 将提交拣选到当前分支。
+    CherryPick { oid: String, merge: bool },
     /// 签出一个标签指向的提交，进入分离的 `HEAD`；参数是标签名。
     CheckoutTag(String),
     /// 将当前分支硬重置到该提交。
@@ -250,7 +267,7 @@ pub enum LogConfirmed {
     /// 使用 `Box`：储藏包含父提交、时间和说明，直接内联会增大发往事件循环的每个事件的大小。
     DropStash(Box<winc_editor::git::Stash>),
     /// 删除指定仓库中已确认的储藏提交。
-    DropStashes(Box<(PathBuf, Vec<String>)>),
+    DropStashes(Vec<String>),
     /// 删除一个本地分支；第二项为真时连同未合并的提交一并删除；第三项为真时一并删除该分支
     /// 自己的上游远程分支（[`App::run_delete_branch`]）。
     DeleteBranch(String, bool, bool),
@@ -260,18 +277,8 @@ pub enum LogConfirmed {
     DeleteTag(String, winc_editor::git::TagTarget),
     /// 移除一个远程仓库。
     RemoveRemote(String),
-    /// 删除范围里的第一个提交，之后的提交重新应用（[`App::drop_commit`]）。
-    DropCommit(Box<winc_editor::git::RebasePlan>),
-}
-
-impl LogConfirmed {
-    /// 是否从日志中的一个提交发起，因而在日志标签所在的仓库里执行。
-    pub(in crate::app) fn starts_in_log(&self) -> bool {
-        matches!(
-            self,
-            LogConfirmed::Detach(_) | LogConfirmed::ResetHard(_) | LogConfirmed::DropCommit(_)
-        )
-    }
+    /// 删除范围里指定的提交，其余提交重新应用（[`App::drop_commit`]）。
+    DropCommit(Box<winc_editor::git::RebasePlan>, Vec<String>),
 }
 
 /// 一个提交上的本地分支；签出时优先签出该分支，不进入分离的 `HEAD`。
@@ -289,8 +296,21 @@ pub(crate) fn history_title(path: &Path) -> String {
 
 /// 后台返回的结果。
 enum Loaded {
+    /// 远端单文件按需查找所属 Git 仓库的结果。
+    HistoryRoot {
+        path: PathBuf,
+        lines: Option<(usize, usize)>,
+        root: Option<PathBuf>,
+    },
+    Choices {
+        cancel: Cancel,
+        result: Result<Vec<String>, String>,
+    },
     /// 「转到提交号、分支或标签」的解析结果：完整的提交号，以及它是否在不筛选的日志中。
     GoTo {
+        doc: DocumentId,
+        generation: u64,
+        root: PathBuf,
         revision: String,
         result: Result<(String, bool), String>,
     },
@@ -300,9 +320,18 @@ enum Loaded {
         /// 发出请求时日志的版本号（[`winc_editor::git::log::LogView`]）；不一致时丢弃。
         generation: u64,
         result: Result<Vec<Commit>, String>,
-        stream: Option<LogStream>,
+        stream: Option<RepositoryLog>,
+        unmerged: Option<std::collections::HashSet<String>>,
+        /// 第一批提交（`skip == 0`）的实际耗时，用于判断是否提示建立 `commit-graph` 索引。
+        elapsed: Option<Duration>,
     },
-    /// 从头读取时按提交号找到的提交（[`LogStream::take_pinned`]），先于第一批交回。
+    /// 在后台为本地仓库建立 `commit-graph` 索引的结果。
+    CommitGraph {
+        root: PathBuf,
+        cancel: Cancel,
+        result: Result<(), String>,
+    },
+    /// 从头读取时按提交号找到的提交（[`RepositoryLog::take_pinned`]），先于第一批交回。
     Pinned {
         doc: DocumentId,
         generation: u64,
@@ -311,7 +340,8 @@ enum Loaded {
     /// 一个提交的详情。
     Details {
         doc: DocumentId,
-        oid: String,
+        generation: u64,
+        key: CommitKey,
         message: Result<String, String>,
         files: Result<Vec<CommitFile>, String>,
         /// 改动的文件对照的版本（见 [`Details::base`]）。
@@ -330,14 +360,14 @@ enum Loaded {
     /// 包含一个提交的分支（[`Git::containing_branches`]）。
     Branches {
         doc: DocumentId,
-        oid: String,
+        generation: u64,
+        key: CommitKey,
         result: Result<Vec<String>, String>,
     },
     /// 比较两个版本时两者之间改动的文件。
     Compare {
         doc: DocumentId,
-        from: String,
-        to: String,
+        request: u64,
         files: Result<Vec<CommitFile>, String>,
     },
     /// 合并查看几个提交时，被几个所选提交改动的文件按真实差异重算的结果
@@ -354,7 +384,7 @@ enum Loaded {
         /// 发起时的 `LogView::compare_request`。
         request: u64,
         revision: String,
-        result: Result<Compare, String>,
+        result: Result<Box<Compare>, String>,
     },
     /// 一个文件在一次提交中的差异，打开为标签。
     Diff {
@@ -364,8 +394,17 @@ enum Loaded {
         source: Arc<LogDiffSource>,
         /// 文件在 `source.files` 中的下标。
         file: usize,
+        /// 打开后显示右侧的第几行（从 0 起），`None` 时按 [`App::land_diff_file`]。
+        line: Option<usize>,
         title: String,
         view: Result<Prepared, String>,
+    },
+    /// 把日志中单个文件恢复到工作区的结果。
+    Restored {
+        root: PathBuf,
+        path: PathBuf,
+        rev: String,
+        result: Result<(), String>,
     },
 }
 
@@ -376,13 +415,17 @@ pub(in crate::app) struct LogDiffSource {
     root: PathBuf,
     /// 旧的一侧的提交；根提交没有父提交，为 `None`。
     old: Option<String>,
-    /// 新的一侧的提交。
+    /// 新的一侧的提交；与工作区比较时为空。
     new: String,
+    /// 为真时新的一侧是本地工作区，打开文件时右侧为磁盘内容且可直接编辑。
+    worktree: bool,
     /// 是否为恰有两个父提交的合并提交。
     ///
     /// 两个父提交都改过的文件打开成三栏审阅，其余文件仍是两栏差异。第二个父提交在后台按
     /// `{提交}^2` 解析：按路径筛选的日志里列表上的父提交是改写过的。
     merge: bool,
+    /// 是否从逐行追溯打开，这样的差异不要求日志开着，见 [`App::log_diff_open`]。
+    blamed: bool,
     /// 标题中显示的版本：提交号，或「旧…新」两个提交号。
     version: String,
     /// 提交说明的第一行；比较两个版本时为空。
@@ -399,7 +442,11 @@ pub(in crate::app) struct LogDiffSource {
 impl LogDiffSource {
     /// 两侧的提交，文件栏按它区分是哪组文件。
     fn id(&self) -> String {
-        format!("{}..{}", self.old.as_deref().unwrap_or_default(), self.new)
+        if self.worktree {
+            format!("{}..worktree", self.old.as_deref().unwrap_or_default())
+        } else {
+            format!("{}..{}", self.old.as_deref().unwrap_or_default(), self.new)
+        }
     }
 
     /// 第 `file` 个文件对照的旧、新两个版本。
@@ -433,7 +480,7 @@ pub(crate) enum RefPopoverHit {
 #[derive(Debug, Clone)]
 pub(crate) struct LogRefsPopover {
     /// 所属提交的完整提交号。
-    pub oid: String,
+    pub key: CommitKey,
     /// 锚点矩形（「+N」徽章在窗口中的位置，逻辑像素）。
     pub anchor: Rect,
     /// 弹窗自身在窗口中的矩形（绘制时更新）。
@@ -457,12 +504,6 @@ pub(crate) struct LogState {
     ///
     /// 只过滤分支面板里的树，不改提交列表的筛选条件；所有日志标签共用。
     pub branch_filter: TextField,
-    /// 作者菜单中列出的作者，弹出菜单时从已读取的提交中收集；菜单项按下标对应。
-    pub authors: Vec<String>,
-    /// `authors` 是哪个日志标签的：按作者筛选时只沿用同一个标签上次的名单。
-    pub(super) authors_of: Option<DocumentId>,
-    /// 路径菜单中列出的路径（相对仓库根目录），弹出菜单时收集；菜单项按下标对应。
-    pub paths: Vec<String>,
     /// 打开文件差异的标签；依次查看多个文件时只占用一个标签。
     preview: Option<DocumentId>,
     /// 当前预览对应的提交及文件列表，独立于日志中后来选中的提交。
@@ -478,7 +519,7 @@ pub(crate) struct LogState {
     /// 展开了全部「所在分支」的提交；其余提交最多显示 3 行。
     pub branches_expanded: Option<String>,
     /// 双击（或文件历史中选中）时改动文件尚未读取完成的提交；读取完成后打开其第一个文件。
-    open_first: Option<String>,
+    open_first: Option<CommitKey>,
     /// 要选中但尚未读取到的提交：日志标签与目标（逐行追溯、父提交或提交图连线触发）。
     seek: Option<(DocumentId, arrive::SeekTarget)>,
     /// 悬停行中延伸到列表右边界仍显示不全的说明；悬停片刻后提示完整说明。
@@ -528,8 +569,8 @@ pub(crate) struct LogState {
     pub refs_w: Option<f32>,
     /// 列表当前放得下的独立分支列最大宽度（逻辑像素）；绘制时更新。
     pub refs_room: f32,
-    /// 时间一列的宽度，和算它时的字号、界面语言；绘制时更新。
-    pub date_fit: Option<((u32, winc_i18n::Locale), f32)>,
+    /// 时间一列的宽度，和算它时的字号、界面文字的版本；绘制时更新。
+    pub date_fit: Option<((u32, winc_i18n::Revision), f32)>,
     /// 分支面板里名字截短了的行（[`App::log_branch_rows`] 的下标）；悬停时提示全名。
     ///
     /// 绘制时更新。
@@ -540,6 +581,10 @@ pub(crate) struct LogState {
     pub branches_scroll: f32,
     /// 分支面板的最大滚动距离（逻辑像素），绘制时按行数计算。
     pub branches_max: f32,
+    /// 最左侧竖向工具栏滚动的距离（逻辑像素）。
+    pub rail_scroll: f32,
+    /// 最左侧竖向工具栏的最大滚动距离（逻辑像素），绘制时按按钮总高计算。
+    pub rail_max: f32,
     /// 分支面板里正在展开、收起的组或目录。
     pub(crate) branch_fold: Option<PanelFold>,
     /// 标题栏各个筛选下拉的宽度过渡：换了筛选条件、文字变长变短时宽度缓动，旧文字淡出、新文字
@@ -563,9 +608,9 @@ pub(crate) struct LogState {
     /// 点击了「刷新」的日志标签；第一批提交返回时提示已刷新，没有新提交时列表不变，需要提示。
     pub refreshing: Option<DocumentId>,
     /// 跳转前选中的提交（沿提交图的线或点击父提交跳转后，「后退」回到这些提交），新的在后。
-    pub back: Vec<String>,
+    pub back: Vec<CommitKey>,
     /// 后退后可以再前进到的提交，新的在后；发生新的跳转时清空。
-    pub forward: Vec<String>,
+    pub forward: Vec<CommitKey>,
     /// 详情中可选中复制的文字（绘制时更新）。
     ///
     /// 选中的提交变化或点击其他区域时清空。
@@ -579,11 +624,9 @@ pub(crate) struct LogState {
     /// 详情一栏的最大滚动距离（逻辑像素），绘制时按内容高度计算。
     pub details_max: f32,
     /// 正在后台读取详情的提交（选中的与预取的），同一提交不重复读取。
-    fetching: HashSet<String>,
+    fetching: HashSet<(DocumentId, u64, CommitKey)>,
     /// 正在后台查找包含它的分支的提交。
-    branches_fetching: HashSet<String>,
-    /// 没查出包含它的分支的提交（超时、出错）：详情里不画「所在分支」。
-    pub(crate) branches_failed: HashSet<String>,
+    branches_fetching: HashSet<(DocumentId, u64, CommitKey)>,
     /// 选中停下以后才去查所在分支：日志标签和开始查的时刻（见 [`App::log_tick`]）。
     branches_due: Option<(DocumentId, Instant)>,
     /// 各日志标签打开的 `git log`（[`Git::log_stream`]）及打开时的重新读取次数。
@@ -592,14 +635,21 @@ pub(crate) struct LogState {
     ///
     /// 读取期间由后台任务持有，返回后再放回此处；重新读取、读取完毕或关闭标签时移除，
     /// `git` 进程随之结束。
-    streams: HashMap<DocumentId, (u64, LogStream)>,
+    streams: HashMap<DocumentId, (u64, RepositoryLog)>,
     /// 各日志标签当前的 `git log`（读取中的或保留在 `streams` 中的）的取消句柄。
     ///
     /// 条件变了而后台仍在读取作废的一批时取消，不必等它读完这一批（按说明筛选时可能要走完整段
     /// 历史）才按新的条件读取。
     reading: HashMap<DocumentId, Cancel>,
-    /// 换了仓库、还没读到它的分支：日志等读到以后按当前分支读取。
-    waiting_branches: bool,
+    /// 不可见（面板收起或非当前标签）时跳过立即重拉的日志文档，重新可见时再按需刷新。
+    dirty: HashSet<DocumentId>,
+    /// 最近查看过的单仓库默认日志缓存（按最近使用顺序，最多保留 3 个仓库），
+    /// 多仓库来回切换时直接恢复，避免反复重扫提交历史。
+    repo_cache: Vec<CachedLogView>,
+    /// 本次会话中已提示过建立 `commit-graph` 索引的仓库，避免重复弹窗打扰。
+    commit_graph_prompted: HashSet<PathBuf>,
+    /// 正在后台建立 `commit-graph` 索引的仓库与取消句柄。
+    commit_graph_building: Option<(PathBuf, Cancel)>,
     /// 详情栏中已折行的提交说明，绘制时填入（见 [`Wrapped`]）。
     pub(crate) wrapped: std::cell::RefCell<Option<std::rc::Rc<Wrapped>>>,
     /// 选中提交在已读取的提交中的子提交，绘制详情时填入（见 [`Children`]）。
@@ -613,9 +663,17 @@ pub(super) struct Children {
     /// 已读取的提交数。
     loaded: usize,
     /// 父提交的完整提交号。
-    parent: String,
+    parent: CommitKey,
     /// 子提交的完整提交号，按日志中的顺序。
     oids: Rc<[String]>,
+}
+
+/// 缓存的单仓库默认日志快照，切回最近查看过的仓库时瞬间恢复。
+pub(super) struct CachedLogView {
+    pub root: PathBuf,
+    pub head: Option<String>,
+    pub view: LogView,
+    pub scroll: f64,
 }
 
 /// 详情栏中已折行的提交说明：各行在原文中的字节范围。
@@ -636,13 +694,7 @@ impl LogState {
     ///
     /// 后台正在读取的流返回时文档已不存在，随结果一起丢弃。
     pub(super) fn forget(&mut self, id: DocumentId) {
-        self.streams.remove(&id);
-        if let Some(cancel) = self.reading.remove(&id) {
-            cancel.cancel();
-        }
-        if self.seek.as_ref().is_some_and(|(doc, _)| *doc == id) {
-            self.seek = None;
-        }
+        self.restarted(id);
         if self.preview == Some(id) {
             self.preview = None;
             self.tree = None;
@@ -657,9 +709,6 @@ impl Default for LogState {
             results: channel(),
             filter: TextField::default(),
             branch_filter: TextField::default(),
-            authors: Vec::new(),
-            authors_of: None,
-            paths: Vec::new(),
             preview: None,
             tree: None,
             diff_request: 0,
@@ -692,6 +741,8 @@ impl Default for LogState {
             files: tree::FilesPanel::default(),
             branches_scroll: 0.0,
             branches_max: 0.0,
+            rail_scroll: 0.0,
+            rail_max: 0.0,
             branch_fold: None,
             branches_motion: None,
             details_motion: None,
@@ -709,11 +760,13 @@ impl Default for LogState {
             details_max: 0.0,
             fetching: HashSet::new(),
             branches_fetching: HashSet::new(),
-            branches_failed: HashSet::new(),
             branches_due: None,
             streams: HashMap::new(),
             reading: HashMap::new(),
-            waiting_branches: false,
+            dirty: HashSet::new(),
+            repo_cache: Vec::new(),
+            commit_graph_prompted: HashSet::new(),
+            commit_graph_building: None,
             wrapped: Default::default(),
             children: Default::default(),
         }
@@ -721,418 +774,6 @@ impl Default for LogState {
 }
 
 impl App {
-    /// 打开日志（命令「Git：显示日志」）：在 Git 面板或编辑区的标签中，见
-    /// [`App::open_log_document`]；已打开时切换到它。
-    pub(in crate::app) fn git_show_log(&mut self) {
-        self.show_repository_log(false);
-    }
-
-    /// 从文件树打开指定仓库的日志。刚切换仓库或分支仍在读取时，等读到分支再按当前分支打开。
-    pub(in crate::app) fn git_show_log_for(&mut self, root: PathBuf) {
-        let changed = self.git.root.as_ref() != Some(&root);
-        self.git_set_root(Some(root));
-        self.show_repository_log(changed);
-    }
-
-    fn show_repository_log(&mut self, switched: bool) {
-        if self.git.root.is_none() {
-            self.flash(t!("git-not-a-repository"));
-            return;
-        }
-        let wait_for_branches = self.git.branches.is_empty()
-            && self.git.running.is_some()
-            && (switched || self.git.status.is_none() || self.git.refs_wanted);
-        let (id, new) = self.open_log_document(log_title());
-        if new {
-            // 默认显示全部分支并自动定位到当前分支 HEAD；关闭「日志默认显示全部分支」时只显示当前分支。
-            let (root, branches) = (self.git.root.clone(), self.default_log_branches());
-            if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
-                view.restart(root, branches);
-            }
-            if wait_for_branches {
-                self.git.log.waiting_branches = true;
-                self.git.log.list_waiting = Some(Instant::now() + LOADING_DELAY);
-            } else {
-                self.seek_log_head(id);
-                self.load_log(id);
-            }
-        }
-        self.sync_log_filter();
-        self.set_focus(self.log_focus());
-        self.relayout();
-        self.leave_unshown_panel();
-        self.request_redraw();
-    }
-
-    /// 打开日志标签并选中提交 `oid`（由逐行追溯的点击触发）。
-    ///
-    /// 该提交尚未读取时（被筛选掉或位于后续批次），清除筛选并从头读取，逐批读取直至读到该提交
-    /// 后选中（见 `LogState::seek`）。
-    pub(in crate::app) fn git_show_log_at(&mut self, oid: &str) {
-        self.show_log_commit(oid, false);
-    }
-
-    /// 打开日志标签并选中提交 `oid`（完整的提交号）：已列出时直接选中，否则清除筛选条件从头
-    /// 读取，读取到后选中。
-    ///
-    /// `pin` 为真时把该提交固定在列表最前面（见 `LogQuery::pin`），用于任何分支都走不到、
-    /// 因而不在日志中的提交。
-    fn show_log_commit(&mut self, oid: &str, pin: bool) {
-        if self.git.root.is_none() {
-            return;
-        }
-        let (id, new) = self.open_log_document(log_title());
-        self.set_focus(self.log_focus());
-        self.clear_log_compare();
-        let row = (self.log_document(id))
-            .and_then(|d| d.log.as_deref())
-            .filter(|view| !view.stale)
-            .and_then(|v| v.commits.iter().position(|c| c.oid == oid));
-        match row {
-            Some(row) if !new => self.select_log_row(row),
-            _ => {
-                let root = self.git.root.clone();
-                if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
-                    view.root = root;
-                    view.query = LogQuery {
-                        pin: pin.then(|| oid.to_owned()),
-                        ..LogQuery::default()
-                    };
-                    view.selected = None;
-                    view.reset();
-                    view.details = Some(Details {
-                        oid: oid.to_owned(),
-                        ..Details::default()
-                    });
-                }
-                self.git.log.filter.set_text("");
-                self.git.log.seek = Some((id, arrive::SeekTarget::Commit(oid.to_owned())));
-                if let Some(doc) = self.log_document_mut(id) {
-                    set_scroll_line(doc, 0.0);
-                }
-                self.load_log(id);
-            }
-        }
-        self.relayout();
-        self.request_redraw();
-    }
-
-    /// 打开「转到提交号、分支或标签」对话框。
-    pub(in crate::app) fn open_go_to_revision(&mut self) {
-        if self.git.root.is_none() {
-            self.flash(t!("git-not-a-repository"));
-            return;
-        }
-        use crate::app::git::form::FormKind;
-        self.show_form_dialog(
-            FormKind::GoToRevision,
-            TextField::default(),
-            crate::layout::DialogPart::Branch,
-        );
-    }
-
-    /// 在日志中转到 `revision`（提交号、分支名或标签名）：在后台解析成提交，之后选中它（见
-    /// [`Self::show_log_commit`]）；任何分支都走不到的提交固定在最前面。无法解析时提示原因。
-    pub(in crate::app) fn go_to_log_revision(&mut self, revision: String) {
-        let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
-            return;
-        };
-        let sender = self.git.log.results.0.clone();
-        self.spawn_git(UserEvent::GitLog, move |tool| {
-            let result = tool.map_err(|e| unusable(&e)).and_then(|git| {
-                let cancel = Cancel::default();
-                let oid = git.resolve_revision(&root, &revision, &cancel)?;
-                let listed = git.in_log(&root, &oid, &cancel).unwrap_or(false);
-                Ok((oid, listed))
-            });
-            let _ = sender.send(Loaded::GoTo { revision, result });
-        });
-    }
-
-    /// 是否显示着日志：面板模式下 Git 面板显示着，编辑区模式下当前标签是日志。
-    pub(crate) fn log_active(&self) -> bool {
-        match self.git.panel.docked {
-            true => self.git_panel_shown(),
-            false => self.log_doc().is_some(),
-        }
-    }
-
-    /// 在后台读取文档 `id` 的下一批提交。
-    ///
-    /// 正在读取或已全部读取时不做任何操作。
-    pub(crate) fn load_log(&mut self, id: DocumentId) {
-        let Some(root) = self.log_root(id) else {
-            return;
-        };
-        let Some(view) = self
-            .git
-            .panel
-            .doc_mut(&mut self.editor, id)
-            .and_then(|d| d.log.as_deref_mut())
-        else {
-            return;
-        };
-        if view.complete
-            || view.is_loading()
-            || (self.git.log.waiting_branches && view.query.path.is_none())
-        {
-            return;
-        }
-        // 从头读取（刚打开、刷新、修改筛选）时，`LOADING_DELAY` 内不显示「正在读取」「正在刷新」。
-        if view.stale || view.commits.is_empty() {
-            self.git.log.list_waiting = Some(Instant::now() + LOADING_DELAY);
-        }
-        // 后台仍有重新读取之前发出的请求在运行时暂不发出，待其返回后再读取（同一时刻只运行一个）。
-        // 该请求已经作废，取消它使其尽快返回。
-        let Some(request) = view.begin() else {
-            if let Some(cancel) = self.git.log.reading.get(&id) {
-                cancel.cancel();
-            }
-            return;
-        };
-        let query = view.query.clone();
-        let sender = self.git.log.results.0.clone();
-        // 从上一批的流继续读取；从头读取（`skip` 为 0）或已重新读取时新建流，旧的流随之结束。
-        let held = self
-            .git
-            .log
-            .streams
-            .remove(&id)
-            .filter(|(generation, _)| request.skip > 0 && *generation == request.generation)
-            .map(|(_, stream)| stream);
-        // 继续读取的流沿用它的取消句柄，新建的流换用新的。
-        let cancel = match (&held, self.git.log.reading.get(&id)) {
-            (Some(_), Some(cancel)) => cancel.clone(),
-            _ => {
-                let cancel = Cancel::default();
-                self.git.log.reading.insert(id, cancel.clone());
-                cancel
-            }
-        };
-        self.spawn_git(UserEvent::GitLog, move |tool| {
-            let read = |git: Git| {
-                let mut stream = match held {
-                    Some(stream) => stream,
-                    None => {
-                        let mut stream = git.log_stream_cancellable(&root, &query, &cancel)?;
-                        let pinned = stream.take_pinned();
-                        match (request.skip, pinned) {
-                            // 按提交号找到的提交先交回：按说明筛选的 `git log` 可能要走完整段历史
-                            // 才凑满第一批。
-                            (0, Some(commit)) => {
-                                let _ = sender.send(Loaded::Pinned {
-                                    doc: id,
-                                    generation: request.generation,
-                                    commit: Box::new(commit),
-                                });
-                            }
-                            (0, None) => {}
-                            // 继续读取的流通常总会保留，缺失时新建流并跳过已读取的部分，其中
-                            // 第一个是按提交号找到的提交。
-                            (skip, pinned) => {
-                                stream.next(skip - usize::from(pinned.is_some()))?;
-                            }
-                        }
-                        stream
-                    }
-                };
-                Ok((stream.next(request.max)?, stream))
-            };
-            let (result, stream) = match tool.map_err(|e| unusable(&e)).and_then(read) {
-                Ok((commits, stream)) => (Ok(commits), Some(stream)),
-                Err(e) => (Err(e), None),
-            };
-            let _ = sender.send(Loaded::Commits {
-                doc: id,
-                generation: request.generation,
-                result,
-                stream,
-            });
-        });
-    }
-
-    /// 从头重新读取文档 `id` 的日志（`HEAD` 变化或点击「刷新」时）。
-    pub(crate) fn reload_log(&mut self, id: DocumentId) {
-        if self
-            .git
-            .log
-            .seek
-            .as_ref()
-            .is_some_and(|(doc, _)| *doc == id)
-        {
-            self.git.log.seek = None;
-        }
-        if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
-            view.reset();
-            self.load_log(id);
-        }
-    }
-
-    /// 在当前仓库的 `HEAD` 或分支变化后重新读取它已打开的日志标签。
-    pub(super) fn reload_logs(&mut self) {
-        let root = self.git.root.clone();
-        let ids: Vec<DocumentId> = self
-            .log_documents()
-            .filter(|d| d.log.as_deref().is_some_and(|v| v.root == root))
-            .map(|d| d.id)
-            .collect();
-        for id in ids {
-            self.reload_log(id);
-        }
-    }
-
-    /// 绘制时可见区域接近已读取的最后一个提交时，继续读取下一批。
-    pub(crate) fn log_near_end(&mut self, id: DocumentId, last_visible: usize) {
-        let near = self
-            .log_document(id)
-            .and_then(|d| d.log.as_deref())
-            .is_some_and(|v| !v.complete && !v.stale && last_visible + PREFETCH >= v.commits.len());
-        if near {
-            self.load_log(id);
-        }
-    }
-
-    /// 返回日志列表最上方「未提交的更改」一行显示的改动数；不显示该行时为 0。
-    ///
-    /// 工作区有改动时在 `HEAD` 上方增加一行，使未提交的改动在历史中有明确的位置；
-    /// 筛选或查看文件历史时不显示。
-    pub(crate) fn log_uncommitted(&self, view: &winc_editor::git::log::LogView) -> usize {
-        if view.query.filtered() || view.query.path.is_some() {
-            return 0;
-        }
-        self.git.status.as_ref().map_or(0, |s| s.entries.len())
-    }
-
-    /// 返回当前日志标签中第一个提交的上沿到列表顶部的距离（不含滚动）。
-    ///
-    /// 距离为 [`LOG_LIST_PAD`]，显示「未提交的更改」一行时再加一行的高度。
-    pub(crate) fn log_list_top(&self) -> f32 {
-        let extra = self
-            .log_doc()
-            .and_then(|d| d.log.as_deref())
-            .is_some_and(|v| self.log_uncommitted(v) > 0);
-        LOG_LIST_PAD + if extra { self.fonts.line_height } else { 0.0 }
-    }
-
-    /// 选中当前日志标签中的第 `row` 个提交，使其在列表中可见，并在后台读取其详情。
-    pub(crate) fn select_log_row(&mut self, row: usize) {
-        let visible = ((self.log_parts().list.h - self.log_list_top()) / self.fonts.line_height)
-            .floor()
-            .max(1.0) as f64;
-        let Some(doc) = self.git.panel.shown_mut(&mut self.editor) else {
-            return;
-        };
-        let id = doc.id;
-        let Some(view) = doc.log.as_deref_mut() else {
-            return;
-        };
-        let Some(commit) = view.commits.get(row) else {
-            return;
-        };
-        let (oid, parent) = (commit.oid.clone(), commit.parents.first().cloned());
-        self.git.log.file = None;
-        view.selected = Some(row);
-        view.anchor = None;
-        view.marked.clear();
-        // 已选中的文字属于上一个提交的详情，因此清除。
-        self.git.log.text_sel = None;
-        let same = view.details.as_ref().is_some_and(|d| d.oid == oid);
-        if !same {
-            view.details_scroll = 0.0;
-        }
-        if view
-            .details
-            .as_ref()
-            .is_none_or(|d| d.oid != oid || d.files.is_none())
-        {
-            match view.cached(&oid) {
-                Some(cached) => view.details = Some(cached.clone()),
-                None => {
-                    if let Some(old) = view.details.take().filter(|d| d.files.is_some()) {
-                        view.previous = Some(old);
-                    }
-                    view.details = Some(Details {
-                        oid: oid.clone(),
-                        ..Details::default()
-                    });
-                    self.git.log.waiting = Some(Instant::now() + LOADING_DELAY);
-                    self.fetch_log_details(id, oid, parent);
-                }
-            }
-        }
-        self.prefetch_log_neighbours(id, row);
-        self.schedule_log_branches(id);
-        // 使选中行可见：位于屏幕外时滚动到距顶部三行处，紧邻边缘时滚动一行。
-        let row = row as f64;
-        if let Some(doc) = self.log_doc_mut() {
-            if row < doc.scroll_line {
-                set_scroll_line(doc, row);
-            } else if row + 1.0 > doc.scroll_line + visible {
-                set_scroll_line(doc, row + 1.0 - visible);
-            }
-        }
-        self.clamp_log_scroll();
-        self.request_redraw();
-    }
-
-    /// 预取第 `row` 个提交前后各两个提交的详情（缓存中没有且未在读取的）。
-    ///
-    /// 键盘上下移动到这些提交时详情即可立即显示，不会先出现空白。
-    fn prefetch_log_neighbours(&mut self, id: DocumentId, row: usize) {
-        let Some(view) = self.log_document(id).and_then(|d| d.log.as_deref()) else {
-            return;
-        };
-        let wanted: Vec<(String, Option<String>)> = [row.checked_sub(1), Some(row + 1)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| view.commits.get(i))
-            .filter(|c| view.cached(&c.oid).is_none() && !self.git.log.fetching.contains(&c.oid))
-            .map(|c| (c.oid.clone(), c.parents.first().cloned()))
-            .collect();
-        for (oid, parent) in wanted {
-            self.fetch_log_details(id, oid, parent);
-        }
-    }
-
-    fn fetch_log_details(&mut self, id: DocumentId, oid: String, parent: Option<String>) {
-        let Some(root) = self.log_root(id) else {
-            return;
-        };
-        if !self.git.log.fetching.insert(oid.clone()) {
-            return;
-        }
-        // 按路径筛选时列表上的父提交是改写过的：改动的文件要和真正的第一个父提交比。
-        let view = self.log_document(id).and_then(|d| d.log.as_deref());
-        let rewritten = view.is_some_and(|v| v.query.rewrites_parents());
-        let sender = self.git.log.results.0.clone();
-        self.spawn_git(UserEvent::GitLog, move |tool| {
-            let cancel = Cancel::default();
-            let (message, files, base) = match tool {
-                Ok(git) => {
-                    let base = match rewritten {
-                        true => git
-                            .resolve_revision(&root, &format!("{oid}^1"), &cancel)
-                            .ok(),
-                        false => parent,
-                    };
-                    (
-                        git.commit_message(&root, &oid, &cancel),
-                        git.commit_files(&root, base.as_deref(), &oid, &cancel),
-                        base,
-                    )
-                }
-                Err(e) => (Err(unusable(&e)), Err(String::new()), None),
-            };
-            let _ = sender.send(Loaded::Details {
-                doc: id,
-                oid,
-                message,
-                files,
-                base,
-            });
-        });
-    }
-
     /// 处理对日志标签中 `target` 的点击。
     pub(in crate::app) fn press_log(&mut self, target: LogTarget) {
         // 点在日志的其他部分：筛选、分支搜索输入框失去焦点，按键回到日志。
@@ -1143,7 +784,10 @@ impl App {
         }
         match target {
             LogTarget::Uncommitted => self.show_commit(),
-            LogTarget::Row(row) | LogTarget::Avatar(row) | LogTarget::RefBadge(row, _) => {
+            LogTarget::Row(row)
+            | LogTarget::Dot(row)
+            | LogTarget::Avatar(row)
+            | LogTarget::RefBadge(row, _) => {
                 self.git.log.refs_popover = None;
                 self.cancel_log_seek();
                 self.set_focus(self.log_focus());
@@ -1184,8 +828,13 @@ impl App {
             LogTarget::Parent(i) => {
                 let target = self.log_doc().and_then(|d| {
                     let view = d.log.as_deref()?;
-                    let parent = view.commits.get(view.selected?)?.parents.get(i)?.clone();
-                    let row = view.commits.iter().position(|c| c.oid == parent);
+                    let commit = view.commits.get(view.selected?)?;
+                    let parent = commit.parents.get(i)?.clone();
+                    let row = view.commit_row(&parent);
+                    let parent = CommitKey {
+                        oid: parent,
+                        ..commit.key()
+                    };
                     Some((parent, row))
                 });
                 match target {
@@ -1233,14 +882,7 @@ impl App {
                     self.set_clipboard(name, false);
                 }
             }
-            LogTarget::Refresh => {
-                if let Some(id) = self.log_doc().map(|d| d.id) {
-                    self.git.log.refreshing = Some(id);
-                    self.reload_log(id);
-                }
-                // 列表上方的未提交更改和分支筛选来自仓库状态，因此同时刷新仓库状态。
-                self.git_refresh();
-            }
+            LogTarget::Refresh => self.refresh_log(),
             LogTarget::Search => {
                 self.set_focus(Focus::LogFilter);
                 let (x, y) = self.pointer.mouse;
@@ -1251,27 +893,62 @@ impl App {
                 let (x, y) = self.pointer.mouse;
                 self.click_field(x, y);
             }
-            LogTarget::Branch => self.open_branch_picker(crate::app::GitAnchor::Log),
-            LogTarget::Author => {
-                let Some(rect) = self
-                    .hits
-                    .log
-                    .iter()
-                    .find(|(_, t)| *t == target)
-                    .map(|(r, _)| *r)
-                else {
-                    return;
-                };
-                self.git.log.authors = self.log_authors();
-                self.git.log.authors_of = self.log_doc().map(|d| d.id);
-                self.open_context_menu(MenuTarget::LogAuthor, (rect.x, rect.bottom() + 4.0));
+            LogTarget::Filter(LogPill::Date) => {
+                if let Some(&(rect, _)) = self.hits.log.iter().find(|(_, t)| *t == target) {
+                    self.open_context_menu(MenuTarget::LogDate, (rect.x, rect.bottom() + 4.0));
+                }
             }
+            // 行历史的 git log -L 只能指定一个起点。
+            LogTarget::Filter(LogPill::Branch) if self.log_line_history() => {
+                self.open_branch_picker(crate::app::GitAnchor::Log);
+            }
+            LogTarget::Filter(pill) => self.open_log_choices(pill),
             LogTarget::FilesLayout => self.toggle_log_details_layout(),
             LogTarget::FilesFoldAll => self.fold_all_log_details(),
             LogTarget::FilesDir(row) => {
                 let rows = self.log_file_layout();
                 if let Some(LogFileRow::Dir { dir, .. }) = rows.get(row) {
                     self.toggle_log_details_dir(row, dir);
+                }
+            }
+            LogTarget::Fetch => {
+                if !self.git.remotes.is_empty() && self.git.branch.running.is_none() {
+                    self.run_branch_command(MenuCommand::GitFetch);
+                }
+            }
+            LogTarget::CompareWorktree => {
+                if let Some(oid) = self
+                    .log_view()
+                    .and_then(|v| v.selected_oid())
+                    .map(str::to_owned)
+                {
+                    self.compare_log_with_worktree(oid);
+                }
+            }
+            LogTarget::CherryPick => {
+                if self.git.branch.running.is_none()
+                    && let Some(oid) = self
+                        .log_view()
+                        .filter(|v| {
+                            v.selected
+                                .and_then(|i| v.commits.get(i))
+                                .is_some_and(|c| !c.is_head())
+                        })
+                        .and_then(|v| v.selected_oid())
+                        .map(str::to_owned)
+                {
+                    self.run_log_commit_command(MenuCommand::LogCherryPick, &oid, true);
+                }
+            }
+            LogTarget::LocateHead => self.locate_log_head(),
+            LogTarget::BranchesExpandAll => {
+                if self.state.log_branches.unwrap_or(true) {
+                    self.fold_all_log_branches(true);
+                }
+            }
+            LogTarget::BranchesCollapseAll => {
+                if self.state.log_branches.unwrap_or(true) {
+                    self.fold_all_log_branches(false);
                 }
             }
             LogTarget::BranchesToggle => self.toggle_log_branches(),
@@ -1281,29 +958,15 @@ impl App {
             LogTarget::Columns => {
                 let hit = self.hits.log.iter().find(|(_, t)| *t == target);
                 if let Some(&(rect, _)) = hit {
-                    let at = (rect.right(), rect.bottom() + 4.0);
+                    let at = (rect.right() + 4.0, rect.y);
                     self.open_context_menu(MenuTarget::LogColumns, at);
                 }
             }
             LogTarget::BranchRow(i) => self.press_log_branch_row(i),
-            LogTarget::PullBranch(i) => {
+            LogTarget::StarBranch(i) => {
                 if let Some(index) = self.log_branch_index(i) {
-                    self.pull_listed_branch(index);
+                    self.toggle_favorite_branch(index);
                 }
-            }
-            LogTarget::Date | LogTarget::Path => {
-                let hit = self.hits.log.iter().find(|(_, t)| *t == target);
-                let Some(rect) = hit.map(|(r, _)| *r) else {
-                    return;
-                };
-                let menu = match target {
-                    LogTarget::Date => MenuTarget::LogDate,
-                    _ => {
-                        self.git.log.paths = self.log_path_choices();
-                        MenuTarget::LogPath
-                    }
-                };
-                self.open_context_menu(menu, (rect.x, rect.bottom() + 4.0));
             }
             LogTarget::ClearFilters => {
                 self.git.log.filter.set_text("");
@@ -1315,6 +978,7 @@ impl App {
                     q.pin = None;
                     q.since_days = None;
                     q.paths.clear();
+                    q.first_parent = false;
                 });
             }
         }
@@ -1330,19 +994,30 @@ impl App {
 
     /// 打开日志标签 `log` 中选中提交（或比较）的第 `i` 个改动文件的差异。
     fn open_log_file_of(&mut self, log: DocumentId, i: usize) {
-        let Some(root) = self.log_root(log) else {
+        let Some(root) = self
+            .log_document(log)
+            .and_then(|d| d.log.as_deref()?.selected_root())
+            .map(Path::to_path_buf)
+        else {
             return;
         };
         // 比较两个版本时左侧为旧版本、右侧为新版本；否则左侧为第一个父提交（根提交没有父提交）。
         let Some(source) = self.log_document(log).and_then(|d| {
             let view = d.log.as_deref()?;
             if let Some(compare) = &view.compare {
+                let version = if compare.worktree {
+                    format!("{}…{}", short(&compare.from), t!("git-diff-side-worktree"))
+                } else {
+                    format!("{}…{}", short(&compare.from), short(&compare.to))
+                };
                 return Some(LogDiffSource {
                     root: root.clone(),
                     old: Some(compare.from.clone()),
                     new: compare.to.clone(),
+                    worktree: compare.worktree,
                     merge: false,
-                    version: format!("{}…{}", short(&compare.from), short(&compare.to)),
+                    blamed: false,
+                    version,
                     subject: String::new(),
                     detail: String::new(),
                     files: compare.files.clone()?,
@@ -1351,13 +1026,15 @@ impl App {
             }
             let commit = view.commits.get(view.selected?)?;
             // 和详情里的文件同一个对照版本（按路径筛选时是真正的父提交）。
-            let details = view.details.as_ref().filter(|d| d.oid == commit.oid)?;
+            let details = view.details.as_ref().filter(|d| d.matches(commit))?;
             // 恰有两个父提交的合并：两个父提交都改过的文件打开成三栏审阅。
             Some(LogDiffSource {
                 root: root.clone(),
                 old: details.base.clone(),
                 new: commit.oid.clone(),
+                worktree: false,
                 merge: commit.parents.len() == 2,
+                blamed: false,
                 version: short(&commit.oid).to_owned(),
                 subject: commit.subject.clone(),
                 detail: format!("{} · {}", commit.author, commit.local),
@@ -1390,16 +1067,17 @@ impl App {
                 request,
                 source,
                 file: i,
+                line: None,
                 title,
                 view,
             });
         });
     }
 
-    /// 标签 `id` 是否为从仍打开着的日志打开的差异。
+    /// 标签 `id` 是否为从日志或逐行追溯打开、仍可切换文件的差异（见 [`App::log_diff_open`]）。
     pub(in crate::app) fn steps_log_files(&self, id: DocumentId) -> bool {
         self.git.log.preview == Some(id)
-            && (self.git.log.tree.as_ref()).is_some_and(|tree| self.log_open_in(&tree.source.root))
+            && (self.git.log.tree.as_ref()).is_some_and(|tree| self.log_diff_open(&tree.source))
     }
 
     /// 返回按文件树显示顺序排列时，同一提交中的下一个（`forward`）或上一个文件。
@@ -1453,7 +1131,7 @@ impl App {
         )
     }
 
-    /// 等待详情超过 `LOADING_DELAY` 仍未返回时重绘，显示「正在读取…」；选中停下
+    /// 筛选候选、列表或详情超过各自的等待时间仍未返回时重绘，显示读取提示；选中停下
     /// [`branches::BRANCHES_DELAY`] 以后去查所在分支。
     ///
     /// 返回下一次唤醒的时刻。
@@ -1467,7 +1145,16 @@ impl App {
             }
             None => {}
         }
-        for slot in [&mut self.git.log.waiting, &mut self.git.log.list_waiting] {
+        let choices = self
+            .overlays
+            .picker
+            .log_choices
+            .as_mut()
+            .map(|list| &mut list.reveal_at);
+        for slot in [&mut self.git.log.waiting, &mut self.git.log.list_waiting]
+            .into_iter()
+            .chain(choices)
+        {
             match *slot {
                 Some(at) if now < at => wake = Some(wake.map_or(at, |w: Instant| w.min(at))),
                 Some(_) => {
@@ -1513,6 +1200,7 @@ impl App {
 
     /// 双击提交行上的第 `label_index` 个引用徽章时直接签出该分支或标签。
     pub(in crate::app) fn checkout_log_ref(&mut self, row: usize, label_index: usize) {
+        self.select_log_row(row);
         let reference = self
             .log_view()
             .and_then(|v| v.commits.get(row))
@@ -1555,17 +1243,11 @@ impl App {
                 let target = name.clone();
                 self.git_operate(
                     t!("git-op-checkout", name = target.as_str()),
-                    move |git, root| {
-                        let args: &[&str] = if is_remote {
-                            &["switch", "--track", "--end-of-options", &target]
-                        } else {
-                            &["switch", "--end-of-options", &target]
-                        };
-                        git.operate(root, args)
-                    },
+                    move |git, root| run_switch(git, root, &target, &target, is_remote),
                 );
             }
             Ref::Tag(name) => {
+                self.follow_log_root();
                 self.confirm_log(LogConfirmed::CheckoutTag(name.clone()));
             }
         }
@@ -1573,11 +1255,7 @@ impl App {
 
     /// 打开或关闭第 `row` 行「+N」徽章对应的完整引用弹窗。
     pub(in crate::app) fn toggle_log_refs_popover(&mut self, row: usize) {
-        let Some(oid) = self
-            .log_view()
-            .and_then(|v| v.commits.get(row))
-            .map(|c| c.oid.clone())
-        else {
+        let Some(commit) = self.log_view().and_then(|v| v.commits.get(row)) else {
             return;
         };
         if self
@@ -1585,32 +1263,31 @@ impl App {
             .log
             .refs_popover
             .as_ref()
-            .is_some_and(|p| p.oid == oid)
+            .is_some_and(|p| p.key.matches(commit))
         {
-            self.git.log.refs_popover = None;
-            self.request_redraw();
+            self.close_log_refs_popover();
             return;
         }
-        self.open_log_refs_popover(oid, row);
+        self.open_log_refs_popover(row);
     }
 
-    /// 打开指定提交 `oid` 的完整引用弹窗（锚定在该提交行或引用徽章处）。
+    /// 打开指定提交的完整引用弹窗。
     pub(in crate::app) fn open_log_refs_popover_for_oid(&mut self, oid: &str) {
-        let Some(row) = self
-            .log_view()
-            .and_then(|v| v.commits.iter().position(|c| c.oid == oid))
-        else {
+        if let Some(row) = self.log_view().and_then(|v| v.commit_row(oid)) {
+            self.open_log_refs_popover(row);
+        }
+    }
+
+    fn open_log_refs_popover(&mut self, row: usize) {
+        self.select_log_row(row);
+        let Some(key) = self.log_view().and_then(|v| v.selected_key()) else {
             return;
         };
-        self.open_log_refs_popover(oid.to_owned(), row);
-    }
-
-    fn open_log_refs_popover(&mut self, oid: String, row: usize) {
         let anchor = self
             .log_refs_anchor(row)
             .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
         self.git.log.refs_popover = Some(LogRefsPopover {
-            oid,
+            key,
             anchor,
             rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             hits: Vec::new(),
@@ -1675,7 +1352,8 @@ impl App {
         };
         let reference = self
             .log_view()
-            .and_then(|v| v.commits.iter().find(|c| c.oid == popover.oid))
+            .and_then(|v| v.commits.get(v.selected?))
+            .filter(|c| popover.key.matches(c))
             .and_then(|c| {
                 let idx = match hit {
                     RefPopoverHit::Row(i) | RefPopoverHit::Copy(i) => i,

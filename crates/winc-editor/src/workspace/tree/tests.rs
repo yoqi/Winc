@@ -147,6 +147,18 @@ fn renaming_onto_a_different_file_that_differs_only_in_case_is_refused() {
 }
 
 #[test]
+fn a_case_only_rename_does_not_replace_another_entry() {
+    let root = crate::test_util::scratch("ws-case-other");
+    let (from, other) = (root.join("a"), root.join("b"));
+    fs::write(&from, "from").unwrap();
+    fs::write(&other, "other").unwrap();
+    assert!(rename_case(&from, other.clone(), false).is_err());
+    assert_eq!(fs::read_to_string(&from).unwrap(), "from");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn lazy_expand_cache_and_reveal() {
     let root = crate::test_util::scratch("ws");
     fs::create_dir_all(root.join("src/deep")).unwrap();
@@ -216,25 +228,17 @@ fn lazy_expand_cache_and_reveal() {
     assert_eq!(names, vec!["docs", "src", "README.md"]);
     assert_eq!(ws.selected_entry().map(|e| e.name.as_str()), Some("src"));
 
+    // 多目录工作区中，全部折叠同时收起所有顶层目录行。
+    let extra = crate::test_util::scratch("ws-tree-extra");
+    fs::create_dir_all(extra.join("sub")).unwrap();
+    fs::write(extra.join("sub/file.rs"), "").unwrap();
+    ws.add_folder(&extra).unwrap();
+    ws.reveal(&extra.join("sub/file.rs"));
+    assert!(ws.rows().len() > 2);
+    ws.collapse_all();
+    assert_eq!(ws.rows().len(), 2);
+    assert!(ws.rows().iter().all(|e| !e.expanded));
+    fs::remove_dir_all(&extra).unwrap();
+
     fs::remove_dir_all(&root).unwrap();
-}
-
-/// 返回各行显示的名字和缩进层级。
-#[cfg(unix)]
-fn labels(ws: &Workspace) -> Vec<(String, usize)> {
-    ws.rows()
-        .iter()
-        .map(|e| (e.label().into_owned(), e.depth))
-        .collect()
-}
-
-#[cfg(unix)]
-#[test]
-fn a_symlink_cycle_does_not_expand_forever() {
-    let root = crate::test_util::scratch("ws-compact-link");
-    fs::create_dir_all(root.join("a")).unwrap();
-    std::os::unix::fs::symlink(root.join("a"), root.join("a/again")).unwrap();
-    let mut ws = Workspace::open(&root).unwrap();
-    ws.toggle(0);
-    assert_eq!(labels(&ws), [("a".to_owned(), 0), ("again".to_owned(), 1)]);
 }

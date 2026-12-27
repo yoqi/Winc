@@ -23,12 +23,11 @@ mod frame_log;
 mod gnome;
 mod icons;
 mod instance;
-mod keymap;
 #[cfg(target_os = "macos")]
 mod large_alloc;
-mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
+mod plugin_page;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod portal;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -38,7 +37,7 @@ mod release_notes;
 mod shell_command;
 mod shell_integration;
 mod system;
-mod theme;
+mod telemetry;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod trash;
 #[cfg(not(target_os = "macos"))]
@@ -73,6 +72,7 @@ use winc::{Envelope, Winc};
 ///
 /// 无需窗口的情形（输出用法或版本、把目标交给已在运行的 winc、参数有误）直接返回或退出进程。
 pub fn run() {
+    telemetry::note_process_start();
     // 作为 `git`、`ssh` 的 askpass 程序启动时不创建窗口。
     if let Some(code) = askpass::helper() {
         std::process::exit(code);
@@ -98,7 +98,10 @@ pub fn run() {
         }
     });
     #[cfg(windows)]
-    windows::attach_console();
+    {
+        windows::set_app_user_model_id();
+        windows::attach_console();
+    }
     // `--help` 和无法识别的选项不需要窗口，先处理参数。用法与错误信息写到终端，按终端的语言
     // 环境变量选择语言。
     winc_i18n::set_locale(winc_i18n::Locale::terminal());
@@ -140,8 +143,7 @@ pub fn run() {
         winc_config::files::import_into_portable();
     }
 
-    // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
-    winc_config::set_settings_sections(winc_lsp::settings_section);
+    winc_layout::set_shell_types_available(shell_integration::types_available);
 
     // 首次读取使用系统语言，确定界面语言后按需重新生成提示。
     let system = winc_i18n::Locale::system();
@@ -151,20 +153,28 @@ pub fn run() {
         .as_deref()
         .map(Config::load_with_source)
         .unwrap_or_default();
-    let locale = config.language.unwrap_or_default().resolve();
+    // 在初始化 NSApplication 之前把界面语言同步到 AppleLanguages，使系统面板、菜单与 Sparkle 一致；
+    // 须在确定界面语言之前，跟随系统时系统语言不再含上次写入的值。
+    #[cfg(target_os = "macos")]
+    macos::sync_apple_languages(&config.language.clone().unwrap_or_default());
+    let locale = config
+        .language
+        .as_ref()
+        .map_or_else(winc_i18n::Locale::system, winc_i18n::LocaleChoice::resolve);
     set_locale(locale);
     winc_core::movement::set_word_separators(config.word_separators.as_deref());
-    let shortcuts = keymap::install_from(&config);
+    let shortcuts = winc_keymap::install_from(&config);
     if let Some(path) = &config_path {
         if locale != system && !problems.is_empty() && !source.is_empty() {
             problems = Config::parse_at(path, &source, false).1;
         }
-        keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
+        winc_keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
     }
     drop(source);
     app::install_extension_languages(&config);
     app::remote::hosts::install(&config);
-    for problem in &problems {
+    // 语言可能由插件提供的问题等插件加载后再判断。
+    for problem in problems.iter().filter(|p| p.language.is_none()) {
         eprintln!("winc: {problem}");
     }
 
@@ -175,6 +185,7 @@ pub fn run() {
     // 在创建窗口之前读入文件，使第一帧即可显示内容。
     let mut editor = Editor::default();
     editor.tab_width = config.tab_width.unwrap_or(editor.tab_width);
+    editor.set_indent_defaults(config.insert_spaces, config.tab_width);
 
     // 最近打开的目录和上次的现场。测量时不读也不写：测量对象只能是命令行给出的样本文件，
     // 且样本目录不能进入用户的最近列表。
@@ -202,7 +213,7 @@ pub fn run() {
         std::process::exit(1);
     }
     let failed = shell_command::report_unreadable(&mut args);
-    if failed && args.targets.is_empty() {
+    if failed && args.targets.is_empty() && !args.stdin && args.diffs.is_empty() {
         std::process::exit(1);
     }
     let owner = std::env::var_os(app::terminal::TERMINAL_ENV).filter(|_| {
@@ -239,22 +250,41 @@ pub fn run() {
         .and_then(winc_config::terminal_outputs_dir)
     {
         let keep = (state.terminal_outputs())
-            .filter(|_| config.terminal_restore_output != Some(false))
+            .filter(|_| {
+                config.terminal_restore_session != Some(false)
+                    && config.terminal_restore_output != Some(false)
+            })
             .map(str::to_owned)
             .collect();
         app::terminal::output::prune_in_background(dir, keep);
     }
 
-    // 在打开文件、恢复现场和建立事件循环的同时读取主题目录。
+    // 记下启动时系统的环境变量，之后新建终端时据此判断哪些有变化。
+    #[cfg(windows)]
+    let _ = std::thread::Builder::new()
+        .name("winc-environment".to_owned())
+        .spawn(winc_backend::local::environment);
+
+    // 在打开文件、恢复现场和建立事件循环的同时读取主题目录并预加载字体。
     let themes_dir = winc_config::themes_dir();
     let theme_loader = {
         let dir = themes_dir.clone();
         std::thread::Builder::new()
             .name("winc-themes-load".to_owned())
-            .spawn(move || theme::Themes::load(dir.as_deref()))
+            .spawn(move || winc_theme::Themes::load(dir.as_deref()))
+    };
+    let font_loader = {
+        let set = app::font_set(&config);
+        std::thread::Builder::new()
+            .name("winc-fonts-load".to_owned())
+            .spawn(move || cpui_render::FontPreload::new(&set))
     };
 
-    let opened = open_targets(&mut editor, &args);
+    let opened = open_launch_targets(
+        &mut editor,
+        &args,
+        config.plugins_enabled == Some(true) && !args.one_off(),
+    );
     for problem in &opened.problems {
         eprintln!("winc: {problem}");
     }
@@ -270,7 +300,8 @@ pub fn run() {
     // 没有命令行目标时恢复上次的现场；没有现场则显示开始页。上次打开的是项目时，窗口建好后按
     // 项目文件打开（见 `App::open_folder_now`）。只给出文件、文件在上次退出时开着的某个目录里
     // 时同样恢复，恢复的是那个目录（见 `launch_home`），文件开在其中；不在其中时恢复上次没有
-    // 打开目录的窗口中的标签（见 `standalone_at_launch`）。
+    // 打开目录的窗口中的标签（见 `standalone_at_launch`）。只给出一个有现场的目录时恢复该目录
+    // 的现场。
     let home = launch_home(&state, &args);
     let standalone = (home.is_none())
         .then(|| standalone_at_launch(&state, &config, &args, &editor, &opened))
@@ -284,7 +315,10 @@ pub fn run() {
     let session = (restore && last_project.is_none())
         .then(|| state.session_for(last?))
         .flatten()
-        .filter(|session| open_session_folder(&mut editor, session));
+        .filter(|session| {
+            editor.root() == Some(session.folder.as_path())
+                || open_session_folder(&mut editor, session)
+        });
     if session.is_none()
         && last_project.is_none()
         && let Some(home) = &home
@@ -297,7 +331,12 @@ pub fn run() {
     let restored = if args.one_off() {
         Default::default()
     } else {
-        app::restore_at_launch(&mut editor, standalone.or(session), backup_root.as_deref())
+        app::restore_launch(
+            &mut editor,
+            standalone.or(session),
+            backup_root.as_deref(),
+            config.plugins_enabled == Some(true),
+        )
     };
     let silent = bench.silent();
     // 上次退出时其他窗口开着的目录：没有命令行目标时与恢复上次的现场一样全部打开，各占一个窗口。
@@ -376,7 +415,7 @@ pub fn run() {
         Ok(worker) => worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(_) => theme::Themes::load(themes_dir.as_deref()),
+        Err(_) => winc_theme::Themes::load(themes_dir.as_deref()),
     };
     let themes = Arc::new(themes);
     for problem in &theme_problems {
@@ -394,8 +433,14 @@ pub fn run() {
     winc.watch_themes(themes_dir);
     let (key, proxy) = winc.reserve();
     // 字体在建窗口之前加载，界面状态一开始就按真实的字体度量排版。
-    let fonts = match cpui_render::FontSystem::new(&app::font_set(&config)) {
-        Ok(fonts) => fonts,
+    let preloaded = match font_loader {
+        Ok(worker) => worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(_) => cpui_render::FontPreload::new(&app::font_set(&config)),
+    };
+    let fonts = match preloaded {
+        Ok(preload) => app::font_system_from_preload(preload),
         Err(e) => {
             eprintln!("winc: 无法初始化渲染：{e}");
             std::process::exit(1);
@@ -408,21 +453,25 @@ pub fn run() {
     winc_editor::proxy::configure(&app.config);
     app.store.config_path = config_path;
     app.config_notice(&problems);
-    app.git.commit.set_flat(!state.commit_tree);
+    app.git
+        .commit
+        .set_flat(!app.config.git_commit_tree.unwrap_or(state.commit_tree));
     let sort = crate::app::CommitSort::from_key(&state.commit_sort);
     app.git.commit.set_sort(sort);
     app.editor.diff_unified = app.config.diff_inline == Some(true);
+    app.editor.diff_aligned = app.config.diff_align_unchanged == Some(true);
     (app.editor).set_align_columns(app.config.align_columns != Some(false));
     (app.editor).set_render_controls(app.render_control_characters());
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
     app.editor.diff_indent_heuristic = app.config.diff_indent_heuristic != Some(false);
     app.state = state;
+    app.load_changelists_from_state();
     app.vim_restore_history();
     if restored_folder {
         app.restore_launch_group();
     }
     app.restore_text_places();
-    app.restore_panel_width();
+    app.restore_panel_sizes();
     app.load_at_launch(opened.jumps);
     if !args.targets.is_empty() {
         app.announce_new_file();
@@ -437,6 +486,7 @@ pub fn run() {
         app.store.state_path = state_path;
         app.backup.root = backup_root;
         app.adopt_restored(restored);
+        app.wait_for_pages(opened.page_files.into_iter().map(|id| (id, None)));
         app.reveal_restored();
         if let Some(file) = opened.project.as_deref().or(last_project.as_deref())
             && app.editor.root().is_none()
@@ -446,9 +496,15 @@ pub fn run() {
         // 测量时没有状态文件：不记录版本，开始页也不显示「首次设置」。
         if app.store.state_path.is_some() {
             app.note_version();
+            app.note_language_plugins();
+            app.check_recent_paths();
         }
-        // 从命令行打开的目录同样记入「最近打开」。
+        // 从命令行打开的目录和文件同样记入「最近打开」。
         app.remember_workspace();
+        // 启动后显示第一个文件，最后记入使它排在最前。
+        for file in opened.files.iter().rev() {
+            app.note_opened_file(file);
+        }
         // 远端的目录启动时没有连接，无法像本机目录那样直接打开，在后台连接：命令行上的
         // `ssh://` 参数，或者上次开着的远端目录。
         match cli::remote_open(&args.targets) {
@@ -470,12 +526,17 @@ pub fn run() {
     // 指定了 `--new-instance` 的进程不接收之后启动的 winc 交来的目录和文件，这些仍交给原来
     // 运行着的 winc。
     winc.listen_for_launches(!args.new_instance, app_lock);
-    if let Err(e) = event_loop.run_app(&mut winc) {
+    let run_error = event_loop.run_app(&mut winc).err();
+    let failed = run_error.is_some() || winc.fails_on_exit();
+    if let Some(e) = run_error {
         eprintln!("winc: {e}");
-        std::process::exit(1);
     }
-    if winc.fails_on_exit() {
-        std::process::exit(1);
+    // 提前释放应用状态，确保会话、备份和单实例锁都在结束进程前完成收尾。PDF 的渲染线程可能
+    // 还在运行，它们的临时文件在这里删除。
+    drop(winc);
+    winc_preview::pdf::remove_temporary_files();
+    if failed {
+        exit_after_cleanup(1);
     }
     // 更新程序启动新版本时不再重复启动。
     #[cfg(not(target_os = "macos"))]
@@ -485,6 +546,25 @@ pub fn run() {
     if !relaunched {
         relaunch::after_exit();
     }
+    #[cfg(windows)]
+    if winc_preview::pdf::windows_pdf_used() {
+        exit_after_cleanup(0);
+    }
+}
+
+/// 清理完成后以 `code` 结束进程。
+///
+/// Windows 上只要本次运行调用过 `Windows.Data.Pdf`，就以 `TerminateProcess` 结束，绕过部分
+/// 显卡驱动在 `ExitProcess` 卸载 DLL 时的访问冲突；其余情况走标准退出流程。
+fn exit_after_cleanup(code: u32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    if winc_preview::pdf::windows_pdf_used() {
+        windows::terminate_process(code);
+    }
+    std::process::exit(i32::try_from(code).unwrap_or(1));
 }
 
 /// 按命令行参数打开目录和文件的结果。
@@ -496,19 +576,31 @@ pub(crate) struct Opened {
     pub jumps: Vec<(winc_editor::DocumentId, winc_editor::goto::TargetPos)>,
     /// 要打开的项目文件，在窗口建好后打开（见 [`App::open_folder_now`]）。
     pub project: Option<PathBuf>,
+    /// 不带位置的文件的标签，插件读好以后由插件页面打开的换成页面标签。
+    pub page_files: Vec<winc_editor::DocumentId>,
+    /// 从命令行打开的文件（见 [`App::note_opened_file`]）。
+    pub files: Vec<PathBuf>,
+}
+
+/// 在没有文件页面的测试窗口中打开命令行目标。
+#[cfg(test)]
+pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
+    open_launch_targets(editor, args, false)
 }
 
 /// 按命令行参数打开目录和文件。
 ///
 /// 只给出文件时不打开其所在的目录；带位置的目标（`文件:行` 等）选中该处。
 /// 不存在的文件打开为新文件，保存时才写入磁盘（见 [`Editor::open_tab_or_new`]）。
-/// 大文件只开标签不读取，留给窗口在后台读取（见 [`App::load_at_launch`]）。临时打开（`--wait`、
-/// `-`）时不接受目录。远端的目标（`ssh://`）跳过：连接之后才能打开，见 [`cli::remote_open`]。
-pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
+/// 普通启动时先开标签，恢复现场中的编码和书签后再读取。临时打开（`--wait`、`-`）时不接受
+/// 目录，直接读取小文件。远端的目标（`ssh://`）在连接之后打开，见 [`cli::remote_open`]。
+fn open_launch_targets(editor: &mut Editor, args: &cli::Args, wait_for_pages: bool) -> Opened {
     let mut problems = Vec::new();
     let mut jumps = Vec::new();
     let mut first_file = None;
     let mut project = None;
+    let mut page_files = Vec::new();
+    let mut files = Vec::new();
     let local = args.targets.iter();
     for target in local.filter(|t| !winc_backend::is_remote(&t.path)) {
         if args.add {
@@ -526,19 +618,25 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
             }
             continue;
         }
-        let is_project = app::workspace::project::is_project(&target.path);
+        let target_path = winc_editor::wsl::resolve_symlink_here(&target.path);
+        let is_project = app::workspace::project::is_project(&target_path);
         if is_project && !args.one_off() {
-            project.get_or_insert_with(|| target.path.clone());
+            project.get_or_insert_with(|| target_path.clone());
             continue;
         }
-        if winc_backend::fs::is_dir(&target.path) || is_project {
+        if winc_backend::fs::is_dir(&target_path) || is_project {
             if args.one_off() {
-                let path = target.path.display().to_string();
+                let path = target_path.display().to_string();
                 problems.push(winc_i18n::t!("cmd-cli-wait-folder", path = path));
                 continue;
             }
-            if let Err(e) = editor.open_folder(&target.path) {
-                let (path, error) = (target.path.display().to_string(), e.to_string());
+            // Windows 上的 `\\wsl$` 目录留给 `App::open_folder_now` 升级为 `winc-server` 连接。
+            if winc_editor::wsl::locate_here(&target_path).is_some() {
+                project.get_or_insert_with(|| target_path.clone());
+                continue;
+            }
+            if let Err(e) = editor.open_folder(&target_path) {
+                let (path, error) = (target_path.display().to_string(), e.to_string());
                 problems.push(winc_i18n::t!(
                     "cmd-cli-open-failed",
                     path = path,
@@ -547,8 +645,8 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
             }
             continue;
         }
-        if cli::names_folder(&target.path) && !winc_backend::fs::exists(&target.path) {
-            let path = target.path.display().to_string();
+        if cli::names_folder(&target_path) && !winc_backend::fs::exists(&target_path) {
+            let path = target_path.display().to_string();
             let error = winc_i18n::t!("cmd-cli-no-such-folder");
             problems.push(winc_i18n::t!(
                 "cmd-cli-open-failed",
@@ -557,8 +655,16 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
             ));
             continue;
         }
-        let index = editor.open_tab_or_new(&target.path);
-        if winc_editor::opens_as_large(&target.path) {
+        let index = editor.open_tab_or_new(&target_path);
+        if wait_for_pages && target.pos.is_none() {
+            page_files.push(editor.documents[index].id);
+        }
+        if let Some(path) = editor.documents[index].path.clone()
+            && !files.contains(&path)
+        {
+            files.push(path);
+        }
+        if !args.one_off() || winc_editor::opens_as_large(&target_path) {
             if let Some(pos) = target.pos {
                 jumps.push((editor.documents[index].id, pos));
             }
@@ -584,6 +690,8 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
         problems,
         jumps,
         project,
+        page_files,
+        files,
     }
 }
 
@@ -666,15 +774,37 @@ pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
     #[cfg(not(test))]
     winc_i18n::set_locale(locale);
     #[cfg(test)]
-    TEST_LOCALE.set(Some(locale));
+    {
+        winc_i18n::clear_external_locale();
+        TEST_LOCALE.set(Some(locale));
+    }
     cjk_language() != before
+}
+
+/// 启用插件提供的外部界面语言，返回汉字字形所用的语言（[`cjk_language`]）是否随之变化。
+pub(crate) fn set_external_locale(
+    tag: &str,
+    name: &str,
+    sources: &[(String, String)],
+) -> Result<bool, Vec<String>> {
+    let before = cjk_language();
+    winc_i18n::set_external_locale(tag, name, sources)?;
+    #[cfg(test)]
+    TEST_LOCALE.set(Some(
+        winc_i18n::Locale::matching(tag).unwrap_or(winc_i18n::Locale::FALLBACK),
+    ));
+    Ok(cjk_language() != before)
 }
 
 /// 返回汉字字形所用的语言，按界面语言决定。
 ///
-/// 界面为中文时使用简体中文字形，界面文字与字形一致；界面为英文时界面上没有汉字，文件中的
-/// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
+/// 界面为中文时字形与界面文字的文字系统一致（简体，或插件提供的繁体）；界面为英文时界面上没有
+/// 汉字，文件中的汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
 pub(crate) fn cjk_language() -> Option<&'static str> {
+    if winc_i18n::external_tag().is_some_and(|tag| winc_i18n::Locale::is_traditional_chinese(&tag))
+    {
+        return Some("zh-hant");
+    }
     match current_locale() {
         winc_i18n::Locale::ZhCn => Some("zh-cn"),
         winc_i18n::Locale::EnUs => None,
@@ -721,17 +851,32 @@ pub(crate) fn standalone_at_launch<'a>(
     Some(standalone)
 }
 
+/// 只给出一个本机目录且有它上次的现场时，返回该目录，启动时恢复其现场。
+///
 /// 只给出本机的文件时，上次退出时开着、包含第一个文件的目录或项目文件（`State::last` 和
 /// `State::others` 中的一项，连同加入其中的附加目录）；有几个时取最里面的。没有时返回 `None`。
 ///
 /// 启动时打开它而不是单独打开文件，与已在运行时把文件交给开着所在目录的窗口一致。
 pub(crate) fn launch_home(state: &State, args: &cli::Args) -> Option<PathBuf> {
     use app::workspace::project::{is_project, project_folders};
+    if args.one_off() || args.add {
+        return None;
+    }
+    if let [target] = args.targets.as_slice()
+        && !winc_backend::is_remote(&target.path)
+        && winc_backend::fs::is_dir(&target.path)
+    {
+        if !args.diffs.is_empty() || !args.merges.is_empty() {
+            return None;
+        }
+        let folder = winc_editor::given_path(&target.path);
+        return state.session_for(&folder).map(|_| folder);
+    }
     let file = |path: &Path| {
         !winc_backend::is_remote(path) && !winc_backend::fs::is_dir(path) && !is_project(path)
     };
     let first = args.targets.first()?;
-    if args.one_off() || args.add || !args.targets.iter().all(|t| file(&t.path)) {
+    if !args.targets.iter().all(|t| file(&t.path)) {
         return None;
     }
     let real = winc::real_path(&first.path);
@@ -766,5 +911,8 @@ pub(crate) fn launch_home(state: &State, args: &cli::Args) -> Option<PathBuf> {
 /// 目录已不存在时不做任何事，开始页的最近列表仍保留该条目。标签由 `app::restore_at_launch`
 /// 按现场恢复。
 pub(crate) fn open_session_folder(editor: &mut Editor, session: &Session) -> bool {
+    if winc_editor::wsl::locate_here(&session.folder).is_some() {
+        return false;
+    }
     winc_backend::fs::is_dir(&session.folder) && editor.open_folder(&session.folder).is_ok()
 }

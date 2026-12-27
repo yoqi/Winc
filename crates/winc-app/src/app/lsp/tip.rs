@@ -8,10 +8,11 @@ use std::cell::Ref;
 use std::ops::Range;
 
 use cpui_render::Rect;
-use winc_core::movement::word_class;
+use unicode_segmentation::UnicodeSegmentation;
 use winit::event::{MouseButton, MouseScrollDelta};
 
 use super::*;
+use crate::field::class_of;
 
 /// 滚轮转动一格时卡片滚动的距离（逻辑像素，54）：三行说明，每行 18 逻辑像素（`TIP_LINE`）。
 ///
@@ -273,8 +274,8 @@ impl TextMap {
             .map_or(0, str::len)
     }
 
-    /// 返回段落 `para` 中包含字节偏移 `byte` 的词的字节范围：连续的同类字符（见
-    /// [`word_class`]）。`byte` 位于段落末尾时取前一个字符所在的词。
+    /// 返回段落 `para` 中包含字节偏移 `byte` 的词的字节范围：连续的同类字素（见
+    /// [`class_of`]）。`byte` 位于段落末尾时取前一个字素所在的词。
     pub(crate) fn word(&self, para: usize, byte: usize) -> Range<usize> {
         let text = self
             .paras
@@ -282,28 +283,28 @@ impl TextMap {
             .and_then(Option::as_deref)
             .unwrap_or("");
         let byte = byte.min(text.len());
-        let Some(c) = text[byte..]
-            .chars()
+        let Some(g) = text[byte..]
+            .graphemes(true)
             .next()
-            .or_else(|| text[..byte].chars().next_back())
+            .or_else(|| text[..byte].graphemes(true).next_back())
         else {
             return byte..byte;
         };
         let at = if byte < text.len() {
             byte
         } else {
-            byte - c.len_utf8()
+            byte - g.len()
         };
-        let class = word_class(c);
+        let class = class_of(g);
         let start = text[..at]
-            .char_indices()
+            .grapheme_indices(true)
             .rev()
-            .take_while(|&(_, c)| word_class(c) == class)
+            .take_while(|&(_, g)| class_of(g) == class)
             .last()
             .map_or(at, |(i, _)| i);
         let end = text[at..]
-            .char_indices()
-            .find(|&(_, c)| word_class(c) != class)
+            .grapheme_indices(true)
+            .find(|&(_, g)| class_of(g) != class)
             .map_or(text.len(), |(i, _)| at + i);
         start..end
     }
@@ -572,7 +573,9 @@ impl App {
             .flatten()
             .map(|url| {
                 let wake = match hit.card {
-                    TipCard::Hover | TipCard::Diagnostic => Some(self.lsp.hover.wake),
+                    TipCard::Hover | TipCard::Diagnostic => hit.sections[pos.section]
+                        .filter(|section| section.source == TipSource::Tip)
+                        .and_then(|_| self.lsp.hover.source(pos.para)),
                     TipCard::Signature => Some(self.lsp.signature.wake),
                     TipCard::Completion => self.lsp_completion_doc_wake(),
                     TipCard::Hint => None,
@@ -663,36 +666,26 @@ impl App {
         self.lsp.tips.drag = None;
     }
 
-    /// (`x`, `y`) 处是否有内容放不下、可以滚动的卡片。
-    pub(in crate::app) fn lsp_tip_scrolls_at(&self, x: f32, y: f32) -> bool {
-        (self.lsp_tip_at(x, y))
-            .and_then(|i| self.hits.lsp_tips.get(i))
-            .is_some_and(|hit| hit.max_scroll() > 0.0)
-    }
-
-    /// 鼠标在可以滚动的卡片上时按滚轮的位移 `delta` 滚动该卡片，返回是否已处理。
-    ///
-    /// 卡片的内容放得下时不处理，滚轮照常滚动下方的编辑区。
-    pub(in crate::app) fn lsp_tip_wheel(&mut self, delta: MouseScrollDelta) -> bool {
-        let (x, y) = self.pointer.mouse;
-        let Some(hit) = (self.lsp_tip_at(x, y)).and_then(|i| self.hits.lsp_tips.get(i).copied())
-        else {
-            return false;
-        };
-        if hit.max_scroll() <= 0.0 {
-            return false;
-        }
+    /// 按滚轮位移滚动已命中且内容超出视口的卡片。
+    pub(in crate::app) fn lsp_tip_wheel(
+        &mut self,
+        index: usize,
+        delta: MouseScrollDelta,
+        continuous: bool,
+    ) {
+        let hit = &self.hits.lsp_tips[index];
         let dy = match delta {
-            MouseScrollDelta::LineDelta(_, lines) => lines * WHEEL_STEP,
+            MouseScrollDelta::LineDelta(_, lines) => {
+                lines * WHEEL_STEP * self.wheel_sensitivity(continuous)
+            }
             MouseScrollDelta::PixelDelta(p) => {
                 let scale = (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
                 p.y as f32 / scale
             }
         };
-        let next = (self.tip_scroll_of(&hit) - dy).clamp(0.0, hit.max_scroll());
+        let next = (self.tip_scroll_of(hit) - dy).clamp(0.0, hit.max_scroll());
         self.lsp.tips.scrolls[hit.card as usize] = (hit.stamp, next);
         self.request_redraw();
-        true
     }
 
     /// 指针是否在语言提示卡片上，或卡片中有选区：这时按下修饰键不收起卡片，以便按组合键。

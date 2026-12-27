@@ -208,6 +208,14 @@ impl App {
         }
     }
 
+    /// 进入文档 `document` 对应的编辑器终端的标签重命名。
+    pub(in crate::app) fn open_editor_terminal_rename(&mut self, document: DocumentId) {
+        self.focus_editor_terminal_document(document);
+        if self.activate_editor_terminal() {
+            self.open_terminal_rename(self.terminal.active);
+        }
+    }
+
     /// 保证默认面板有停靠栏，返回上一次使用的栏；只有编辑器终端时新加一个空的面板栏。
     pub(in crate::app) fn ensure_terminal_panel_group(&mut self) -> usize {
         self.ensure_terminal_dock_group(Dock::Primary)
@@ -223,6 +231,15 @@ impl App {
         let at = t.groups.len().max(1);
         t.insert_group(at, dock);
         at
+    }
+
+    /// 为所有仍开着且含辅助标签的面板补回宿主栏（如清理空终端栏之后）。
+    pub(in crate::app) fn ensure_open_aux_dock_groups(&mut self) {
+        for dock in Dock::ALL {
+            if self.has_aux_tabs_in(dock) && self.terminal.dock(dock).open {
+                self.ensure_terminal_dock_group(dock);
+            }
+        }
     }
 
     /// 把正在看的面板终端移到当前编辑器窗格，shell 和拆分状态不变。
@@ -424,11 +441,7 @@ impl App {
             self.forget_terminal_tab(id);
         }
         self.tidy_terminal_groups();
-        if self.terminal.tab_count() == 0 && self.terminal.want.is_empty() {
-            self.terminal.client = None;
-            self.terminal.ready = false;
-            self.terminal.crashed = false;
-        }
+        self.terminal.release_idle_client();
     }
 
     /// 关闭指定编辑器终端标签前确认其中正在运行的程序，不影响其他终端。
@@ -448,7 +461,10 @@ impl App {
                     .flat_map(TermTab::panes)
                     .any(|tab| tab.busy().is_some())
         });
-        busy && self.confirm_terminal_quit(CloseRequest::Tabs(documents.to_vec()))
+        busy && self.confirm_terminal_quit(CloseRequest::Tabs(
+            self.editor.panes.focused,
+            documents.to_vec(),
+        ))
     }
 
     /// 面板终端拖入编辑器的目标，与文件标签使用相同的边缘拆分和标签插入位置。
@@ -543,7 +559,7 @@ impl App {
 
 /// 返回编辑区中的终端占用的范围：窗格的内容 `body` 向上延伸一个终端标签栏的高度，终端的内容
 /// 仍从 `body` 的上沿开始。
-fn lifted(body: Rect) -> Rect {
+pub(super) fn lifted(body: Rect) -> Rect {
     let lift = header_height(Rect::new(body.x, body.y - HEADER, body.w, 0.0));
     Rect::new(body.x, body.y - lift, body.w, body.h + lift)
 }

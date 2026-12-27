@@ -12,7 +12,7 @@ use winc_i18n::t;
 use winc_pty::input::{self, Key as TermKey, Mods};
 use winc_pty::protocol::{Block, Line, Modes, ProgramStatus, StatusState};
 
-use super::locate::locations;
+use super::locate::{block_cwd, error_locations};
 use super::tab::{Point, Selection, Unit};
 use super::{App, Focus, Request};
 use crate::app::NoticeKind;
@@ -111,13 +111,17 @@ impl App {
         let Some(index) = t.index_of(id) else {
             return;
         };
-        let tab = &mut t.tabs[index];
-        // 在运行的一般只有最后那一条。比的是最新知道的块，先到、还没换上的也算。
+        let Some(tab) = t.by_id(id) else {
+            return;
+        };
+        // 短命令的开始和结束可以同时到达。只处理上次已结束的块之后的命令。
         let known = tab.early_blocks.as_ref().unwrap_or(&tab.blocks);
-        let running: Vec<u32> = known.iter().filter(|b| b.running()).map(|b| b.id).collect();
+        let last = known.iter().rev().find(|b| b.end.is_some());
         let finished: Vec<Block> = blocks
             .iter()
-            .filter(|b| b.end.is_some() && running.contains(&b.id))
+            .rev()
+            .take_while(|b| last.is_none_or(|prev| b.id > prev.id))
+            .filter(|b| b.output.is_some() && b.end.is_some())
             .cloned()
             .collect();
         if early {
@@ -131,7 +135,7 @@ impl App {
             // 又有命令结束了：「最后一条失败的命令」可能换了。
             t.errors = None;
         }
-        for block in finished {
+        for block in finished.into_iter().rev() {
             self.terminal_command_finished(index, &block);
             self.run_block_finished(id, &block);
         }
@@ -479,7 +483,7 @@ impl App {
 
     /// F8 要的输出取回来了（`lines` 是回滚缓冲里的那部分，从 `start` 起）：认出文件位置。
     pub(in crate::app) fn terminal_errors_loaded(&mut self, id: u16, start: u64, lines: Vec<Line>) {
-        let root = self.editor.root().map(PathBuf::from);
+        let root = self.terminal_root(id);
         let t = &mut self.terminal;
         let Some(block_id) = t
             .errors
@@ -496,12 +500,9 @@ impl App {
             t.errors = None;
             return;
         };
-        // 打开的目录在远端主机上或位于 WSL 发行版中时，命令报告的绝对路径属于那里。
-        let local = |path| super::helper::reported_path(root.as_deref(), path);
-        let cwd = if block.cwd.is_empty() {
-            root.clone()
-        } else {
-            local(path_from_bytes(&block.cwd))
+        let cwd = match &tab.run {
+            Some(entry) => Some(entry.working_directory()),
+            None => block_cwd(root.as_deref(), &block.cwd),
         };
         let (output, end) = (
             block.output.unwrap_or_default(),
@@ -519,27 +520,31 @@ impl App {
         let mut spots: Vec<Spot> = Vec::new();
         // 已经记下的（文件，行号）：输出可以有上万处位置，逐个与已有的比较耗时为平方级。
         let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
-        for (number, line) in history.chain(screen) {
-            if number < output || number >= end {
-                continue;
+        let mut rows = history
+            .chain(screen)
+            .filter(|(n, _)| (output..end).contains(n))
+            .peekable();
+        let mut group = Vec::new();
+        while let Some((number, line)) = rows.next() {
+            group.clear();
+            group.push(line);
+            while group.last().is_some_and(|row| row.wrapped)
+                && let Some((_, next)) = rows.next_if(|(n, _)| *n == number + group.len() as u64)
+            {
+                group.push(next);
             }
-            for found in locations(line, false) {
+            for (found, start, end) in error_locations(number, &group) {
                 let Some(line_no) = found.line else { continue };
-                let Some(path) = local(PathBuf::from(&found.path)) else {
+                let Some(path) = found.resolve(root.as_deref(), cwd.as_deref()) else {
                     continue;
-                };
-                let path = match (&cwd, path.is_absolute()) {
-                    (Some(cwd), false) => cwd.join(path),
-                    _ => path,
                 };
                 // 同一个位置报多次（rustc 的 `-->` 加上下面的注释）只算一处。
                 if !seen.insert((path.clone(), line_no)) {
                     continue;
                 }
-                let point = |col| Point { line: number, col };
                 spots.push(Spot {
-                    start: point(found.start),
-                    end: point(found.end),
+                    start,
+                    end,
                     path,
                     line: line_no - 1,
                     col: found.col.unwrap_or(1) - 1,
@@ -550,7 +555,10 @@ impl App {
         // 同一个文件通常报很多处：每个文件只查一次磁盘。
         let mut files: HashMap<PathBuf, bool> = HashMap::new();
         spots.retain(|spot| {
-            let is_file = || self.terminal_target(&spot.path, true) && !self.is_folder(&spot.path);
+            let is_file = || {
+                self.terminal_target(root.as_deref(), &spot.path, true)
+                    && self.may_be_file(&spot.path)
+            };
             *files.entry(spot.path.clone()).or_insert_with(is_file)
         });
         let t = &mut self.terminal;
@@ -614,24 +622,11 @@ impl App {
             return false;
         }
         let Some(spot) = spot else { return false };
-        self.open_path(&spot.path);
+        self.open_text_path(&spot.path);
         self.jump_to(spot.line, spot.col, 0);
         if self.editor.active().is_none() {
             self.set_focus(Focus::Terminal);
         }
         true
     }
-}
-
-/// 把辅助进程报的字节串换成路径（路径不一定是 UTF-8）。
-#[cfg(unix)]
-pub(super) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-}
-
-/// 把辅助进程报的字节串换成路径；非 Unix 平台只能按 UTF-8 有损转换。
-#[cfg(not(unix))]
-pub(super) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }

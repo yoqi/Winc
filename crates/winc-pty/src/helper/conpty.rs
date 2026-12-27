@@ -12,6 +12,7 @@
 #[path = "conpty/api.rs"]
 mod api;
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -22,9 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{COORD, HPCON};
+use windows_sys::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
@@ -67,6 +68,8 @@ pub struct Command<'a> {
     pub env: &'a [(Vec<u8>, Vec<u8>)],
     /// 伪终端的初始尺寸。
     pub size: Size,
+    /// 启动前终端中已有预填内容（恢复的历史输出或横幅），发布版 ConPTY 需继承该光标位置。
+    pub inherit_cursor: bool,
 }
 
 /// 缓冲区里还没取走的字节的上限（字节，4 MiB）：到了上限读线程等事件循环取走再读。
@@ -82,7 +85,7 @@ const WRITE_CHUNK: usize = 64 << 10;
 #[derive(Default)]
 struct Pending {
     /// 读线程读到的、还没取走的字节。
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     /// 读到了结尾（管道的另一端都关了）或出错。
     closed: bool,
     /// 不会再有人来取：读线程读到的直接丢弃，只为不让写的一端停住。
@@ -149,6 +152,7 @@ impl Pty {
                 coord(command.size),
                 input_read.as_raw_handle() as HANDLE,
                 output_write.as_raw_handle() as HANDLE,
+                command.inherit_cursor,
             )
         };
         drop((input_read, output_write));
@@ -190,6 +194,12 @@ impl Pty {
     pub fn has_output(&self) -> bool {
         let pending = self.output.lock();
         !pending.bytes.is_empty() || pending.closed
+    }
+
+    /// 标签移除后唤醒等候缓冲区腾出空间的读线程，让它继续读到管道关闭。
+    pub fn abandon_output(&self) {
+        self.output.lock().abandoned = true;
+        self.output.room.notify_all();
     }
 
     /// 把 `buf` 开头最多 [`WRITE_CHUNK`] 个字节交给写线程，返回交出的个数；不等它写完，
@@ -276,12 +286,12 @@ impl Pty {
         }
     }
 
-    /// 返回 shell 的退出码；还在运行、或者它的输出尚未读到结尾时返回 `None`。
+    /// 返回 shell 的退出码，没有信号。还在运行、或者它的输出尚未读到结尾时返回 `None`。
     ///
     /// shell 退出时，控制台可能尚未把它最后的输出写进管道。这时挂断伪终端并结束剩下的进程
     /// （范围同 [`Self::kill`]）：控制台写完剩余的输出后退出，管道随之关闭，读线程读到结尾并唤醒
     /// 事件循环，此后才返回退出码。调用方因此能在报告退出之前取到全部输出。
-    pub fn try_wait(&self) -> Option<i32> {
+    pub fn try_wait(&self) -> Option<(i32, Option<u8>)> {
         let handle = self.process.as_raw_handle() as HANDLE;
         // SAFETY: 进程句柄有效；超时为 0，只查询不等待。
         if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
@@ -298,7 +308,7 @@ impl Pty {
         // SAFETY: 进程句柄由本结构体持有、仍然有效，`code` 指向本地变量；进程已经退出，只读取
         // 退出码，不等待。
         unsafe { GetExitCodeProcess(handle, &mut code) };
-        Some(code as i32)
+        Some((code as i32, None))
     }
 
     /// 返回前台作业：Windows 上没有前台进程组，总是 `None`；关掉时结束的范围见 [`Self::hang_up`]。
@@ -326,8 +336,7 @@ impl Drop for Pty {
             .unwrap_or_else(PoisonError::into_inner)
             .1 = true;
         self.input.ready.notify_one();
-        self.output.lock().abandoned = true;
-        self.output.room.notify_all();
+        self.abandon_output();
     }
 }
 
@@ -407,6 +416,14 @@ fn stdin() -> &'static Arc<Buffer> {
     STDIN.get_or_init(Arc::default)
 }
 
+/// 恢复本进程对 Ctrl+C 的处理，之后启动的 shell 及其中的程序继承这一设置。
+///
+/// 从命令行启动的主程序位于新的进程组，其中的进程及其子进程默认忽略 Ctrl+C。
+pub fn restore_ctrl_c() {
+    // SAFETY: 处理函数为空时只设置本进程的忽略标志，不传递指针。
+    unsafe { SetConsoleCtrlHandler(None, 0) };
+}
+
 /// 开始在后台读 stdin（主程序的消息）。
 pub fn read_stdin_in_background() {
     read_in_background(io::stdin(), stdin().clone());
@@ -437,9 +454,7 @@ fn take(buffer: &Buffer, buf: &mut [u8]) -> io::Result<usize> {
             Err(io::ErrorKind::WouldBlock.into())
         };
     }
-    let n = buf.len().min(pending.bytes.len());
-    buf[..n].copy_from_slice(&pending.bytes[..n]);
-    pending.bytes.drain(..n);
+    let n = pending.bytes.read(buf)?;
     buffer.room.notify_all();
     Ok(n)
 }
@@ -456,7 +471,7 @@ fn read_in_background(mut source: impl Read + Send + 'static, buffer: Arc<Buffer
             let read = source.read(&mut buf);
             let mut shared = buffer.lock();
             match read {
-                Ok(n) if n > 0 && !shared.abandoned => shared.bytes.extend_from_slice(&buf[..n]),
+                Ok(n) if n > 0 && !shared.abandoned => shared.bytes.extend(&buf[..n]),
                 Ok(n) if n > 0 => continue,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 _ => {
@@ -670,13 +685,15 @@ fn new_job() -> io::Result<OwnedHandle> {
 
 /// 返回作业的限制：`kill_on_close` 为真时关掉作业的最后一个句柄结束其中的全部进程。
 ///
-/// 不允许进程脱离作业（`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` 等）：停止程序时要结束 shell
-/// 启动的全部进程，连着控制台与否由挂断时是否撤销限制区分。
+/// 始终带有 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`：只有以 `CREATE_BREAKAWAY_FROM_JOB` 创建的进程
+/// 才能脱离作业，其余进程都留在作业里。不带 `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`：停止程序时
+/// 要结束 shell 启动的全部普通进程，连着控制台与否由挂断时是否撤销
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 区分。
 fn limit_flags(kill_on_close: bool) -> JOB_OBJECT_LIMIT {
     if kill_on_close {
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     } else {
-        0
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK
     }
 }
 
@@ -765,17 +782,19 @@ pub(crate) fn quote(arg: &str) -> String {
 
 /// 返回 `CREATE_UNICODE_ENVIRONMENT` 要的环境块。
 ///
-/// `名=值` 各以 NUL 结尾，按名字（不分大小写）排序，最后再一个 NUL。
+/// `名=值` 各以 NUL 结尾，按名字（不分大小写）排序，最后再一个 NUL。值只取到第一个 NUL：多出的
+/// NUL 使环境块提前结束，或留下没有 `=` 的一项，进程因此缺少 `SystemRoot` 等变量或无法启动。
 fn environment_block(env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u16> {
     let mut pairs: Vec<(String, String)> = env
         .iter()
         .map(|(k, v)| {
+            let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
             (
                 String::from_utf8_lossy(k).into_owned(),
-                String::from_utf8_lossy(v).into_owned(),
+                String::from_utf8_lossy(&v[..end]).into_owned(),
             )
         })
-        .filter(|(k, _)| !k.is_empty() && !k.contains('='))
+        .filter(|(k, _)| !k.is_empty() && !k.contains(['=', '\0']))
         .collect();
     pairs.sort_by_key(|(k, _)| k.to_uppercase());
     let mut block: Vec<u16> = Vec::new();

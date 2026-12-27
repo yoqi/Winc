@@ -246,14 +246,17 @@ impl Cx<'_, '_> {
         let toggle = h > tall;
         let w = bounds.1 - bounds.0;
         let dx = x + ((width - w) / 2.0).max(0.0) - bounds.0;
-        // 收起时只保留完全位于截断线以上的项。
-        let keep = |item: &Item| !clipped || item.span_y().1 <= tall;
-        out.extend(
-            items
-                .iter()
-                .filter(|i| keep(i))
-                .map(|item| item.moved(dx, y, 0)),
-        );
+        // 收起时裁去截断线以下的图形，跨过截断线的竖线、外框和底色裁到截断线为止，避免整条消失。
+        if clipped {
+            out.extend(
+                items
+                    .iter()
+                    .filter_map(|item| clip_item(item, tall))
+                    .map(|item| item.moved(dx, y, 0)),
+            );
+        } else {
+            out.extend(items.iter().map(|item| item.moved(dx, y, 0)));
+        }
         let h = if clipped { tall } else { h };
         if clipped {
             let band = FADE / FADE_STEPS as f32;
@@ -261,7 +264,7 @@ impl Cx<'_, '_> {
                 let alpha = (k + 1) as f32 / FADE_STEPS as f32;
                 let top = y + h - FADE + band * k as f32;
                 out.push(Item::Fill {
-                    rect: Rect::new(x, top, width, band + 0.5),
+                    rect: Rect::new(x, top, width.max(w), band + 0.5),
                     color: self.surface.alpha(alpha),
                     radius: 0.0,
                 });
@@ -311,6 +314,7 @@ impl Cx<'_, '_> {
                 color,
             });
             out.push(Item::Link {
+                occurrence: out.len(),
                 rect: pill,
                 url: format!("{}{id:x}", super::DETAILS).into(),
                 text: None,
@@ -324,6 +328,7 @@ impl Cx<'_, '_> {
         out.push(Item::Code {
             rect: Rect::new(x, y, width.max(w), h),
             text: source.into(),
+            chars: 0..0,
             diagram: true,
             command: false,
             source: None,
@@ -575,10 +580,10 @@ impl Cx<'_, '_> {
         let heights: Vec<f32> = titles.iter().map(|t| t.h).collect();
         // 横线段排不开的空隙加高后重新布局一次：各点的横坐标不变，轨道的分配也不变。
         let mut plan = layout(flow, sizes, &edge_labels, &heights, s, flow.dir, &[]);
-        let (mut squared, room) = square_routes(&plan, flow, sizes, s, Ports::Spread);
+        let (mut squared, room) = square_routes(&plan, flow, sizes, &edge_labels, s, Ports::Spread);
         if room.iter().any(|&more| more > 0.5) {
             plan = layout(flow, sizes, &edge_labels, &heights, s, flow.dir, &room);
-            squared = square_routes(&plan, flow, sizes, s, Ports::Spread).0;
+            squared = square_routes(&plan, flow, sizes, &edge_labels, s, Ports::Spread).0;
         }
         let rects: Vec<Rect> = plan
             .centers
@@ -629,6 +634,167 @@ impl Cx<'_, '_> {
         look: Look,
         out: &mut Vec<Item>,
     ) -> (f32, f32) {
+        if let Some(laid) = self.flowchart_with_local_dirs(f, s, wrap, look, out) {
+            return laid;
+        }
+        self.flowchart_flat(f, s, wrap, look, &[], out)
+    }
+
+    /// 处理指定了不同于外层的局部 `direction` 且无跨边界连线的顶层独立子图：各自按局部方向
+    /// 排成子块，再作为占位大节点参与外层排版。没有此类子图时返回 `None`。
+    fn flowchart_with_local_dirs(
+        &mut self,
+        f: &Flow,
+        s: f32,
+        wrap: f32,
+        look: Look,
+        out: &mut Vec<Item>,
+    ) -> Option<(f32, f32)> {
+        use winc_preview::markdown::mermaid::{Group, Node, Shape};
+
+        let independent: Vec<(usize, Dir)> = f
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(gi, g)| {
+                let dir = g.dir.filter(|&d| d != f.dir)?;
+                if g.members.is_empty() {
+                    return None;
+                }
+                // 仅提取顶层子图（不被更大的子图包含）。
+                let nested = f.groups.iter().enumerate().any(|(oi, other)| {
+                    oi != gi
+                        && (other.members.len() > g.members.len()
+                            || (other.members.len() == g.members.len() && oi < gi))
+                        && g.members
+                            .iter()
+                            .all(|m| other.members.binary_search(m).is_ok())
+                });
+                if nested {
+                    return None;
+                }
+                // 存在跨子图边界的边时不独立排版，退回外层统一方向。
+                let crosses = f.edges.iter().any(|e| {
+                    g.members.binary_search(&e.from).is_ok()
+                        != g.members.binary_search(&e.to).is_ok()
+                });
+                (!crosses).then_some((gi, dir))
+            })
+            .collect();
+        if independent.is_empty() {
+            return None;
+        }
+
+        let remap_edges = |map: &[Option<usize>]| -> Vec<Edge> {
+            f.edges
+                .iter()
+                .filter_map(|e| {
+                    let (from, to) = (map[e.from]?, map[e.to]?);
+                    Some(Edge {
+                        from,
+                        to,
+                        ..e.clone()
+                    })
+                })
+                .collect()
+        };
+
+        // 先为每个独立子图按其局部方向排版。
+        let mut owner = vec![None; f.nodes.len()];
+        let mut sub_blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::with_capacity(independent.len());
+        let mut absorbed_groups = vec![false; f.groups.len()];
+        for (slot, &(gi, dir)) in independent.iter().enumerate() {
+            let members = &f.groups[gi].members;
+            let mut remap = vec![None; f.nodes.len()];
+            let mut nodes = Vec::with_capacity(members.len());
+            for (new_i, &old_i) in members.iter().enumerate() {
+                owner[old_i] = Some(slot);
+                remap[old_i] = Some(new_i);
+                nodes.push(f.nodes[old_i].clone());
+            }
+            let edges = remap_edges(&remap);
+            let mut groups = Vec::new();
+            for (oi, og) in f.groups.iter().enumerate() {
+                if !og.members.is_empty() && og.members.iter().all(|&m| remap[m].is_some()) {
+                    absorbed_groups[oi] = true;
+                    groups.push(Group {
+                        title: og.title.clone(),
+                        members: og.members.iter().filter_map(|&m| remap[m]).collect(),
+                        // 当前子图外框已用 `dir` 排版，清掉避免无限递归；更内层子图保留局部方向。
+                        dir: if oi == gi { None } else { og.dir },
+                    });
+                }
+            }
+            let sub = Flow {
+                dir,
+                nodes,
+                edges,
+                groups,
+            };
+            let mut items = Vec::new();
+            let size = self.flowchart(&sub, s, wrap, look, &mut items);
+            sub_blocks.push((items, size));
+        }
+
+        // 整张图恰好只有一个独立子图且没有其他节点时直接返回结果。
+        if sub_blocks.len() == 1 && owner.iter().all(|o| o.is_some()) {
+            let (items, size) = sub_blocks.pop().unwrap();
+            out.extend(items);
+            return Some(size);
+        }
+
+        // 构造简化后的外层流程图：保留外部节点、外部边和外部子图，每个独立子图用一个占位节点代替。
+        let mut outer_remap = vec![None; f.nodes.len()];
+        let mut outer_nodes = Vec::new();
+        for (i, node) in f.nodes.iter().enumerate() {
+            if owner[i].is_none() {
+                outer_remap[i] = Some(outer_nodes.len());
+                outer_nodes.push(node.clone());
+            }
+        }
+        let mut embedded: Vec<(usize, Vec<Item>, (f32, f32))> =
+            Vec::with_capacity(sub_blocks.len());
+        for (items, size) in sub_blocks {
+            let idx = outer_nodes.len();
+            outer_nodes.push(Node {
+                id: String::new(),
+                label: String::new(),
+                shape: Shape::Rect,
+            });
+            embedded.push((idx, items, size));
+        }
+        let outer_edges = remap_edges(&outer_remap);
+        let outer_groups = f
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|&(oi, _)| !absorbed_groups[oi])
+            .map(|(_, g)| Group {
+                title: g.title.clone(),
+                members: g.members.iter().filter_map(|&m| outer_remap[m]).collect(),
+                dir: g.dir,
+            })
+            .filter(|g| !g.members.is_empty())
+            .collect();
+        let outer = Flow {
+            dir: f.dir,
+            nodes: outer_nodes,
+            edges: outer_edges,
+            groups: outer_groups,
+        };
+        Some(self.flowchart_flat(&outer, s, wrap, look, &embedded, out))
+    }
+
+    /// 按单一方向排版流程图，`embedded` 为已排好的独立子图占位节点（节点序号、子图项、宽高）。
+    fn flowchart_flat(
+        &mut self,
+        f: &Flow,
+        s: f32,
+        wrap: f32,
+        look: Look,
+        embedded: &[(usize, Vec<Item>, (f32, f32))],
+        out: &mut Vec<Item>,
+    ) -> (f32, f32) {
         let vertical = matches!(f.dir, Dir::Down | Dir::Up);
         let labels: Vec<Label> = f
             .nodes
@@ -639,7 +805,13 @@ impl Cx<'_, '_> {
             .nodes
             .iter()
             .zip(&labels)
-            .map(|(n, l)| shape_size(n.shape, l.w, l.h, s, vertical))
+            .enumerate()
+            .map(|(i, (n, l))| {
+                embedded.iter().find(|(idx, ..)| *idx == i).map_or_else(
+                    || shape_size(n.shape, l.w, l.h, s, vertical),
+                    |(_, _, sz)| *sz,
+                )
+            })
             .collect();
         let edge_labels: Vec<Label> = f
             .edges
@@ -653,10 +825,10 @@ impl Cx<'_, '_> {
             .collect();
         let heights: Vec<f32> = titles.iter().map(|t| t.h).collect();
         let mut plan = layout(f, &sizes, &edge_labels, &heights, s, f.dir, &[]);
-        let (mut squared, room) = square_routes(&plan, f, &sizes, s, Ports::Shared);
+        let (mut squared, room) = square_routes(&plan, f, &sizes, &edge_labels, s, Ports::Shared);
         if room.iter().any(|&more| more > 0.5) {
             plan = layout(f, &sizes, &edge_labels, &heights, s, f.dir, &room);
-            squared = square_routes(&plan, f, &sizes, s, Ports::Shared).0;
+            squared = square_routes(&plan, f, &sizes, &edge_labels, s, Ports::Shared).0;
         }
         let place = |p: (f32, f32)| plan.place(p, f.dir);
         let (w, h) = if vertical {
@@ -691,9 +863,13 @@ impl Cx<'_, '_> {
         self.edge_labels(&edge_labels, placed, f.dir, (w, h), s, out);
         self.group_titles(&boxes, &outer_first, &titles, s, look, out);
 
-        // 节点画在连线上面。
+        // 节点画在连线上面；独立子图占位节点直接贴入其已排好的图形项。
         for (i, node) in f.nodes.iter().enumerate() {
             let r = rect_of(i);
+            if let Some((_, sub_items, _)) = embedded.iter().find(|(idx, ..)| *idx == i) {
+                out.extend(sub_items.iter().map(|item| item.moved(r.x, r.y, 0)));
+                continue;
+            }
             draw_shape(node.shape, r, look, out);
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let dy = if node.shape == Shape::Cylinder {
@@ -1246,6 +1422,106 @@ pub(crate) fn arrow_head(
     }
 }
 
+/// 把图里的项裁到纵坐标 `max_y`（逻辑像素）以上；完全在截断线以下时返回 `None`。
+///
+/// 跨过截断线的折线（如时序图的生命线、`alt`/`loop` 外框）、底色方块与凸多边形裁到
+/// `max_y` 处保留上半部分，避免整条生命线或外框在收起时消失；文字等其它项不半截裁剪。
+fn clip_item(item: &Item, max_y: f32) -> Option<Item> {
+    let (top, bottom) = item.span_y();
+    if bottom <= max_y {
+        return Some(item.clone());
+    }
+    if top >= max_y {
+        return None;
+    }
+    match item {
+        Item::Fill {
+            rect,
+            color,
+            radius,
+        } => {
+            let h = max_y - rect.y;
+            (h > 0.0).then(|| {
+                let clipped = Rect::new(rect.x, rect.y, rect.w, h);
+                if *radius > 0.0 {
+                    Item::Corners {
+                        rect: clipped,
+                        color: *color,
+                        radii: [*radius, *radius, 0.0, 0.0],
+                    }
+                } else {
+                    Item::Fill {
+                        rect: clipped,
+                        color: *color,
+                        radius: 0.0,
+                    }
+                }
+            })
+        }
+        Item::Corners { rect, color, radii } => {
+            let h = max_y - rect.y;
+            (h > 0.0).then(|| Item::Corners {
+                rect: Rect::new(rect.x, rect.y, rect.w, h),
+                color: *color,
+                radii: [radii[0], radii[1], 0.0, 0.0],
+            })
+        }
+        Item::Path {
+            strokes,
+            width,
+            color,
+            ..
+        } => {
+            let kept: Vec<Stroke> = strokes
+                .iter()
+                .filter_map(|&s| clip_stroke(s, max_y))
+                .collect();
+            (!kept.is_empty()).then(|| Item::path(kept, *width, *color))
+        }
+        Item::Polygon { points, color, .. } => {
+            let mut clipped = Vec::with_capacity(points.len() + 1);
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                let a_in = a.1 <= max_y;
+                let b_in = b.1 <= max_y;
+                if a_in {
+                    clipped.push(a);
+                }
+                if a_in != b_in {
+                    let t = (max_y - a.1) / (b.1 - a.1);
+                    clipped.push((a.0 + (b.0 - a.0) * t, max_y));
+                }
+            }
+            (clipped.len() >= 3).then(|| Item::polygon(clipped, *color))
+        }
+        _ => None,
+    }
+}
+
+/// 把单段线裁到纵坐标 `max_y`（逻辑像素）以上。
+fn clip_stroke(stroke: Stroke, max_y: f32) -> Option<Stroke> {
+    match stroke {
+        Stroke::Line(ax, ay, bx, by) => {
+            if ay <= max_y && by <= max_y {
+                Some(stroke)
+            } else if ay > max_y && by > max_y {
+                None
+            } else {
+                let t = (max_y - ay) / (by - ay);
+                let ix = ax + (bx - ax) * t;
+                if ay <= max_y {
+                    Some(Stroke::Line(ax, ay, ix, max_y))
+                } else {
+                    Some(Stroke::Line(ix, max_y, bx, by))
+                }
+            }
+        }
+        Stroke::Circle(_, cy, r) | Stroke::Arc(_, cy, r, ..) => (cy + r <= max_y).then_some(stroke),
+        _ => None,
+    }
+}
+
 /// 虚线：沿折线画 `on` 长、空 `off` 长（都是逻辑像素）。
 pub(crate) fn dashed(points: &[(f32, f32)], on: f32, off: f32) -> Vec<Stroke> {
     let mut out = Vec::new();
@@ -1271,4 +1547,83 @@ pub(crate) fn dashed(points: &[(f32, f32)], on: f32, off: f32) -> Vec<Stroke> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_item_keeps_visible_parts_of_tall_paths_fills_and_polygons() {
+        let color = Color::hex(0x336699);
+
+        // 跨过截断线的虚线生命线保留截断线以上的线段并裁断跨界段。
+        let lifeline = Item::path(dashed(&[(50.0, 20.0), (50.0, 300.0)], 6.0, 4.0), 1.0, color);
+        let clipped = clip_item(&lifeline, 100.0).expect("lifeline should remain visible");
+        match clipped {
+            Item::Path { strokes, .. } => {
+                assert!(!strokes.is_empty());
+                for &stroke in strokes.iter() {
+                    let Stroke::Line(_, ay, _, by) = stroke else {
+                        panic!("expected line stroke");
+                    };
+                    assert!(ay <= 100.0 && by <= 100.0);
+                }
+            }
+            _ => panic!("expected clipped path"),
+        }
+
+        // 跨过截断线的 alt/loop 矩形框保留顶边和截断后的左右竖边。
+        let frame = Item::path(
+            outline(Rect::new(10.0, 40.0, 120.0, 200.0), 0.0),
+            1.0,
+            color,
+        );
+        let clipped = clip_item(&frame, 100.0).expect("frame should remain visible");
+        match clipped {
+            Item::Path { strokes, .. } => {
+                assert_eq!(strokes.len(), 3);
+                assert!(strokes.iter().all(|s| matches!(
+                    s,
+                    Stroke::Line(_, ay, _, by) if *ay <= 100.0 && *by <= 100.0
+                )));
+            }
+            _ => panic!("expected clipped path"),
+        }
+
+        // 跨过截断线的圆角底色裁到截断线，并去掉底部圆角。
+        let fill = Item::Fill {
+            rect: Rect::new(0.0, 50.0, 80.0, 120.0),
+            color,
+            radius: 6.0,
+        };
+        match clip_item(&fill, 100.0).expect("fill should remain visible") {
+            Item::Corners { rect, radii, .. } => {
+                assert_eq!(rect, Rect::new(0.0, 50.0, 80.0, 50.0));
+                assert_eq!(radii, [6.0, 6.0, 0.0, 0.0]);
+            }
+            _ => panic!("expected clipped corners"),
+        }
+
+        // 跨过截断线的凸多边形裁到 y <= max_y。
+        let diamond = Item::polygon(
+            vec![(50.0, 60.0), (80.0, 100.0), (50.0, 140.0), (20.0, 100.0)],
+            color,
+        );
+        match clip_item(&diamond, 100.0).expect("polygon should remain visible") {
+            Item::Polygon { points, .. } => {
+                assert!(points.len() >= 3);
+                assert!(points.iter().all(|&(_, y)| y <= 100.0));
+            }
+            _ => panic!("expected clipped polygon"),
+        }
+
+        // 完全位于截断线以下的项直接丢弃。
+        let below = Item::Fill {
+            rect: Rect::new(0.0, 120.0, 40.0, 20.0),
+            color,
+            radius: 0.0,
+        };
+        assert!(clip_item(&below, 100.0).is_none());
+    }
 }

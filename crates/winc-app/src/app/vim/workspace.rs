@@ -1,4 +1,4 @@
-//! Vim 模式与编辑区之外的部分的配合：列表中的移动、焦点在侧栏、编辑区与终端之间的移动、
+//! Vim 模式与编辑区之外的部分的配合：列表中的移动、焦点在侧栏、编辑区与辅助栏之间的移动、
 //! 上一个活动的文档、跨文件的大写标记，以及由命令表生成的帮助页。
 
 use std::fmt::Write as _;
@@ -13,7 +13,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use super::shared;
 use crate::app::{App, Focus};
-use crate::keymap::Action;
+use winc_keymap::Action;
 
 /// Vim 模式下文件树中的文件操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,8 @@ enum Listed {
     Dialog,
     /// 辅助栏的「搜索」标签中的查找结果。
     Dock,
+    /// 插件页面中的树形列表。
+    PageTree,
     /// 编辑区中不显示文字、Vim 层不处理的视图：只读的预览、PDF、表格、十六进制视图等。只上下
     /// 移动和翻页。
     View,
@@ -94,10 +96,21 @@ impl App {
             Focus::Results => Some(Listed::Results),
             Focus::Outline => Some(Listed::Outline),
             Focus::CommitList => Some(Listed::Changes),
-            Focus::SearchDialog | Focus::SearchMask if self.search_dialog_normal() => {
+            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude
+                if self.search_dialog_normal() =>
+            {
                 Some(Listed::Dialog)
             }
             Focus::SearchDock => Some(Listed::Dock),
+            Focus::SidebarPage
+            | Focus::SectionPage(_)
+            | Focus::PanelPage
+            | Focus::DockPage
+            | Focus::Editor
+                if self.page_tree_focused() =>
+            {
+                Some(Listed::PageTree)
+            }
             Focus::GitPanel if self.log_active() => Some(Listed::Log),
             Focus::Editor if self.log_active() && !self.git.panel.docked => Some(Listed::Log),
             Focus::Editor
@@ -107,7 +120,8 @@ impl App {
                     .is_some_and(|doc| !doc.shows_text() && !doc.terminal)
                     && !self.vim_applies()
                     && !self.diff_active()
-                    && !self.combined_active() =>
+                    && !self.combined_active()
+                    && !self.canvas_focused() =>
             {
                 Some(Listed::View)
             }
@@ -218,12 +232,15 @@ impl App {
             false => ModifiersState::empty(),
         };
         match listed {
-            Listed::Tree => self.on_key_tree(&key),
+            Listed::Tree => self.on_key_tree(&key, false),
             Listed::Results => self.results_key(&key),
             Listed::Outline => self.outline_key(&key),
             Listed::Changes => self.commit_list_key(&key),
             Listed::Log => self.log_key(&key),
             Listed::Dialog | Listed::Dock => self.search_list_key(&key),
+            Listed::PageTree => {
+                self.page_key(&key);
+            }
             Listed::View => {
                 let event = crate::app::input::keyboard::EditorKey {
                     key: &key,
@@ -280,8 +297,9 @@ impl App {
         true
     }
 
-    /// 把焦点移到侧栏、编辑区或终端。
+    /// 把焦点移到侧栏、编辑区或辅助栏。
     pub(super) fn vim_focus(&mut self, focusing: Focusing) {
+        use crate::app::AuxTab;
         use crate::app::terminal::Dock;
 
         let editor = self.editor.active.is_some();
@@ -292,10 +310,34 @@ impl App {
         };
         let in_terminal = self.focus.in_terminal();
         let in_editor = self.focus == Focus::Editor;
+        let covered = self.terminal.fullscreen_dock().is_some()
+            || (self.git.panel.full && self.git_panel_shown());
+        let right = Dock::ALL
+            .into_iter()
+            .find(|&dock| self.dock_right(dock) && self.terminal.dock_visible(dock));
         match focusing {
             Focusing::Left => {
-                self.run_action(Action::FocusSidebar);
+                let tab = right.and_then(|dock| self.shown_aux_tab_in(dock));
+                let in_right = matches!(
+                    (self.focus, tab),
+                    (Focus::SearchDock, Some(AuxTab::Result(_)))
+                        | (Focus::Outline, Some(AuxTab::Outline))
+                );
+                if in_right && editor && !covered {
+                    self.set_focus(Focus::Editor);
+                } else {
+                    self.run_action(Action::FocusSidebar);
+                }
             }
+            Focusing::Right if in_editor => {
+                if let Some(dock) = right {
+                    match self.shown_aux_tab_in(dock) {
+                        Some(tab) => self.show_aux_tab(tab),
+                        None => self.focus_terminal_dock(dock),
+                    }
+                }
+            }
+            Focusing::Right if covered => {}
             Focusing::Right | Focusing::Up => to_editor(self),
             Focusing::Down if !in_terminal => {
                 self.run_action(Action::ToggleTerminal);
@@ -332,7 +374,7 @@ impl App {
 
     /// 大写标记 `name` 设在了当前文档的位置 `pos`：记下路径与行列，其他文档中的同名标记作废。
     pub(super) fn vim_set_global_mark(&mut self, name: char, pos: usize) {
-        let Some(doc) = self.editor.active() else {
+        let Some(doc) = self.vim_document() else {
             return;
         };
         let (id, path) = (doc.id, doc.path.clone());
@@ -482,7 +524,7 @@ impl App {
 
     /// 返回不在当前文档中的大写标记：名字、路径与行号，供 `:marks` 列出。
     pub(super) fn vim_other_marks(&self) -> Vec<(char, String)> {
-        let current = self.editor.active().and_then(|doc| doc.path.as_ref());
+        let current = self.vim_document().and_then(|doc| doc.path.as_ref());
         (self.state.vim_marks.iter())
             .filter(|mark| Some(&mark.1) != current)
             .map(|(name, path, line, _)| (*name, format!("{}:{}", path.display(), line + 1)))

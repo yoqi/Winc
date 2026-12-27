@@ -82,13 +82,25 @@ include the results in the pull request.
   is not formatted.
 - Add tests for fixed bugs and new behavior. Tests check behavior, not appearance: show visual
   changes with before and after screenshots in the pull request rather than tests for colors,
-  animations, or layout details.
+  animations, or layout details. A test counts as low value if any one of these three is true —
+  leave it out of the pull request:
+  - **Unlikely to regress.** The behavior it checks almost never breaks.
+  - **Harmless on failure.** If it did fail, nothing serious would go wrong.
+  - **Slow.** It noticeably slows down the test suite.
+
+  Rules that go with this:
+  - **Keep these:** tests that guard against data loss, writing to the wrong target, or state
+    corruption.
+  - **How many:** one or two focused tests per feature at most. Zero is fine.
+  - **Expectations:** never write wrong behavior into a test as the expected result.
+  - **Cleanup:** delete throwaway tests before committing. Remove tests that a change makes
+    obsolete. Ask before deleting or weakening a test that still applies.
 - Follow the structure of the surrounding code: put logic in the crate that owns it (see the crate
   table in the [README](https://github.com/DEEIX-AI/Winc/blob/HEAD/README.md)), and keep platform-specific code behind the existing platform
   modules.
 - Avoid new dependencies unless they are clearly needed. winc keeps its binary small and its startup
   fast, so every dependency is weighed against that.
-- Interface strings live in the Fluent bundles of `winc-i18n`. Add new strings in both English
+- Interface strings live in the Fluent bundles of `winc-i18n`. Add new strings in English
   (`en-US`) and Simplified Chinese (`zh-CN`).
 - Write comments in a formal, neutral style, wrapped at 100 columns. Describe what the code does and
   why, not how it changed over time.
@@ -143,6 +155,11 @@ Once both are in place, a pull request made a draft this way is marked ready for
 
 A draft, whoever made it one, is closed 7 days after it became a draft or was reopened. Reopen
 it when it is ready; it is closed again if it stays a draft for another 7 days.
+
+To keep review capacity focused, contributors other than repository maintainers may have at most 2
+open pull requests at the same time and open at most 3 pull requests within a rolling 24-hour
+window. Additional pull requests are closed automatically with a note explaining when they can be
+reopened or resubmitted.
 
 ## License
 

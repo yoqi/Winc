@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use winc_backend::fs::Metadata;
+use winc_config::plugin::{self, PROJECT_PYTHON, fill, server_name};
 use winc_config::{ConfigProblem, Json, LspOptionsError, LspServer, project_config_path};
 
 use super::*;
@@ -48,6 +49,7 @@ struct Project {
     recheck: bool,
     early_remote: bool,
     options: Option<ProjectServers>,
+    select: BTreeMap<String, String>,
     waiting: HashMap<DocumentId, WaitingProbe>,
 }
 
@@ -62,15 +64,19 @@ struct WaitingProbe {
 #[derive(Debug, Default)]
 pub(in crate::app) struct ProjectLspUpdate {
     servers: Servers,
+    select: BTreeMap<String, String>,
     invalid: Vec<String>,
+    invalid_choices: Vec<String>,
 }
 
 impl ProjectLspUpdate {
     pub(in crate::app) fn checked(
         mut servers: Servers,
+        select: BTreeMap<String, String>,
         problems: &[ConfigProblem],
     ) -> Option<Self> {
         let mut invalid = Vec::new();
+        let mut invalid_choices = Vec::new();
         for error in problems
             .iter()
             .filter_map(|problem| problem.lsp_options_error.as_ref())
@@ -81,9 +87,15 @@ impl ProjectLspUpdate {
                     servers.remove(server);
                     invalid.push(server.clone());
                 }
+                LspOptionsError::Selection(language) => invalid_choices.push(language.clone()),
             }
         }
-        Some(Self { servers, invalid })
+        Some(Self {
+            servers,
+            select,
+            invalid,
+            invalid_choices,
+        })
     }
 }
 
@@ -179,12 +191,21 @@ fn combined(user: Option<&Json>, project: Option<&Json>) -> Option<String> {
 }
 
 impl Projects {
+    fn project(&self, path: &Path) -> Option<&Project> {
+        path.ancestors().find_map(|dir| self.folders.get(dir))
+    }
+
     /// 取包含文件的最深工作区目录的服务器选项。
     pub(super) fn for_path(&self, path: &Path) -> Option<&ProjectServers> {
-        path.ancestors()
-            .find_map(|dir| self.folders.get(dir))?
-            .options
-            .as_ref()
+        self.project(path)?.options.as_ref()
+    }
+
+    pub(super) fn selected(&self, path: &Path, language: &str) -> Option<&String> {
+        self.project(path)?.select.get(language)
+    }
+
+    pub(super) fn automatic(&self, probe: &Probe) -> bool {
+        probe.configured.is_none() && self.selected(&probe.path, probe.language).is_none()
     }
 
     /// 判断查找时使用的项目选项是否仍适用于该文件。
@@ -268,6 +289,10 @@ impl App {
             project.early_remote = true;
             self.read_remote_project(&root);
         } else if first || (request.start && project.read.is_none()) {
+            // 上次读取没有得到可用的配置时，手动启动重新显示配置中的问题。
+            if !first {
+                self.refresh_config_notice(true);
+            }
             self.read_lsp_project(root, None);
         }
     }
@@ -366,7 +391,11 @@ impl App {
                 match winc_config::Config::load_project(&root) {
                     Some((config, problems)) => {
                         let options = config.and_then(|config| {
-                            ProjectLspUpdate::checked(config.lsp_servers, &problems)
+                            ProjectLspUpdate::checked(
+                                config.lsp_servers,
+                                config.lsp_select,
+                                &problems,
+                            )
                         });
                         (options, Some(problems))
                     }
@@ -433,7 +462,7 @@ impl App {
         }
         project.read = None;
         let recheck = std::mem::take(&mut project.recheck);
-        if let Some(update) = options {
+        if let Some(mut update) = options {
             // 只缓存已采用的配置；取得文件信息不代表内容已成功读取。
             project.stamp = stamp;
             let mut options = project_servers(root, update.servers);
@@ -442,7 +471,14 @@ impl App {
                     options.insert(name, Arc::clone(previous));
                 }
             }
-            let changed = project.options.as_ref() != Some(&options);
+            for language in update.invalid_choices {
+                if let Some(previous) = project.select.get(&language) {
+                    update.select.insert(language, previous.clone());
+                }
+            }
+            let changed =
+                project.options.as_ref() != Some(&options) || project.select != update.select;
+            let old_select = std::mem::replace(&mut project.select, update.select);
             let previous = project.options.replace(options);
             let mut waiting = std::mem::take(&mut project.waiting);
             waiting.retain(|id, pending| {
@@ -462,8 +498,13 @@ impl App {
                     .iter()
                     .filter_map(|doc| {
                         let path = doc.path.as_deref()?;
-                        if !path.starts_with(root) || waiting.contains_key(&doc.id) {
+                        if self.project_for_lsp(path) != Some(root) || waiting.contains_key(&doc.id)
+                        {
                             return None;
+                        }
+                        let language = doc.highlighter.language().id;
+                        if old_select.get(language) != self.lsp.projects.selected(path, language) {
+                            return Some(doc.id);
                         }
                         let stale = self
                             .lsp
@@ -522,18 +563,54 @@ impl App {
     }
 }
 
-/// 返回程序 `program` 在 `lsp.servers` 中的名字：文件名去掉 Windows 的可执行扩展名，例如
-/// `clangd.exe` 为 `clangd`。
-pub(super) fn server_name(program: &Path) -> String {
-    let name = program.file_name().unwrap_or(program.as_os_str());
-    let name = name.to_string_lossy();
-    let stem = name.rsplit_once('.').and_then(|(stem, extension)| {
-        ["exe", "cmd", "bat"]
+/// 项目的 `lsp.select` 选择解析结果。
+pub(super) enum ProjectSelection {
+    /// 找到了指定名称的命令，直接使用。
+    Named(winc_config::LspCommand),
+    /// 值为 [`winc_config::ENVIRONMENT_SELECT`]：在项目目录中查找服务器。
+    Environment,
+    /// 名称无法匹配任何命令或服务器，降级并附带警告文本。
+    Unknown(String),
+}
+
+/// 解析 `lsp.select` 的值：
+///
+/// - `"environment"` 返回 [`ProjectSelection::Environment`]。
+/// - 其他值在用户已配置的命令中按程序名匹配，未配置命令时在 `servers` 中查找，找到返回
+///   [`ProjectSelection::Named`]，找不到返回 [`ProjectSelection::Unknown`] 并附带警告文本，
+///   此时调用方应降级到默认查找链（不阻断 LSP 功能）。
+pub(super) fn select_command(
+    servers: &plugin::Servers,
+    language: &str,
+    name: &str,
+    configured: Option<&[winc_config::LspCommand]>,
+) -> ProjectSelection {
+    if name == winc_config::ENVIRONMENT_SELECT {
+        return ProjectSelection::Environment;
+    }
+    let command = if let Some(commands) = configured {
+        commands
             .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-            .then_some(stem)
-    });
-    stem.unwrap_or(&name).to_owned()
+            .find(|command| {
+                winc_config::split_tool_command(&command.line, None)
+                    .ok()
+                    .and_then(|args| args.into_iter().next())
+                    .is_some_and(|program| server_name(Path::new(&program)) == name)
+            })
+            .cloned()
+    } else {
+        (servers.for_language(language))
+            .find(|server| server.name == name)
+            .map(|server| super::catalog::command(server))
+    };
+    match command {
+        Some(cmd) => ProjectSelection::Named(cmd),
+        None => ProjectSelection::Unknown(t!(
+            "lsp-project-selection-unknown",
+            server = name,
+            language = language
+        )),
+    }
 }
 
 /// 返回设置 `servers` 中给程序 `program` 的初始化选项（JSON 原文）和环境变量。
@@ -554,14 +631,67 @@ fn launch_of(servers: &Servers, key: &ServerKey) -> (Option<String>, Vec<(String
     (options, env.into_iter().collect())
 }
 
-/// 返回设置 `servers` 中给服务器 `key` 的 `settings`（JSON 原文）。
-pub(super) fn settings_of(servers: &Servers, key: &ServerKey) -> Option<String> {
-    combined(
-        servers
-            .get(&server_name(&key.program))
-            .and_then(|s| s.settings.as_ref()),
-        key.project.as_ref().and_then(|p| p.settings.as_ref()),
-    )
+/// 在本机或 WSL 目录 `dir` 中查找 `.venv` / `venv` 虚拟环境的解释器，返回其主机路径。
+/// 远端目录不访问磁盘，返回 `None`。
+pub(super) fn venv_python_in(dir: &Path) -> Option<String> {
+    if winc_backend::is_remote(dir) {
+        return None;
+    }
+    let windows = cfg!(windows)
+        && winc_editor::shell::LspPlace::of(dir) == winc_editor::shell::LspPlace::Local;
+    for name in [".venv", "venv"] {
+        let env = dir.join(name);
+        let found = if windows {
+            let candidate = env.join("Scripts").join("python.exe");
+            winc_backend::fs::is_file(&candidate).then_some(candidate)
+        } else {
+            [
+                env.join("bin").join("python"),
+                env.join("bin").join("python3"),
+            ]
+            .into_iter()
+            .find(|candidate| winc_backend::fs::is_file(candidate))
+        };
+        if let Some(python) = found {
+            return Some(winc_editor::shell::lsp_native_path(&python));
+        }
+    }
+    None
+}
+
+/// 返回 `known` 中服务器 `key` 的默认初始化选项，引用项目的 Python 解释器时调用 `python` 解析。
+pub(super) fn default_initialization(
+    known: &plugin::Servers,
+    key: &ServerKey,
+    mut python: impl FnMut() -> Option<String>,
+) -> Option<Json> {
+    let name = server_name(&key.program);
+    let default = (known.named(&name)).find_map(|server| server.initialization_options.as_ref())?;
+    fill(default, PROJECT_PYTHON, &mut python)
+}
+
+/// 返回设置 `servers` 中给服务器 `key` 的 `settings`（JSON 原文），合并在 `known` 中的默认值之上。
+///
+/// 默认值引用项目的 Python 解释器时才调用 `python` 解析（主机路径），用户与项目显式配置优先。
+pub(super) fn settings_of(
+    known: &plugin::Servers,
+    servers: &Servers,
+    key: &ServerKey,
+    mut python: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let name = server_name(&key.program);
+    let user = servers.get(&name).and_then(|s| s.settings.as_ref());
+    let project = key.project.as_ref().and_then(|p| p.settings.as_ref());
+    let default = known
+        .named(&name)
+        .find_map(|server| server.settings.as_ref());
+    let Some(mut value) = default.and_then(|value| fill(value, PROJECT_PYTHON, &mut python)) else {
+        return combined(user, project);
+    };
+    for source in [user, project].into_iter().flatten() {
+        merge(&mut value, source);
+    }
+    Some(value.compact())
 }
 
 impl ServerKey {
@@ -584,17 +714,36 @@ impl ServerKey {
         self.user_options == options && self.env == env
     }
 
-    /// 返回初始化请求中的选项（JSON 原文）：用户的选项加上 Winc 自己的（如 Vue 插件）。
+    /// 返回初始化请求中的选项（JSON 原文）：插件声明的默认值 `default`、使服务器互相配合的选项
+    /// 与用户选项合并。
     ///
-    /// 两边都写了的键用用户的值；都是数组时合在一起，用户的在前，使用户加的插件与 Vue 插件
-    /// 同时加载。
-    pub(super) fn initialization_options(&self) -> Option<String> {
-        let (own, user) = match (&self.options, &self.user_options) {
-            (Some(own), Some(user)) => (own, user),
-            (own, user) => return user.clone().or_else(|| own.clone()),
+    /// 同名键优先保留用户的值，都是数组时合在一起，用户的在前，使用户加的插件与配合的
+    /// 服务器的插件同时加载。
+    pub(super) fn initialization_options(&self, default: Option<Json>) -> Option<String> {
+        let Some(user) = &self.user_options else {
+            return match (default, &self.options) {
+                (None, own) => own.clone(),
+                (Some(default), None) => Some(default.compact()),
+                (Some(mut default), Some(own)) => {
+                    if let Some(parsed) = Json::parse(own) {
+                        merge(&mut default, &parsed);
+                    }
+                    Some(default.compact())
+                }
+            };
         };
-        let (Some(Json::Object(own)), Some(Json::Object(mut merged))) =
-            (Json::parse(own), Json::parse(user))
+        let own = match (default, &self.options) {
+            (None, None) => return Some(user.clone()),
+            (None, Some(own)) => Json::parse(own),
+            (Some(default), None) => Some(default),
+            (Some(mut default), Some(own)) => {
+                if let Some(parsed) = Json::parse(own) {
+                    merge(&mut default, &parsed);
+                }
+                Some(default)
+            }
+        };
+        let (Some(Json::Object(own)), Some(Json::Object(mut merged))) = (own, Json::parse(user))
         else {
             return Some(user.clone());
         };
@@ -615,6 +764,7 @@ impl ServerKey {
 mod tests {
     use std::path::PathBuf;
 
+    use super::super::catalog::sample;
     use super::*;
 
     #[test]
@@ -692,17 +842,59 @@ mod tests {
     }
 
     #[test]
+    fn gopls_enables_semantic_tokens_by_default_and_user_settings_win() {
+        let mut servers = Servers::new();
+        let gopls = key("/bin/gopls", None);
+        assert_eq!(
+            gopls
+                .initialization_options(default_initialization(sample(), &gopls, || None))
+                .as_deref(),
+            Some(r#"{"semanticTokens":true}"#)
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &gopls, || None).as_deref(),
+            Some(r#"{"gopls":{"semanticTokens":true}}"#)
+        );
+        servers.insert(
+            "gopls".into(),
+            LspServer {
+                initialization_options: Some(
+                    Json::parse(r#"{"semanticTokens":false,"usePlaceholders":true}"#).unwrap(),
+                ),
+                settings: Some(
+                    Json::parse(
+                        r#"{"gopls":{"semanticTokens":false,"hoverKind":"NoDocumentation"}}"#,
+                    )
+                    .unwrap(),
+                ),
+                ..LspServer::default()
+            },
+        );
+        let configured = key("/bin/gopls", None).configured(&servers, None);
+        assert_eq!(
+            configured
+                .initialization_options(default_initialization(sample(), &configured, || None))
+                .as_deref(),
+            Some(r#"{"semanticTokens":false,"usePlaceholders":true}"#)
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &configured, || None).as_deref(),
+            Some(r#"{"gopls":{"hoverKind":"NoDocumentation","semanticTokens":false}}"#)
+        );
+    }
+
+    #[test]
     fn project_options_cannot_replace_launch_commands_or_environment() {
         use winc_config::Config;
         let user = Config::parse(
-            r#"{"lsp":{"commands":{"python":{"command":"ruff","args":["server"],"env":{"A":"entry"}}},
+            r#"{"lsp":{"commands":{"python":["pylsp",{"command":"ruff","args":["server"],"env":{"A":"entry"}}]},
             "servers":{"ruff":{"settings":{"a":{"x":1,"y":2}},"env":{"A":"user","B":"keep"},
             "initializationOptions":{"a":[1,2],"b":3}}}}}"#,
         )
         .0;
         let (project, problems) = Config::parse_at(
             Path::new(".winc/config.json"),
-            r#"{"lsp":{"commands":{"python":"other"},"servers":{"ruff":{
+            r#"{"lsp":{"select":{"python":"ruff"},"commands":{"python":"other"},"servers":{"ruff":{
             "command":"other","args":[],"env":{"B":"override"},
             "settings":{"a":{"x":0}},"initializationOptions":{"a":[4]}}}}}"#,
             true,
@@ -721,7 +913,18 @@ mod tests {
         assert!(project.lsp_servers["ruff"].env.is_empty());
         let servers = &user.lsp_servers;
         let mut old = key("/bin/ruff", None);
-        old.overrides = user.lsp_commands["python"][0].env.clone();
+        let commands = Some(user.lsp_commands["python"].as_slice());
+        assert!(matches!(
+            select_command(sample(), "python", "other", commands),
+            ProjectSelection::Unknown(_)
+        ));
+        let selected =
+            match select_command(sample(), "python", &project.lsp_select["python"], commands) {
+                ProjectSelection::Named(cmd) => cmd,
+                _ => panic!("期望 Named"),
+            };
+        assert_eq!(selected, user.lsp_commands["python"][1]);
+        old.overrides = selected.env;
         let old = old.configured(servers, None);
         let mut plugin = old.clone();
         plugin.plugin_env = true;
@@ -734,7 +937,7 @@ mod tests {
         );
         assert!(launch.launches_with(servers));
         assert_eq!(
-            settings_of(servers, &launch).as_deref(),
+            settings_of(sample(), servers, &launch, || None).as_deref(),
             Some(r#"{"a":{"x":0,"y":2}}"#)
         );
         assert_eq!(launch.user_options.as_deref(), Some(r#"{"a":[4],"b":3}"#));
@@ -763,14 +966,178 @@ mod tests {
     }
 
     #[test]
+    fn select_command_returns_environment_for_sentinel_value() {
+        assert!(matches!(
+            select_command(sample(), "python", winc_config::ENVIRONMENT_SELECT, None),
+            ProjectSelection::Environment
+        ));
+        assert!(matches!(
+            select_command(
+                sample(),
+                "python",
+                winc_config::ENVIRONMENT_SELECT,
+                Some(&[])
+            ),
+            ProjectSelection::Environment
+        ));
+    }
+
+    #[test]
+    fn select_command_falls_back_with_unknown_name() {
+        // 未配置命令时，服务器表中不存在的名称返回 Unknown。
+        assert!(matches!(
+            select_command(sample(), "python", "nonexistent-lsp", None),
+            ProjectSelection::Unknown(_)
+        ));
+        // 已配置命令时，名称不在列表中也返回 Unknown。
+        use winc_config::Config;
+        let user = Config::parse(r#"{"lsp":{"commands":{"python":"pylsp"}}}"#).0;
+        let commands = Some(user.lsp_commands["python"].as_slice());
+        assert!(matches!(
+            select_command(sample(), "python", "pyright-langserver", commands),
+            ProjectSelection::Unknown(_)
+        ));
+    }
+
+    #[test]
     fn user_options_are_merged_with_the_vue_plugin() {
         let own = r#"{"plugins":[{"name":"vue"}],"hostInfo":"winc"}"#;
         let mut key = key("/bin/typescript-language-server", Some(own));
-        assert_eq!(key.initialization_options().as_deref(), Some(own));
+        assert_eq!(
+            key.initialization_options(default_initialization(sample(), &key, || None))
+                .as_deref(),
+            Some(own)
+        );
         key.user_options = Some(r#"{"plugins":[{"name":"user"}],"hostInfo":"mine"}"#.into());
         assert_eq!(
-            key.initialization_options().as_deref(),
+            key.initialization_options(default_initialization(sample(), &key, || None))
+                .as_deref(),
             Some(r#"{"hostInfo":"mine","plugins":[{"name":"user"},{"name":"vue"}]}"#)
         );
+    }
+
+    #[test]
+    fn pyright_uses_default_python_path_and_merges_user_settings() {
+        let mut servers = Servers::new();
+        let pyright = key("C:\\npm\\pyright-langserver.cmd", None);
+        let python_json = |path: &str| {
+            Json::object([(
+                "python",
+                Json::object([("pythonPath", Json::String(path.to_owned()))]),
+            )])
+            .compact()
+        };
+        assert_eq!(settings_of(sample(), &servers, &pyright, || None), None);
+        assert_eq!(
+            settings_of(sample(), &servers, &pyright, || Some(
+                "/proj/.venv/bin/python".into()
+            ))
+            .as_deref(),
+            Some(python_json("/proj/.venv/bin/python").as_str())
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &key("/bin/ty", None), || {
+                Some("/proj/.venv/bin/python".into())
+            })
+            .as_deref(),
+            Some(r#"{"ty":{"configuration":{"environment":{"python":"/proj/.venv/bin/python"}}}}"#)
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &key("/bin/pylsp", None), || {
+                Some("/proj/.venv/bin/python".into())
+            })
+            .as_deref(),
+            Some(r#"{"pylsp":{"plugins":{"jedi":{"environment":"/proj/.venv/bin/python"}}}}"#)
+        );
+        // 不需要解释器的服务器不触发惰性解析。
+        assert_eq!(
+            settings_of(sample(), &servers, &key("/bin/ruff", None), || {
+                panic!("non-pyright server should not resolve python")
+            }),
+            None
+        );
+        // 用户只配置 analysis 选项时，默认 pythonPath 仍保留；显式指定 pythonPath 时覆盖默认值。
+        servers.insert(
+            "pyright-langserver".into(),
+            LspServer {
+                settings: Some(
+                    Json::parse(r#"{"python":{"analysis":{"typeCheckingMode":"basic"}}}"#).unwrap(),
+                ),
+                ..LspServer::default()
+            },
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &pyright, || Some(
+                "/proj/.venv/bin/python".into()
+            ))
+            .as_deref(),
+            Some(
+                r#"{"python":{"analysis":{"typeCheckingMode":"basic"},"pythonPath":"/proj/.venv/bin/python"}}"#
+            )
+        );
+        servers.insert(
+            "pyright-langserver".into(),
+            LspServer {
+                settings: Some(
+                    Json::parse(r#"{"python":{"pythonPath":"/custom/python"}}"#).unwrap(),
+                ),
+                ..LspServer::default()
+            },
+        );
+        assert_eq!(
+            settings_of(sample(), &servers, &pyright, || Some(
+                "/proj/.venv/bin/python".into()
+            ))
+            .as_deref(),
+            Some(r#"{"python":{"pythonPath":"/custom/python"}}"#)
+        );
+
+        // 本地目录探测优先 .venv，其次 venv；App::lsp_settings_for 优先 chosen_python，其次子目录/工作区 .venv。
+        let root = std::env::temp_dir().join(format!("winc-lsp-venv-{}", std::process::id()));
+        let sub = root.join("pkg");
+        let rel = if cfg!(windows) {
+            PathBuf::from("Scripts").join("python.exe")
+        } else {
+            PathBuf::from("bin").join("python")
+        };
+        let venv = root.join("venv").join(&rel);
+        std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&venv, "").unwrap();
+        assert_eq!(venv_python_in(&root), Some(venv.to_string_lossy().into()));
+        let dot_venv = root.join(".venv").join(&rel);
+        std::fs::create_dir_all(dot_venv.parent().unwrap()).unwrap();
+        std::fs::write(&dot_venv, "").unwrap();
+        let dot_venv_str = dot_venv.to_string_lossy().into_owned();
+        assert_eq!(
+            venv_python_in(&root).as_deref(),
+            Some(dot_venv_str.as_str())
+        );
+
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.editor.workspace = Some(winc_editor::Workspace::open(&root).unwrap());
+        let mut sub_pyright = key("/bin/basedpyright-langserver", None);
+        sub_pyright.root = sub;
+        let expected_venv = python_json(&dot_venv_str);
+        // 子包无 .venv 时回退到工作区根目录的 .venv。
+        assert_eq!(
+            app.lsp_settings_for(&sub_pyright).as_deref(),
+            Some(expected_venv.as_str())
+        );
+        // 用户通过「选择 Python 解释器」指定解释器时优先使用，切回自动后恢复 .venv。
+        app.choose_python(Some(PathBuf::from("/opt/conda/bin/python")));
+        assert_eq!(
+            app.lsp_settings_for(&sub_pyright).as_deref(),
+            Some(r#"{"python":{"pythonPath":"/opt/conda/bin/python"}}"#)
+        );
+        app.choose_python(None);
+        assert_eq!(
+            app.lsp_settings_for(&sub_pyright).as_deref(),
+            Some(expected_venv.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

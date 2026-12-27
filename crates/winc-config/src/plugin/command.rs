@@ -60,8 +60,19 @@ pub enum CommandStdin {
     None,
     /// 当前文档的主选区。
     Selection,
+    /// 主选区及其来源，以 JSON 发送。
+    SelectionJson,
+    /// Markdown 主光标所在的围栏代码块及其来源，以 JSON 发送。
+    CodeBlockJson,
     /// 当前文档的全部文本。
     Document,
+}
+
+impl CommandStdin {
+    /// 是否需要非空主选区。
+    pub fn needs_selection(self) -> bool {
+        matches!(self, Self::Selection | Self::SelectionJson)
+    }
 }
 
 /// 插件命令成功退出后标准输出的去向。
@@ -70,8 +81,14 @@ pub enum CommandOutput {
     /// 显示通知。
     #[default]
     Notify,
+    /// 显示通知，成功时只显示输出，不带命令标题。
+    NotifyPlain,
+    /// 在编辑区中选区末尾或光标处的小卡片里显示。
+    Popup,
     /// 替换主选区。
     ReplaceSelection,
+    /// 替换主选区，沿用原方向选中替换后的文字。
+    ReplaceSelectionAndKeep,
     /// 在主光标处插入。
     Insert,
     /// 替换整个文档。
@@ -198,6 +215,8 @@ impl Command {
             None | Some("none") => CommandStdin::None,
             Some(_) if terminal => return Err(Issue::from(Reason::OnlyBackground).at("stdin")),
             Some("selection") => CommandStdin::Selection,
+            Some("selectionJson") => CommandStdin::SelectionJson,
+            Some("codeBlockJson") => CommandStdin::CodeBlockJson,
             Some(_) => CommandStdin::Document,
         };
         let output = match item.get("output") {
@@ -205,7 +224,7 @@ impl Command {
             Some(value) => {
                 let output =
                     CommandOutput::parse(value, notes).map_err(|issue| issue.at("output"))?;
-                if terminal && output != CommandOutput::Notify {
+                if terminal && (output != CommandOutput::Notify || value.get("title").is_some()) {
                     return Err(Issue::from(Reason::OnlyBackground).at("output"));
                 }
                 output
@@ -334,14 +353,20 @@ impl Command {
         if self.terminal {
             return Err(at(Reason::OnlyBackground));
         }
-        if self.output != CommandOutput::Notify {
+        if !matches!(
+            self.output,
+            CommandOutput::Notify | CommandOutput::NotifyPlain
+        ) {
             return Err(at(Reason::SaveConflict("output", self.output_name())));
         }
-        if self.stdin == CommandStdin::Selection {
-            return Err(at(Reason::SaveConflict(
-                "stdin",
-                "\"selection\"".to_owned(),
-            )));
+        let interactive = match self.stdin {
+            CommandStdin::Selection => Some("selection"),
+            CommandStdin::SelectionJson => Some("selectionJson"),
+            CommandStdin::CodeBlockJson => Some("codeBlockJson"),
+            CommandStdin::None | CommandStdin::Document => None,
+        };
+        if let Some(name) = interactive {
+            return Err(at(Reason::SaveConflict("stdin", quoted(name))));
         }
         if self.fields().any(|text| {
             references(text).any(|(_, reference)| {
@@ -363,8 +388,10 @@ impl Command {
     /// 返回输出去向在清单中的写法。
     fn output_name(&self) -> String {
         let name = match self.output {
-            CommandOutput::Notify => "notify",
+            CommandOutput::Notify | CommandOutput::NotifyPlain => "notify",
+            CommandOutput::Popup => "popup",
             CommandOutput::ReplaceSelection => "replaceSelection",
+            CommandOutput::ReplaceSelectionAndKeep => "replaceSelectionAndKeep",
             CommandOutput::Insert => "insert",
             CommandOutput::ReplaceDocument => "replaceDocument",
             CommandOutput::NewDocument { .. } => "newDocument",
@@ -390,7 +417,25 @@ fn run_fields(item: &Json, name: String) -> Result<RunConfig, Issue> {
         args,
         cwd,
         env: environment(item)?,
+        ..RunConfig::default()
     })
+}
+
+/// 环境变量名是否以 Winc 保留的 `WINC_` 前缀开头，比较时忽略大小写。
+fn reserved_env(name: &str) -> bool {
+    name.get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("WINC_"))
+}
+
+/// 检查环境变量名 `name` 是否有效且没有被 Winc 保留。
+pub(super) fn check_env_name(name: &str) -> Result<(), Issue> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        return Err(Reason::BadEnvName(name.to_owned()).into());
+    }
+    if reserved_env(name) {
+        return Err(Reason::ReservedEnv(name.to_owned()).into());
+    }
+    Ok(())
 }
 
 pub(super) fn environment(item: &Json) -> Result<Vec<(String, String)>, Issue> {
@@ -400,10 +445,7 @@ pub(super) fn environment(item: &Json) -> Result<Vec<(String, String)>, Issue> {
             .as_object()
             .ok_or_else(|| Issue::from(Reason::Type(Expected::Object)).at("env"))?;
         for (key, value) in object {
-            if key.is_empty() || key.contains(['=', '\0']) {
-                let issue = Issue::from(Reason::BadEnvName(key.clone()));
-                return Err(issue.at(key).at("env").on_key());
-            }
+            check_env_name(key).map_err(|issue| issue.at(key).at("env").on_key())?;
             let value = string(value).map_err(|issue| issue.at(key).at("env"))?;
             env.push((key.clone(), value));
         }
@@ -412,6 +454,11 @@ pub(super) fn environment(item: &Json) -> Result<Vec<(String, String)>, Issue> {
 }
 
 impl CommandOutput {
+    /// 是否需要非空主选区作为替换目标。
+    pub fn replaces_selection(&self) -> bool {
+        matches!(self, Self::ReplaceSelection | Self::ReplaceSelectionAndKeep)
+    }
+
     /// 读取 `output`，问题的位置相对于该字段。
     fn parse(value: &Json, notes: &mut Vec<Issue>) -> Result<Self, Issue> {
         let target = match value {
@@ -423,7 +470,12 @@ impl CommandOutput {
                         .map(|issue| issue.at("output")),
                 );
                 let target = required_choice(value, "to", OUTPUT_TARGETS)?;
-                for (field, owner) in [("path", "open"), ("language", "newDocument")] {
+                let owned = [
+                    ("path", "open"),
+                    ("language", "newDocument"),
+                    ("title", "notify"),
+                ];
+                for (field, owner) in owned {
                     if object.contains_key(field) && target != owner {
                         let reason = Reason::NotForType(target.to_owned());
                         return Err(Issue::from(reason).at(field));
@@ -434,8 +486,13 @@ impl CommandOutput {
             _ => return Err(Reason::Type(Expected::StringOrObject).into()),
         };
         Ok(match target {
-            "notify" => Self::Notify,
+            "notify" => match optional_bool(value, "title")? {
+                Some(false) => Self::NotifyPlain,
+                _ => Self::Notify,
+            },
+            "popup" => Self::Popup,
             "replaceSelection" => Self::ReplaceSelection,
+            "replaceSelectionAndKeep" => Self::ReplaceSelectionAndKeep,
             "insert" => Self::Insert,
             "replaceDocument" => Self::ReplaceDocument,
             "newDocument" => Self::NewDocument {
@@ -484,7 +541,10 @@ fn absolute_first(path: &str, scope: &Scope<'_>) -> Result<(), Issue> {
         let absolute = match reference {
             Reference::Context(variable) => matches!(
                 variable,
-                ContextVariable::FilePath | ContextVariable::FileDir | ContextVariable::ProjectRoot
+                ContextVariable::FilePath
+                    | ContextVariable::FileDir
+                    | ContextVariable::ProjectRoot
+                    | ContextVariable::GitRepository
             ),
             Reference::Nearest(_) => true,
             Reference::Setting(key) => scope.setting(key).is_some_and(Setting::is_path),
@@ -492,11 +552,8 @@ fn absolute_first(path: &str, scope: &Scope<'_>) -> Result<(), Issue> {
             Reference::Unknown(_) => false,
         };
         if absolute && !first {
-            let written = path[before.len()..]
-                .split_inclusive('}')
-                .next()
-                .unwrap_or_default();
-            return Err(Issue::from(Reason::AbsoluteInside(written.to_owned())).marking(written));
+            let written = super::variables::written(reference);
+            return Err(Issue::from(Reason::AbsoluteInside(written.clone())).marking(&written));
         }
         first = false;
     }
@@ -545,4 +602,19 @@ fn valid_cwd(cwd: &str) -> bool {
     };
     let replaced = substitute(candidate, |_| Some("value".to_owned()));
     replaced.is_some_and(|path| path == "." || relative_path(&path).is_some())
+}
+
+#[cfg(test)]
+#[test]
+fn absolute_first_reports_variable_after_multibyte_prefix() {
+    let scope = Scope {
+        platforms: Platforms::ALL,
+        permissions: &[],
+        settings: &[],
+        inputs: &[],
+        problem_patterns: &[],
+        picker: false,
+    };
+    let err = absolute_first("中${file:stem}/${file:path}", &scope).unwrap_err();
+    assert!(matches!(err.reason, Reason::AbsoluteInside(ref v) if v == "${file:path}"));
 }

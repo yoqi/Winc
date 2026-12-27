@@ -1,9 +1,122 @@
 //! 单个插件设置页的导航、焦点与命中区域。
 
 use super::*;
-use crate::layout::{plugin_header_menu_rect, plugin_row_menu_rect};
+use winc_layout::{PluginTab, plugin_header_menu_rect, plugin_row_menu_rect};
 
 impl App {
+    /// 选中的行在插件重新载入后不再存在时，改为选中同一页中的另一行，
+    /// 这一页不再列出时改到「模块」页。
+    pub(in crate::app) fn settle_settings_selection(&mut self) {
+        let selected = self.settings.selected;
+        let missing = match selected {
+            Setting::Plugin(index) => index >= self.settings.listed.plugins,
+            Setting::PluginValue(.., SettingsPage::LanguageServices) => {
+                !SettingsPage::LanguageServices
+                    .sections(&self.settings.listed)
+                    .iter()
+                    .any(|section| section.items.contains(&selected))
+            }
+            Setting::PluginValue(..) => !self
+                .settings
+                .listed
+                .plugin_value(selected)
+                .is_some_and(|row| row.visible),
+            Setting::LspCommand(id, slot) => !self.settings.listed.lsp.contains(&(id, slot)),
+            Setting::DebugAdapter(name) => !self.settings.listed.debug_adapters.contains(&name),
+            Setting::PluginRememberedEmpty(index)
+            | Setting::PluginRememberedValue(index, _)
+            | Setting::PluginEditInputs(index)
+            | Setting::PluginForgetInputs(index) => !self.settings.listed.plugin_has_inputs(index),
+            Setting::PluginUpdateAll => self.settings.listed.plugin_update_count() == 0,
+            Setting::PluginCategory => !self.settings.listed.has_plugin_categories(),
+            Setting::PluginRun(index, run) => self.settings.listed.plugin_run(index, run).is_none(),
+            setting if setting.page() == SettingsPage::Plugins => !self.plugins_enabled(),
+            _ => false,
+        };
+        if missing && matches!(&self.settings.editing, Some((edited, _)) if *edited == selected) {
+            self.settings_cancel_field();
+        }
+        if missing && selected.page() != SettingsPage::Plugins {
+            self.settings.selected = if selected.page() == SettingsPage::Debug {
+                (self.settings.listed.debug_adapters.first())
+                    .map_or(selected, |name| Setting::DebugAdapter(name))
+            } else {
+                Setting::LspAutoStart
+            };
+        } else if missing {
+            self.settings.selected = if self.plugins_enabled() {
+                Setting::PluginSearch
+            } else {
+                if self.focus == Focus::PluginSearch {
+                    self.set_focus(Focus::Settings);
+                }
+                Setting::PluginsModule
+            };
+        }
+        self.leave_unlisted_settings_page();
+    }
+
+    /// 页面标签和市场的「打开」按钮使用相同的导航与选中项加载逻辑。
+    pub(in crate::app) fn show_plugin_tab(&mut self, tab: PluginTab) {
+        let prev = self.settings.listed.plugin_tab;
+        self.settings.listed.plugin_tab = tab;
+        self.settings.scroll = 0.0;
+        self.settings.cache = None;
+        self.reset_plugin_detail();
+        self.settings.plugin_tab_slide = self
+            .settings
+            .plugin_detail_fade
+            .filter(|_| prev != tab)
+            .map(|clock| (prev, clock));
+        match tab {
+            PluginTab::Marketplace => self.ensure_market_detail(),
+            PluginTab::Installed => {
+                self.prepare_installed_plugin_detail(self.settings.listed.selected_installed)
+            }
+            PluginTab::Settings => {}
+        }
+        self.request_redraw();
+    }
+
+    pub(in crate::app) fn reset_plugin_detail(&mut self) {
+        self.settings.plugin_detail_scroll = 0.0;
+        self.settings.plugin_subtab_slide = None;
+        self.settings.plugin_body_fade = None;
+        self.settings.plugin_detail_fade = self.clock(crate::app::animation::DETAILS_FADE);
+    }
+
+    pub(in crate::app) fn switch_plugin_detail_tab(&mut self, from: SettingsPart) {
+        self.settings.plugin_detail_scroll = 0.0;
+        self.settings.plugin_body_fade = self.clock(crate::app::animation::DETAILS_FADE);
+        self.settings.plugin_subtab_slide =
+            self.settings.plugin_body_fade.map(|clock| (from, clock));
+    }
+
+    fn load_plugin_secrets(&mut self, index: usize) {
+        let owner = self
+            .plugin_at(index)
+            .and_then(|entry| entry.manifest.as_ref().ok());
+        self.look_up_plugin_secrets(owner.and_then(secrets::secret_owner));
+    }
+
+    /// 查找语言服务器页列出的插件机密设置是否已保存。
+    pub(in crate::app) fn look_up_listed_plugin_secrets(&mut self) {
+        let sections = SettingsPage::LanguageServices.sections(&self.settings.listed);
+        for setting in sections.into_iter().flat_map(|section| section.items) {
+            if let Setting::PluginValue(index, _, plugin::SettingType::Secret, _) = setting {
+                self.load_plugin_secrets(index);
+            }
+        }
+    }
+
+    /// 为「已安装」右侧分栏详情加载所选插件的凭据掩码、重置状态与本地文档（不离开分栏视图）。
+    pub(in crate::app) fn prepare_installed_plugin_detail(&mut self, index: usize) {
+        self.load_plugin_secrets(index);
+        self.refresh_plugin_reset_links();
+        self.look_up_plugin_requires(false);
+        self.ensure_local_plugin_readme(index);
+    }
+
     pub(in crate::app) fn open_plugin_settings(&mut self, index: usize) {
         self.open_settings_target(crate::winc::SettingsTarget::Plugin(index));
     }
@@ -12,10 +125,7 @@ impl App {
         let Some(folder) = self.plugin_at(index).map(|entry| entry.folder.clone()) else {
             return;
         };
-        let owner = self
-            .plugin_at(index)
-            .and_then(|entry| entry.manifest.as_ref().ok());
-        self.look_up_plugin_secrets(owner.and_then(secrets::secret_owner));
+        self.load_plugin_secrets(index);
         self.open_settings_local(crate::winc::SettingsTarget::Default);
         self.settings_leave_field();
         if self.settings.plugin_page.is_none()
@@ -44,7 +154,7 @@ impl App {
         self.settings.selected = if !self.plugins_enabled() {
             Setting::PluginsModule
         } else if let Some(index) = index.filter(|index| {
-            self.settings.listed.plugin_filter.is_empty()
+            !self.settings.listed.plugins_filtered()
                 || self.settings.listed.installed_matches.contains(index)
         }) {
             Setting::Plugin(index)
@@ -114,6 +224,7 @@ impl App {
 
     pub(in crate::app::plugins) fn sync_plugin_page(&mut self) {
         let Some(folder) = &self.settings.plugin_page else {
+            self.refresh_plugin_reset_links();
             return;
         };
         let old = self.settings.listed.plugin_page;
@@ -147,20 +258,33 @@ impl App {
         self.look_up_plugin_requires(false);
     }
 
+    /// 返回当前正在查看详情或设置的插件序号（兼容独立插件页与分栏「已安装」右栏）。
+    pub(in crate::app) fn active_plugin_detail_index(&self) -> Option<usize> {
+        self.settings.listed.plugin_page.or_else(|| {
+            (self.settings.listed.plugin_tab == winc_layout::PluginTab::Installed)
+                .then_some(self.settings.listed.selected_installed)
+                .filter(|&i| i < self.settings.listed.plugins)
+        })
+    }
+
     pub(in crate::app) fn refresh_plugin_reset_links(&mut self) {
         self.settings
             .changed
             .retain(|setting| !matches!(setting, Setting::PluginValue(..)));
-        let Some(index) = self.settings.listed.plugin_page else {
-            return;
-        };
-        let changed: Vec<_> = self
-            .settings
-            .listed
-            .plugin_value_rows(index)
-            .filter(|&setting| self.plugin_value_changed(setting))
-            .collect();
+        let changed = self.changed_plugin_values();
         self.settings.changed.extend(changed);
+    }
+
+    /// 返回显示着的插件设置页和语言服务器页中取值与默认不同的插件设置。
+    pub(in crate::app) fn changed_plugin_values(&self) -> Vec<Setting> {
+        let listed = &self.settings.listed;
+        let shown = self.active_plugin_detail_index().into_iter();
+        let shown = shown.flat_map(|index| listed.plugin_value_rows(index));
+        let page = SettingsPage::LanguageServices.sections(listed);
+        shown
+            .chain(page.into_iter().flat_map(|section| section.items))
+            .filter(|&setting| self.plugin_value_changed(setting))
+            .collect()
     }
 
     pub(in crate::app) fn plugin_page_items(&self, plugin: usize) -> Vec<Setting> {
@@ -178,7 +302,7 @@ impl App {
                     items.push(Setting::PluginActions(plugin));
                 }
 
-                Setting::PluginValue(plugin, index, kind)
+                Setting::PluginValue(plugin, index, kind, _)
                     if self.plugin_value_editable(setting) =>
                 {
                     items.push(setting);
@@ -190,7 +314,9 @@ impl App {
                 | Setting::PluginEditInputs(_)
                 | Setting::PluginForgetInputs(_)
                 | Setting::PluginRun(..)
-                | Setting::PluginLog(_) => items.push(setting),
+                | Setting::PluginLog(_)
+                | Setting::PluginOwnSettings(_)
+                | Setting::PluginFilePage(..) => items.push(setting),
                 Setting::PluginKey(..) if self.settings.listed.plugin_key_opens(setting) => {
                     items.push(setting);
                 }
@@ -216,6 +342,53 @@ impl App {
         x: f32,
         y: f32,
     ) -> Option<SettingsPart> {
+        if let Some(split) = &layout.plugin_split {
+            if split.tab_bar.contains(x, y) {
+                for &(tab, rect) in &split.tabs {
+                    if rect.contains(x, y) {
+                        return Some(SettingsPart::PluginTab(tab));
+                    }
+                }
+                for setting in [
+                    Setting::CommunityRefresh,
+                    Setting::PluginUpdateAll,
+                    Setting::PluginCategory,
+                ] {
+                    if let Some(row) = layout.row(setting)
+                        && row.control.contains(x, y)
+                    {
+                        if setting == Setting::CommunityRefresh && self.community_loading() {
+                            return None;
+                        }
+                        if setting == Setting::PluginUpdateAll && self.plugin_update_all_running() {
+                            return None;
+                        }
+                        return Some(SettingsPart::Action(setting));
+                    }
+                }
+                return None;
+            }
+            if split.list.contains(x, y) {
+                for row in &layout.rows {
+                    if !row.row.contains(x, y) {
+                        continue;
+                    }
+                    match row.setting {
+                        Setting::CommunityPlugin(index) => {
+                            return Some(SettingsPart::CommunitySelect(index));
+                        }
+                        Setting::Plugin(index) => {
+                            if self.plugin_has_switch(index) && row.control.contains(x, y) {
+                                return Some(SettingsPart::Switch(row.setting));
+                            }
+                            return Some(SettingsPart::PluginSelect(index));
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+        }
         let row = layout.rows.iter().find(|row| row.row.contains(x, y))?;
         if let Setting::PluginHeader(index) = row.setting {
             if plugin_header_menu_rect(row).contains(x, y) {
@@ -283,7 +456,7 @@ impl App {
 fn plugin_search_index(setting: Setting) -> Option<usize> {
     match setting {
         Setting::Plugin(index)
-        | Setting::PluginValue(index, ..)
+        | Setting::PluginValue(index, .., SettingsPage::Plugins)
         | Setting::PluginRememberedEmpty(index)
         | Setting::PluginRememberedValue(index, _)
         | Setting::PluginEditInputs(index)

@@ -13,14 +13,14 @@ pub(crate) mod environment;
 mod lsp;
 pub(crate) mod process;
 
-pub(super) use lsp::project_has_tsserver;
+pub(super) use lsp::project_provides;
 pub use lsp::{
-    LspCheck, LspPlace, VersionCheck, lsp_local_path, lsp_native_path, lsp_path, lsp_uri,
-    validate_lsp_command,
+    LspCheck, LspPlace, VersionCheck, lsp_local_path, lsp_native_path, lsp_path, lsp_real_path,
+    lsp_uri, validate_lsp_command,
 };
 pub use process::{
-    BackgroundExit, BackgroundOutput, Cancel, Feed, Kept, LISTING_LIMIT, PLUGIN_TEXT_LIMIT,
-    capture_background, capture_listing,
+    BackgroundExit, BackgroundOutput, Cancel, Feed, Head, HeadOutput, Kept, LISTING_LIMIT,
+    PLUGIN_TEXT_LIMIT, capture_background, capture_head, capture_items, capture_listing,
 };
 
 use std::ffi::{OsStr, OsString};
@@ -28,7 +28,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use environment::Vars;
 
@@ -39,9 +39,12 @@ pub struct Shell(Arc<Shared>);
 #[derive(Debug)]
 struct Shared {
     /// 第一次用到时才获取：需要运行一次登录 shell，用不到外部程序的用户不必付出这一开销。
-    vars: OnceLock<Vars>,
+    /// [`Shell::refresh`] 会整体替换它。
+    vars: RwLock<Option<Arc<Vars>>>,
+    /// 取环境期间持有，使同时调用的线程等待同一次运行。
+    resolving: Mutex<()>,
     /// 测试中直接给定，不运行用户的登录 shell。
-    fixed: Option<Vars>,
+    fixed: Option<Arc<Vars>>,
     /// `PATH` 各目录的文件清单，取到环境时列出，[`Shell::list`] 更新；尚未取到环境时为 `None`。
     listing: Mutex<Option<Arc<Listing>>>,
 }
@@ -63,15 +66,16 @@ impl Shell {
             .as_ref()
             .map(|vars| Arc::new(Listing::read(path_value(vars, cfg!(windows)))));
         Shell(Arc::new(Shared {
-            vars: OnceLock::new(),
-            fixed,
+            vars: RwLock::new(None),
+            resolving: Mutex::new(()),
+            fixed: fixed.map(Arc::new),
             listing: Mutex::new(listing),
         }))
     }
 
     /// 是否已取到环境：已取到时在 `PATH` 里找程序无需再等待。
     pub fn is_ready(&self) -> bool {
-        self.0.fixed.is_some() || self.0.vars.get().is_some()
+        self.0.fixed.is_some() || self.current().is_some()
     }
 
     /// 等到取到环境；已取到时立即返回。
@@ -85,16 +89,67 @@ impl Shell {
     ///
     /// 第一次调用时要运行登录 shell，最多等待 5 秒（`environment::SHELL_TIMEOUT`），随后列出
     /// `PATH` 的清单；同时调用的多个线程等待的是同一次运行。
-    fn vars(&self) -> &Vars {
-        match &self.0.fixed {
-            Some(vars) => vars,
-            None => self.0.vars.get_or_init(|| {
-                let vars = environment::resolve();
-                let listing = Listing::read(path_value(&vars, cfg!(windows)));
-                *self.listing() = Some(Arc::new(listing));
-                vars
-            }),
+    fn vars(&self) -> Arc<Vars> {
+        if let Some(vars) = self.0.fixed.clone().or_else(|| self.current()) {
+            return vars;
         }
+        let _resolving = self.resolving();
+        self.current().unwrap_or_else(|| self.load())
+    }
+
+    /// 返回已取到的环境，尚未取到时返回 `None`。
+    fn current(&self) -> Option<Arc<Vars>> {
+        self.0
+            .vars
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn resolving(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0
+            .resolving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 运行登录 shell 取环境，列出 `PATH` 的清单，随后替换已取到的环境。调用时须持有
+    /// `resolving`。
+    fn load(&self) -> Arc<Vars> {
+        let vars = Arc::new(environment::resolve());
+        // 远端连接所用的 `ssh` 也要用登录 shell 环境中的代理套接字，与格式化共用这一次查询。
+        let socket = vars.iter().find(|(name, _)| name == "SSH_AUTH_SOCK");
+        winc_backend::remote::set_agent_socket(socket.map(|(_, value)| value.clone()));
+        winc_backend::remote::set_docker_environment(Arc::clone(&vars));
+        let listing = Listing::read(path_value(&vars, cfg!(windows)));
+        *self.listing() = Some(Arc::new(listing));
+        *self.0.vars.write().unwrap_or_else(PoisonError::into_inner) = Some(vars.clone());
+        vars
+    }
+
+    /// 重新取环境并列出 `PATH` 的清单，之后的查找与运行使用新的环境。测试中给定了环境时
+    /// 什么也不做。
+    ///
+    /// 用于安装程序改变了登录 shell 的环境之后。要运行登录 shell，应在后台线程调用。
+    pub fn refresh(&self) {
+        if self.0.fixed.is_none() {
+            let _resolving = self.resolving();
+            self.load();
+        }
+    }
+
+    /// Windows 上系统记录的 `PATH` 有变化时同 [`Shell::refresh`]，返回是否重新取过环境。没有变化时
+    /// 不列出各目录。
+    ///
+    /// 要读取系统记录的环境，应在后台线程调用。
+    pub fn refresh_path(&self) -> bool {
+        let now = winc_backend::local::environment();
+        let changed =
+            self.0.fixed.is_none() && path_value(&now, cfg!(windows)) != self.path_now().as_deref();
+        if changed {
+            self.refresh();
+        }
+        changed
     }
 
     fn listing(&self) -> std::sync::MutexGuard<'_, Option<Arc<Listing>>> {
@@ -109,7 +164,8 @@ impl Shell {
     /// 逐个目录检查文件，探测次数与 `PATH` 的目录数成正比，应在后台线程调用；第一次调用要先
     /// 取到环境，会等待。
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        let found = find_in_path(name, path_value(self.vars(), cfg!(windows)));
+        let vars = self.vars();
+        let found = find_in_path(name, path_value(&vars, cfg!(windows)));
         // 清单中没有的程序是列出之后才安装的，此时更新清单。
         if found.is_some() && self.peek(name) == Some(None) {
             self.list();
@@ -118,8 +174,9 @@ impl Shell {
     }
 
     /// 仅按给出的完整文件名查找 Windows 插件程序。
-    pub(crate) fn find_exact(&self, name: &str) -> Option<PathBuf> {
-        let path = path_value(self.vars(), true)?;
+    pub fn find_exact(&self, name: &str) -> Option<PathBuf> {
+        let vars = self.vars();
+        let path = path_value(&vars, true)?;
         exact_in_dirs(name, std::env::split_paths(path), is_executable)
     }
 
@@ -134,15 +191,21 @@ impl Shell {
 
     /// 返回取到的环境中的 `PATH`，不等待：尚未取到环境时返回 `None`。
     pub fn path_now(&self) -> Option<OsString> {
-        let vars = self.0.fixed.as_ref().or_else(|| self.0.vars.get())?;
-        path_value(vars, cfg!(windows)).map(OsStr::to_os_string)
+        let vars = self.0.fixed.clone().or_else(|| self.current())?;
+        path_value(&vars, cfg!(windows)).map(OsStr::to_os_string)
+    }
+
+    /// 返回取到的环境变量，不等待：尚未取到环境时返回 `None`。
+    pub fn vars_now(&self) -> Option<Arc<Vec<(OsString, OsString)>>> {
+        self.0.fixed.clone().or_else(|| self.current())
     }
 
     /// 重新列出 `PATH` 各目录的文件，返回清单是否有变化。
     ///
     /// 要读取每个目录，应在后台线程调用；第一次调用要先取到环境，会等待。
     pub fn list(&self) -> bool {
-        let listing = Listing::read(path_value(self.vars(), cfg!(windows)));
+        let vars = self.vars();
+        let listing = Listing::read(path_value(&vars, cfg!(windows)));
         let mut current = self.listing();
         if current.as_deref() == Some(&listing) {
             return false;
@@ -162,6 +225,14 @@ impl Shell {
             .env("NO_COLOR", "1");
         command
     }
+}
+
+/// 本进程是否从终端启动，环境继承自终端中的 shell。
+///
+/// `TERM` 为 `linux` 时是在 Linux 的虚拟控制台登录后启动的图形会话：其中的程序都继承这个值，但
+/// 没有 `.zshrc` 等交互式 shell 的设置，不算从终端启动。
+pub fn started_from_terminal() -> bool {
+    std::env::var_os("TERM").is_some_and(|term| term != "linux")
 }
 
 /// 命令名是否按路径解析：含路径分隔符，或在 Windows 上含盘符前缀。
@@ -276,13 +347,13 @@ pub(crate) fn file_names(name: &str, pathext: Option<&OsStr>) -> Vec<String> {
     if cfg!(not(windows)) || Path::new(name).extension().is_some() {
         return vec![name.to_owned()];
     }
-    let pathext = pathext.map_or_else(|| ".COM;.EXE;.BAT;.CMD".into(), OsStr::to_string_lossy);
-    windows_names(name, &pathext)
+    windows_names(name, pathext.map(OsStr::to_string_lossy).as_deref())
 }
 
 /// 按以 `;` 分隔的 `pathext` 生成文件名：忽略不以 `.` 开头的项，扩展名转为小写。
-fn windows_names(name: &str, pathext: &str) -> Vec<String> {
+pub(super) fn windows_names(name: &str, pathext: Option<&str>) -> Vec<String> {
     pathext
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
         .split(';')
         .filter(|ext| ext.starts_with('.'))
         .map(|ext| format!("{name}{}", ext.to_ascii_lowercase()))
@@ -293,9 +364,7 @@ fn windows_names(name: &str, pathext: &str) -> Vec<String> {
 /// 远端主机上的路径按那台主机上的权限位判断，要等远端应答。
 pub(crate) fn is_executable(path: &Path) -> bool {
     if winc_backend::is_remote(path) {
-        return winc_backend::fs::metadata(path).is_ok_and(|metadata| {
-            metadata.kind.is_file() && metadata.unix.is_some_and(|unix| unix.mode & 0o111 != 0)
-        });
+        return winc_backend::fs::metadata(path).is_ok_and(|metadata| metadata.is_executable());
     }
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;

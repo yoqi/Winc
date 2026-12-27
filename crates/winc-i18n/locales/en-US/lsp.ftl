@@ -4,6 +4,7 @@ lsp-idle = Language server · Not started
 lsp-idle-name = { $server } · Not started
 lsp-status-searching = Language server · Searching…
 lsp-status-missing = Language server · Not found
+lsp-status-not-installed = Language server · Not installed
 lsp-unavailable-short = Language server · Unavailable
 lsp-ready-more = { $server } +{ $count }
 lsp-starting = { $server } · Starting…
@@ -17,6 +18,7 @@ lsp-elsewhere-short = { $server } · Another window
 
 lsp-searching = Finding a language server…
 lsp-missing = Language server not found
+lsp-project-selection-unknown = The project selected “{ $server }” in lsp.select, but it isn’t an available server for { $language }; using the default server instead
 lsp-large-file = Language servers don’t support large files
 lsp-unavailable = Language servers can’t be used with this document
 lsp-ready = { $server } · { $errors ->
@@ -37,6 +39,7 @@ lsp-menu = Language Server
 lsp-log = Show Server Log
 lsp-log-name = “{ $server }” Log
 lsp-problems = Show Problems
+lsp-problems-title = Problems
 lsp-no-problems = No problems reported by language servers
 lsp-problem-line = Line { $line }
 lsp-problems-hidden = { $count ->
@@ -64,10 +67,6 @@ lsp-host-unavailable = Cannot query the language server’s host
 lsp-install-window-unavailable = Open an editor window on the selected host and try installing again.
 lsp-start-failed = Could not start “{ $server }”
 lsp-fell-back = “{ $from }” could not start: { $reason }. “{ $to }” is available instead
-lsp-typescript-no-tsserver = TypeScript 7 no longer includes the tsserver.js that “typescript-language-server” needs. Install typescript 7 in the project or globally to use its own language server (“tsc --lsp --stdio”), or install typescript 5.x or 6.x
-lsp-vue-typescript-missing = Vue script features need “typescript-language-server”; install it first
-lsp-vue-typescript-7 = Vue script features need “typescript-language-server” with typescript 5.x or 6.x. TypeScript 7’s language server can’t load the Vue plugin
-lsp-vue-plugin-missing = Couldn’t find “@vue/typescript-plugin”; reinstall “@vue/language-server”
 
 ## Command status on the settings page.
 
@@ -108,9 +107,9 @@ lsp-retry = Restart
 ## Language server installation.
 
 lsp-install = Install
+lsp-install-plugin = Install Official Plugin
 lsp-install-server = Install { $server }
 lsp-install-enable-terminal = Enable Terminal and install { $server }
 lsp-install-requires = Requires { $tool } to run “{ $command }”
-lsp-install-typescript-guide = For TypeScript 7, select “tsc --lsp --stdio”. For the legacy server, use TypeScript 5 or 6 in the project, then run “{ $command }”.
 lsp-install-path = The installer finished, but Winc could not find “{ $server }”. Check that its directory is on PATH.
 lsp-install-with-terminal = Enable Terminal and install

@@ -85,6 +85,8 @@ struct RunStyle {
     font: Font,
     /// 文字颜色。
     color: Color,
+    /// 自定义文字背景色；为 `None` 时仅在带有 `Style::MARK` 时绘制默认荧光笔底色。
+    background: Option<Color>,
     /// 样式位（`Style` 的位或）：决定底色、下划线、删除线、链接。
     flags: u16,
     /// 链接在 `Inline::links` 中的序号，从 1 起；不是链接时为 0。
@@ -94,7 +96,7 @@ struct RunStyle {
 }
 
 /// 链接的地址、完整文字与悬停标题。
-type InlineLink = (Arc<str>, Arc<str>, Option<Arc<str>>);
+type InlineLink = (Arc<str>, Arc<str>, Option<Arc<str>>, Option<usize>);
 
 /// 按链接序号收集链接地址、完整文字与标题，保留自动折行时省略的空格，并用替代文字表示图片。
 fn inline_links(inline: &Inline) -> Vec<InlineLink> {
@@ -135,13 +137,18 @@ fn inline_links(inline: &Inline) -> Vec<InlineLink> {
                 .get(i)
                 .and_then(Option::as_deref)
                 .map(Arc::from);
-            (url.as_str().into(), label.replace('\t', " ").into(), title)
+            (
+                url.as_str().into(),
+                label.replace('\t', " ").into(),
+                title,
+                None,
+            )
         })
         .collect()
 }
 
 impl Cx<'_, '_> {
-    fn style_of(&self, style: Style, para: Para) -> RunStyle {
+    fn style_of(&self, style: Style, colors: &[[u8; 4]], para: Para) -> RunStyle {
         let code = style.has(Style::CODE);
         let note = style.has(Style::NOTE);
         let (sup, sub) = (style.has(Style::SUP), style.has(Style::SUB));
@@ -159,15 +166,29 @@ impl Cx<'_, '_> {
             font = font.bold();
         }
         font.italic = style.has(Style::EMPHASIS);
+        let custom = |index: u16| {
+            index
+                .checked_sub(1)
+                .and_then(|i| colors.get(i as usize))
+                .copied()
+                .map(|[r, g, b, a]| {
+                    Color::hex((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+                        .alpha(f32::from(a) / 255.0)
+                })
+        };
+        let syntax = style.has(Style::SYNTAX);
         RunStyle {
             font,
-            color: if style.has(Style::SYNTAX) {
+            color: if syntax {
                 self.colors.muted
+            } else if let Some(color) = custom(style.color) {
+                color
             } else if style.link != 0 || note {
                 self.colors.link
             } else {
                 para.color
             },
+            background: (!syntax).then(|| custom(style.background)).flatten(),
             flags: style.flags,
             link: style.link,
             rise: if note || sup {
@@ -227,7 +248,8 @@ impl Cx<'_, '_> {
             (None, None) => (w * zoom, h * zoom),
         };
         // 不超过一行的宽度，按比例缩小。
-        let fit = (room / w).min(1.0);
+        let edge = self.memo.image_edge.map_or(f32::INFINITY, f32::from);
+        let fit = (room / w).min(edge / w.max(h)).min(1.0);
         let (w, h) = bounded((w * fit).floor().max(1.0), (h * fit).floor().max(1.0));
         Some((path, w, h))
     }
@@ -244,7 +266,7 @@ impl Cx<'_, '_> {
         let mut images = inline.images.iter();
         for (range, style) in inline.runs() {
             let run = runs.len();
-            let st = self.style_of(style, para);
+            let st = self.style_of(style, &inline.colors, para);
             runs.push(st);
             if style.has(Style::MATH) {
                 let tex = &inline.text[range.clone()];
@@ -258,7 +280,7 @@ impl Cx<'_, '_> {
                     paragraph_at: 0,
                     width,
                     run,
-                    brk: true,
+                    brk: can_break_after_last(&atoms),
                     joined: false,
                     space: false,
                     source: source_of(inline, range.start),
@@ -274,7 +296,7 @@ impl Cx<'_, '_> {
                     paragraph_at: 0,
                     width: pad,
                     run,
-                    brk: true,
+                    brk: can_break_after_last(&atoms),
                     joined: false,
                     space: false,
                     source: None,
@@ -298,7 +320,7 @@ impl Cx<'_, '_> {
                             paragraph_at: 0,
                             width: w,
                             run,
-                            brk: true,
+                            brk: can_break_after_last(&atoms),
                             joined: false,
                             space: false,
                             source,
@@ -363,12 +385,13 @@ impl Cx<'_, '_> {
         let paragraph: Arc<str> = paragraph.into();
         self.measure_runs(&mut atoms, &runs, &paragraph);
         mark_word_breaks(&mut atoms);
-        // 图片后面可以换行。
+        // 图片和公式后面可以换行，但紧跟行首禁则标点（如 `，`、`。`、`）`）时不拆开。
         for i in 1..atoms.len() {
             if matches!(
                 atoms[i - 1].kind,
                 AtomKind::Image { .. } | AtomKind::Math { .. }
-            ) {
+            ) && !matches!(atoms[i].kind, AtomKind::Char(c) if no_break_before(c))
+            {
                 atoms[i].brk = true;
             }
         }
@@ -462,7 +485,7 @@ impl Cx<'_, '_> {
         }
         let brk = match prev {
             Some(p) => can_break(p, c),
-            None => !atoms.is_empty(),
+            None => !atoms.is_empty() && !no_break_before(c),
         };
         atoms.push(Atom {
             kind: AtomKind::Char(c),
@@ -490,7 +513,7 @@ impl Cx<'_, '_> {
     ) -> Flow {
         let (atoms, runs, paragraph) = self.atoms(inline, para, width);
         let lines = break_lines(&atoms, width);
-        let links = inline_links(inline);
+        let mut links = inline_links(inline);
         // 没有文字的段落（只有记号的列表项）仍记下原文位置，可编辑的预览中光标落在该行。
         // 光标所在的空段落按原文重新生成，没有对照，取段落的起点。
         let anchor = atoms
@@ -575,7 +598,7 @@ impl Cx<'_, '_> {
                 &mut pen,
                 baseline,
                 (top, height),
-                &links,
+                &mut links,
                 out,
             );
             if let Some(source) = anchor {
@@ -612,7 +635,7 @@ impl Cx<'_, '_> {
         pen: &mut f32,
         baseline: f32,
         (top, height): (f32, f32),
-        links: &[InlineLink],
+        links: &mut [InlineLink],
         out: &mut Vec<Item>,
     ) {
         let mut i = 0;
@@ -705,7 +728,7 @@ impl Cx<'_, '_> {
                 };
                 out.insert(group, fill);
             }
-            if st.flags & Style::MARK != 0 && end > start {
+            if (st.background.is_some() || st.flags & Style::MARK != 0) && end > start {
                 let m = self.frame.metrics(st.font);
                 let pad = st.font.size * 0.1;
                 let rect = Rect::new(
@@ -714,20 +737,24 @@ impl Cx<'_, '_> {
                     end - start,
                     m.ascent + m.descent + pad * 2.0,
                 );
-                // 高亮底色：深色主题用 30% 不透明的暗黄，浅色主题用浅黄。
-                let color = if self.dark {
-                    Color::hex(0xbb8009).alpha(0.3)
-                } else {
-                    Color::hex(0xfff8c5)
-                };
-                out.insert(
-                    group,
-                    Item::Fill {
-                        rect,
-                        color,
-                        radius: 2.0,
-                    },
-                );
+                // 高亮底色：优先使用行内自定义背景色，否则按主题给出默认荧光笔底色。
+                let color = st.background.unwrap_or_else(|| {
+                    if self.dark {
+                        Color::hex(0xbb8009).alpha(0.3)
+                    } else {
+                        Color::hex(0xfff8c5)
+                    }
+                });
+                if color.a > 0.0 {
+                    out.insert(
+                        group,
+                        Item::Fill {
+                            rect,
+                            color,
+                            radius: 2.0,
+                        },
+                    );
+                }
             }
             if st.flags & Style::UNDERLINE != 0 && end > start {
                 let thick = (st.font.size / 16.0).max(1.0);
@@ -746,9 +773,10 @@ impl Cx<'_, '_> {
                 });
             }
             if st.link != 0
-                && let Some((url, text, title)) = links.get(st.link as usize - 1)
+                && let Some((url, text, title, first)) = links.get_mut(st.link as usize - 1)
             {
                 out.push(Item::Link {
+                    occurrence: *first.get_or_insert(out.len()),
                     rect: Rect::new(start, top, (end - start).max(1.0), height),
                     url: Arc::clone(url),
                     text: Some(Arc::clone(text)),
@@ -957,6 +985,15 @@ fn no_break_before(c: char) -> bool {
     "，。．、；：？！）〕］｝」』】》〉〗〙〟…‥—”’»›,.;:?!)]}%·・".contains(c)
 }
 
+/// 前一个原子是否允许在其后换行（前置开括号等行尾禁则标点后不断行）。
+fn can_break_after_last(atoms: &[Atom]) -> bool {
+    match atoms.last().map(|a| &a.kind) {
+        Some(AtomKind::Char(p)) => !no_break_after(*p),
+        None => false,
+        _ => true,
+    }
+}
+
 /// 标点 `c` 是否不能出现在行尾。
 fn no_break_after(c: char) -> bool {
     "（〔［｛「『【《〈〖〘〝“‘«‹([{".contains(c)
@@ -978,4 +1015,47 @@ fn bounded(width: f32, height: f32) -> (f32, f32) {
     }
     let side = |side: f32| (side * shrink).floor().clamp(1.0, MAX_IMAGE_AREA);
     (side(width), side(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinsoku_prevents_breaks_around_inline_objects_and_code_padding() {
+        let mut atoms = Vec::new();
+        Cx::push_char(&mut atoms, '（', 0, None);
+        assert!(!can_break_after_last(&atoms));
+
+        // 模拟行内代码首尾留白：前置 `（` 与代码之间不换行，代码与后续 `）` / `。` 之间也不换行。
+        atoms.push(Atom {
+            kind: AtomKind::Pad,
+            paragraph_at: 0,
+            width: 4.0,
+            run: 0,
+            brk: can_break_after_last(&atoms),
+            joined: false,
+            space: false,
+            source: None,
+        });
+        Cx::push_char(&mut atoms, 'x', 0, None);
+        atoms.push(Atom {
+            kind: AtomKind::Pad,
+            paragraph_at: 0,
+            width: 4.0,
+            run: 0,
+            brk: false,
+            joined: false,
+            space: false,
+            source: None,
+        });
+        Cx::push_char(&mut atoms, '）', 0, None);
+        Cx::push_char(&mut atoms, '。', 0, None);
+        Cx::push_char(&mut atoms, '文', 0, None);
+
+        assert!(!atoms[1].brk); // `（` 后紧跟代码前置 Pad 不折行
+        assert!(!atoms[4].brk); // 代码尾 Pad 后紧跟 `）` 不折行
+        assert!(!atoms[5].brk); // `）` 后紧跟 `。` 不折行
+        assert!(atoms[6].brk); // `。` 后正文 `文` 允许折行
+    }
 }

@@ -26,7 +26,7 @@ impl Cx<'_, '_> {
             .max()
             .unwrap_or(0)
             .max(aligns.len());
-        if cols == 0 {
+        if cols == 0 || rows.is_empty() {
             return Flow {
                 height: 0.0,
                 first_baseline: None,
@@ -160,6 +160,7 @@ impl Cx<'_, '_> {
                     ..u32::try_from(out.len()).unwrap_or(u32::MAX),
                 rect: Rect::new(x, y, view, height),
                 content: total,
+                bg: None,
             });
         }
         Flow {
@@ -210,7 +211,12 @@ impl Cx<'_, '_> {
         let cell = (!content.is_empty()).then(|| {
             let caret = raw.caret.saturating_sub(start).min(content.len());
             let preedit = raw.preedit.as_deref();
-            let mut block = winc_preview::markdown::reveal::reveal(content, Some(caret), preedit);
+            let mut block = winc_preview::markdown::reveal::reveal_with_defs(
+                content,
+                Some(caret),
+                preedit,
+                raw.link_defs.as_deref().unwrap_or(""),
+            );
             let (Block::Paragraph(inline) | Block::Heading(_, inline)) = &mut block else {
                 unreachable!("reveal 只排出段落、标题");
             };

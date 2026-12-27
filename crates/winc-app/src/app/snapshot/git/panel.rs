@@ -52,21 +52,38 @@ fn shoot_git_panel() {
         shoot(&mut app, name);
         if !dark {
             // 状态栏右端的 Git 面板开关和它的提示。
-            let item = crate::app::StatusItem::GitPanel;
-            let (pill, _) = *(app.hits.status.iter()).find(|(_, i)| *i == item).unwrap();
+            let button = crate::app::BarButtonId::Builtin(winc_keymap::Action::GitShowLog);
+            let pill = app.bar_button_rect(button).unwrap();
             app.on_mouse_move(pill.x + 4.0, pill.y + 4.0);
             app.overlays.tooltip.since = Some(
                 std::time::Instant::now()
-                    - crate::theme::TOOLTIP_DELAY
+                    - winc_theme::TOOLTIP_DELAY
                     - crate::app::animation::TOOLTIP_FADE,
             );
             shoot(&mut app, "git-panel-status");
             // 设置 → Git 中的「日志位置」。
             app.open_settings();
-            app.settings_show_page(crate::layout::SettingsPage::Git);
+            app.settings_show_page(winc_layout::SettingsPage::Git);
             app.settle_animations();
             shoot(&mut app, "git-panel-settings");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// 从状态栏打开的分支选择器盖在面板模式的 Git 面板上，滚轮落在选择器上时滚动选择器的列表。
+#[test]
+fn the_wheel_over_the_status_branch_picker_scrolls_the_picker() {
+    use crate::app::scroll::ScrollTarget;
+
+    let Some((mut app, root)) = panel_app("git-panel-picker-wheel", false) else {
+        return;
+    };
+    app.open_branch_picker(crate::app::GitAnchor::Status);
+    paint(&mut app);
+    let picker = app.layout.picker;
+    let (x, y) = (picker.x + picker.w / 2.0, picker.y + picker.h / 2.0);
+    assert!(app.in_git_panel(x, y), "选择器应盖在 Git 面板上");
+    assert_eq!(app.scroll_target_at(x, y), ScrollTarget::Picker);
+    let _ = std::fs::remove_dir_all(&root);
 }

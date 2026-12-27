@@ -21,7 +21,7 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::*;
 use crate::app::animation::{Clock, TREE_ANIMATION};
-use crate::layout::SidebarView;
+use winc_layout::SidebarView;
 
 /// 大纲标题行上下各留的空隙（逻辑像素）：列表间隔（`SIDEBAR_LIST_GAP`）的一半，与提交视图中
 /// 储藏一组的标题相同，侧栏底部保存的各栏等高。上面是分隔线，下面是侧栏卡片的下沿或符号列表。
@@ -31,10 +31,10 @@ pub(crate) const OUTLINE_TOP: f32 = 1.0 + OUTLINE_GAP;
 /// 大纲标题行一栏的高度（逻辑像素）：分隔线和一行 `TREE_ROW`，标题上下各留 [`OUTLINE_GAP`]。
 pub(crate) const OUTLINE_HEADER: f32 = OUTLINE_TOP + TREE_ROW + OUTLINE_GAP;
 /// 第一次展开时符号列表的高度（逻辑像素）：十行。
-const OUTLINE_HEIGHT: f32 = 10.0 * TREE_ROW;
+pub(in crate::app) const OUTLINE_HEIGHT: f32 = 10.0 * TREE_ROW;
 /// 拖动调整高度时，符号列表和上面的文件树各自至少保留的高度（逻辑像素）：三行，仍能看出列表
 /// 里有几项。
-const OUTLINE_MIN: f32 = 3.0 * TREE_ROW;
+pub(in crate::app) const OUTLINE_MIN: f32 = 3.0 * TREE_ROW;
 
 /// 同一文档的内容变化后，到重新提取符号之间的等待时长。
 ///
@@ -181,13 +181,10 @@ impl Default for OutlineState {
 }
 
 impl OutlineState {
-    /// 恢复目录现场中记录的大纲展开状态与高度，不播过渡动画。
-    pub(in crate::app) fn restore(&mut self, open: bool, height: f32) {
+    /// 恢复目录现场中记录的大纲展开状态，不播过渡动画。
+    pub(in crate::app) fn restore(&mut self, open: bool) {
         self.open = open;
         self.motion = None;
-        if height > 0.0 {
-            self.height = height;
-        }
     }
 }
 
@@ -378,14 +375,36 @@ impl App {
         self.request_redraw();
     }
 
-    /// 切到文件视图并展开大纲，焦点交给大纲（`⌘7`）；大纲在设置中关闭时只在状态栏说明。
+    /// 切换大纲的显示与隐藏（`⌘7` / `Alt+7`）：未显示时展开并聚焦大纲，已显示时收起大纲；
+    /// 大纲在设置中关闭时只在状态栏说明。
     pub(in crate::app) fn show_outline(&mut self) {
         if self.config.outline == Some(false) {
             self.flash(t!("workspace-outline-off"));
             return;
         }
         if self.outline_docked() {
-            return self.show_outline_tab();
+            if self.outline_tab_shown() {
+                let dock = self.aux_tab_dock(AuxTab::Outline);
+                self.set_dock_open(dock, false);
+                if self.focus == Focus::Outline {
+                    self.set_focus(Focus::Editor);
+                }
+                self.relayout();
+                self.request_redraw();
+            } else {
+                self.show_outline_tab();
+            }
+            return;
+        }
+        if self.panels.sidebar.visible
+            && self.panels.sidebar.view == SidebarView::Files
+            && self.panels.outline.open
+        {
+            self.toggle_outline_section();
+            if self.focus == Focus::Tree {
+                self.set_focus(Focus::Editor);
+            }
+            return;
         }
         self.set_sidebar_view(SidebarView::Files);
         if !self.panels.sidebar.visible {
@@ -447,7 +466,7 @@ impl App {
         if cache.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut found: HashMap<&str, f32> = HashMap::new();
             for (entry, top) in laid.blocks.iter().zip(&laid.tops) {
-                for (id, y) in &entry.block.anchors {
+                for (id, y, _) in &entry.block.anchors {
                     found.entry(id.as_str()).or_insert(top + y);
                 }
             }
@@ -466,6 +485,38 @@ impl App {
         tops.iter().rposition(|t| t.is_some_and(|y| y <= probe))
     }
 
+    /// 立即同步确保当前文档的大纲已提取好（供状态栏文件大纲菜单使用，即使大纲面板未展开）。
+    pub(in crate::app) fn ensure_outline_ready(&mut self) {
+        self.poll_outline();
+        let active = self.editor.active().map(|d| (d.id, d.revision));
+        if active.is_some()
+            && self.panels.outline.source == active
+            && self.panels.outline.pending.is_none()
+        {
+            return;
+        }
+        self.refresh_outline_with(true);
+    }
+
+    /// 返回当前大纲为空时的提示文案。
+    pub(crate) fn outline_empty_message(&self) -> &'static str {
+        match self.panels.outline.empty.unwrap_or(OutlineEmpty::NoSymbols) {
+            OutlineEmpty::NoFile => t!("workspace-outline-no-file"),
+            OutlineEmpty::NotText => t!("workspace-outline-unsupported"),
+            OutlineEmpty::TooLarge => t!("workspace-outline-too-large"),
+            OutlineEmpty::NoSymbols => t!("workspace-outline-no-symbols"),
+            OutlineEmpty::Reading => t!("workspace-outline-reading"),
+            OutlineEmpty::NoBookmarks => t!("workspace-outline-no-bookmarks"),
+            OutlineEmpty::NoContents => t!("workspace-outline-no-contents"),
+        }
+    }
+
+    /// 返回大纲完整列表中当前光标或阅读位置所属项的下标（不考虑折叠状态）。
+    pub(crate) fn outline_current_item(&self) -> Option<usize> {
+        let all: Vec<usize> = (0..self.panels.outline.items.len()).collect();
+        self.outline_current(&all)
+    }
+
     /// 列出的内容来源变了（PDF、EPUB 的目录读完了）：下一帧重新提取。
     pub(in crate::app) fn outline_source_changed(&mut self) {
         self.panels.outline.source = None;
@@ -475,6 +526,10 @@ impl App {
     /// 重新提取当前文档的符号：文本在后台线程提取（没有事件循环的测试里直接提取），不是文本、
     /// 文件过大时直接换上说明；预览的 PDF 列出它的目录。
     fn refresh_outline(&mut self) {
+        self.refresh_outline_with(false);
+    }
+
+    fn refresh_outline_with(&mut self, sync: bool) {
         let Some(doc) = self.editor.active() else {
             let o = &mut self.panels.outline;
             o.source = None;
@@ -492,8 +547,11 @@ impl App {
         o.pending = None;
         o.anchor_tops.replace(None);
         o.kind = OutlineKind::Symbols;
-        let pdf = doc.unsupported == Some(winc_editor::Unsupported::Pdf);
-        if pdf {
+        let paged = doc
+            .unsupported
+            .as_ref()
+            .is_some_and(winc_editor::Unsupported::reads_as_pages);
+        if paged {
             let path = doc.path.clone();
             let outline = self.preview.pdf.outline_of(path.as_deref());
             let empty = match outline.as_deref() {
@@ -545,7 +603,8 @@ impl App {
             return;
         };
         let language = doc.highlighter.language();
-        let Some(proxy) = self.link.proxy.clone() else {
+        let proxy = (!sync).then(|| self.link.proxy.clone()).flatten();
+        let Some(proxy) = proxy else {
             let items = symbols::symbols(&rope, language);
             self.apply_outline(Some(id), items, None);
             return;
@@ -895,9 +954,18 @@ impl App {
     /// 下级，回车跳转，`Esc` 把焦点还给编辑区。
     pub(in crate::app) fn outline_key(&mut self, key: &Key) {
         let rows = self.outline_rows();
+        // 光标在第一个符号之前时没有高亮的行，移动选中项的键从第一行或最后一行开始。
         let Some(at) = self.outline_highlight(&rows) else {
-            if matches!(key, Key::Named(NamedKey::Escape)) {
-                self.set_focus(Focus::Editor);
+            let row = match key {
+                Key::Named(NamedKey::Escape) => return self.set_focus(Focus::Editor),
+                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home) => 0,
+                Key::Named(NamedKey::End) => rows.len().saturating_sub(1),
+                _ => return,
+            };
+            if let Some(&target) = rows.get(row) {
+                self.panels.outline.selected = Some(target);
+                self.scroll_outline_to(row);
+                self.request_redraw();
             }
             return;
         };

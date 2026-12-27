@@ -1,11 +1,11 @@
 //! 键位方案和改过的快捷键：切换方案、导入，在「快捷键」页中修改、添加、移除一个命令的快捷键
 //! 和恢复默认。
 //!
-//! 改动写入配置文件的 `keyboard` 一节，随即重新安装键位表（[`keymap::install_from`]）。
+//! 改动写入配置文件的 `keyboard` 一节，随即重新安装键位表（[`winc_keymap::install_from`]）。
 
 use super::*;
-use crate::keymap::{Action, Custom, Keys, Preset, RowId};
-use crate::layout::KeyRows;
+use winc_keymap::{Action, Custom, Keys, Preset, RowId};
+use winc_layout::KeyRows;
 
 /// 「快捷键」页中正在修改快捷键的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,13 +25,19 @@ impl App {
             self.refresh_plugins();
         }
         self.refresh_vim_key_rows();
+        self.code_keymap_changed(false);
         self.relayout();
         self.request_redraw();
     }
 
-    /// 返回「快捷键」页顶部和列表中窗口坐标 (`x`, `y`) 处的部件；`body` 是设置标题下方的区域。
-    pub(super) fn keys_part_at(&self, body: Rect, x: f32, y: f32) -> Option<SettingsPart> {
-        let header = KeysLayout::header(body);
+    /// 返回「快捷键」页顶部和列表中窗口坐标 (`x`, `y`) 处的部件。
+    pub(super) fn keys_part_at(
+        &self,
+        layout: &SettingsLayout,
+        x: f32,
+        y: f32,
+    ) -> Option<SettingsPart> {
+        let header = KeysLayout::header(layout);
         if header.record.contains(x, y) {
             return Some(SettingsPart::Record);
         }
@@ -93,14 +99,14 @@ impl App {
 
     /// 在「键位方案」的值下方弹出菜单：各方案、从本机找到的编辑器导入和恢复全部默认。
     pub(in crate::app) fn open_keymap_menu(&mut self) {
-        let header = KeysLayout::header(self.settings_layout().body);
+        let header = KeysLayout::header(&self.settings_layout());
         self.open_keymap_menu_at(header.value);
     }
 
     /// 在值 `value` 的下方弹出键位方案和导入的菜单。
     pub(in crate::app) fn open_keymap_menu_at(&mut self, value: Rect) {
         self.cancel_key_edit();
-        self.settings.import_sources = keymap::import::find_sources();
+        self.settings.import_sources = winc_keymap::import::find_sources();
         self.open_context_menu(MenuTarget::Keymap, menu_below(value));
     }
 
@@ -116,7 +122,7 @@ impl App {
 
     /// 改用键位方案 `preset`；改过的键保留。
     pub(in crate::app) fn set_keymap_preset(&mut self, preset: Preset) {
-        if keymap::current_preset() == preset {
+        if winc_keymap::current_preset() == preset {
             return;
         }
         self.config.keymap = Some(preset.key().to_owned());
@@ -135,7 +141,7 @@ impl App {
 
     /// 按配置重新安装键位表。
     fn reinstall_keymap(&mut self) {
-        for problem in keymap::install_from(&self.config) {
+        for problem in winc_keymap::install_from(&self.config) {
             eprintln!("winc: {problem}");
         }
         self.keymap_changed();
@@ -226,7 +232,7 @@ impl App {
     ///
     /// 新键最多两段（组合键）；已有两段时再按一次重新开始。
     pub(in crate::app) fn key_edit_stroke(&mut self, stroke: Stroke) {
-        use keymap::{KeyCode, Mods};
+        use winc_keymap::{KeyCode, Mods};
         let Some(edit) = &mut self.settings.key_edit else {
             return;
         };
@@ -285,7 +291,7 @@ impl App {
     /// 返回命令 `action` 当前的全部键（去掉重复）。
     pub(crate) fn current_keys(&self, action: Action) -> Vec<Keys> {
         let mut keys: Vec<Keys> = Vec::new();
-        for b in keymap::current().iter().filter(|b| b.action == action) {
+        for b in winc_keymap::current().iter().filter(|b| b.action == action) {
             if !keys.contains(&(b.first, b.second)) {
                 keys.push((b.first, b.second));
             }
@@ -293,7 +299,7 @@ impl App {
         keys
     }
 
-    /// 返回会挡住新按下的快捷键的其他命令（见 [`keymap::Binding::yields_to`]）：保存后这些命令
+    /// 返回会挡住新按下的快捷键的其他命令（见 [`winc_keymap::Binding::yields_to`]）：保存后这些命令
     /// 不再使用该键。
     pub(crate) fn key_edit_conflicts(&self) -> Vec<Action> {
         let Some(KeyEdit {
@@ -304,32 +310,18 @@ impl App {
         else {
             return Vec::new();
         };
-        let table = keymap::current();
+        let table = winc_keymap::current();
         let mut found = Vec::new();
-        let action = match row {
-            RowId::Action(action) => action,
-            // 插件行的键先于内置命令的键处理，在其生效范围内挡住同一个键。
-            RowId::Plugin(_) => {
-                let when = self.row_scope(row);
-                for b in table.iter() {
-                    let clash = keymap::clashes((b.first, b.second), (first, second));
-                    if clash && b.when.overlaps(when) && !found.contains(&b.action) {
-                        found.push(b.action);
-                    }
-                }
-                return found;
-            }
+        let scopes = self.row_scopes(&table, row);
+        let edited_action = match row {
+            RowId::Action(action) => Some(action),
+            RowId::Plugin(_) => None,
         };
-        let scopes = action_scopes(&table, action);
         for b in table.iter() {
-            let new = |when| keymap::Binding {
-                action,
-                first,
-                second,
-                when,
-            };
-            let blocks = scopes.iter().any(|&when| b.yields_to(&new(when)));
-            if b.action != action && blocks && !found.contains(&b.action) {
+            let blocks = scopes.iter().any(|&when| {
+                winc_keymap::conflicts(((b.first, b.second), b.when), ((first, second), when))
+            });
+            if Some(b.action) != edited_action && blocks && !found.contains(&b.action) {
                 found.push(b.action);
             }
         }
@@ -339,7 +331,7 @@ impl App {
     /// 新按下的快捷键是否会取代文字输入：单段、不带 Ctrl、Alt、⌘ 的按键（功能键等除外），且该
     /// 命令在编辑区或输入框中生效。
     pub(crate) fn key_edit_takes_typing(&self) -> bool {
-        use keymap::{KeyCode, Mods, When};
+        use winc_keymap::{KeyCode, Mods, When};
         let Some(KeyEdit {
             row,
             recorded: Some((first, None)),
@@ -355,10 +347,7 @@ impl App {
             first.key,
             KeyCode::F(_) | KeyCode::Escape | KeyCode::Insert | KeyCode::Tap
         ) && !first.key.is_mouse();
-        let scopes = match row {
-            RowId::Action(action) => action_scopes(&keymap::current(), action),
-            RowId::Plugin(_) => vec![self.row_scope(row)],
-        };
+        let scopes = self.row_scopes(&winc_keymap::current(), row);
         let input =
             (scopes.iter()).any(|w| w.overlaps(When::EditorOrFind) || w.overlaps(When::Panel));
         plain && typing && input
@@ -372,15 +361,15 @@ impl App {
     }
 
     /// 从来源 `source` 导入快捷键：改用其键位方案，改过的键全部换成它的；结果用提示说明。
-    pub(in crate::app) fn import_keymap_from(&mut self, source: &keymap::import::Source) {
-        let result = keymap::import::read(source, Os::CURRENT);
+    pub(in crate::app) fn import_keymap_from(&mut self, source: &winc_keymap::import::Source) {
+        let result = winc_keymap::import::read(source, Os::CURRENT);
         self.finish_keymap_import(&source.name, result);
     }
 
     /// 从独立的键位方案文件 `path`（`JetBrains` XML 或 VS Code `keybindings.json`）导入快捷键。
     pub(in crate::app) fn import_keymap_file(&mut self, path: &std::path::Path) {
         let name = winc_editor::display_name(path);
-        let result = keymap::import::read_file(path, Os::CURRENT);
+        let result = winc_keymap::import::read_file(path, Os::CURRENT);
         self.finish_keymap_import(&name, result);
     }
 
@@ -389,7 +378,7 @@ impl App {
     fn finish_keymap_import(
         &mut self,
         name: &str,
-        result: Result<keymap::import::Imported, String>,
+        result: Result<winc_keymap::import::Imported, String>,
     ) {
         match result {
             Ok(imported) => {
@@ -412,7 +401,10 @@ impl App {
     }
 
     /// 改用导入的键位方案和改过的键，写入配置文件并重新安装键位表。插件目标的条目保留。
-    pub(in crate::app) fn adopt_imported_keymap(&mut self, imported: &keymap::import::Imported) {
+    pub(in crate::app) fn adopt_imported_keymap(
+        &mut self,
+        imported: &winc_keymap::import::Imported,
+    ) {
         self.config.keymap = Some(imported.preset.key().to_owned());
         let (old, _) = Custom::from_config(&self.config.shortcuts);
         let mut shortcuts = imported.custom.to_config(Os::CURRENT);
@@ -454,6 +446,18 @@ impl App {
         });
     }
 
+    /// 返回快捷键页某一行（内置命令或插件行）的生效范围。
+    pub(super) fn row_scopes(
+        &self,
+        table: &[winc_keymap::Binding],
+        row: RowId,
+    ) -> Vec<winc_keymap::When> {
+        match row {
+            RowId::Action(action) => action_scopes(table, action),
+            RowId::Plugin(_) => vec![self.row_scope(row)],
+        }
+    }
+
     /// 暂停（`on` 为真）或恢复 macOS 菜单栏中的快捷键，使按键送到窗口。
     fn suspend_menu_keys(&self, on: bool) {
         // 没有窗口（测试中）时没有菜单栏，也不在主线程上。
@@ -466,16 +470,17 @@ impl App {
     }
 }
 
-/// 返回命令 `action` 在键位表 `table` 中的生效范围；没有键时使用该命令的默认范围。
-fn action_scopes(table: &[keymap::Binding], action: Action) -> Vec<keymap::When> {
-    let mut scopes: Vec<keymap::When> = Vec::new();
+/// 返回命令 `action` 在键位表 `table` 中的生效范围；当前没有键时沿用方案中的范围（与
+/// [`winc_keymap::Custom::apply`] 一致）。
+fn action_scopes(table: &[winc_keymap::Binding], action: Action) -> Vec<winc_keymap::When> {
+    let mut scopes: Vec<winc_keymap::When> = Vec::new();
     for b in table.iter().filter(|b| b.action == action) {
         if !scopes.contains(&b.when) {
             scopes.push(b.when);
         }
     }
     if scopes.is_empty() {
-        scopes.push(action.unbound_scope());
+        return winc_keymap::action_scopes(action, winc_keymap::current_preset(), Os::CURRENT);
     }
     scopes
 }

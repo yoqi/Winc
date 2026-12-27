@@ -128,8 +128,8 @@ impl LiveOutput {
     }
 
     /// 取走待写入的各行，`all` 为真时连同两路尚未读完的行一起取走。返回的文本末尾不带换行，
-    /// 无法解码的字节换成替换字符，机密值换成圆点。第二项为这些行之前是否有因超出上限删去
-    /// 的行。没有可取走的行时为 `None`。
+    /// 不是 UTF-8 的行按 Windows 的代码页解码，机密值换成圆点。第二项为这些行之前是否有因超出
+    /// 上限删去的行。没有可取走的行时为 `None`。
     pub(in crate::app) fn take(&self, all: bool) -> Option<(String, bool)> {
         let mut pending = self.0.lock();
         pending.woken = false;
@@ -151,8 +151,9 @@ impl LiveOutput {
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
         }
-        let mut text = String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let mut text = String::from_utf8(bytes).unwrap_or_else(|e| {
+            winc_backend::local::decode_console_output(e.as_bytes()).into_owned()
+        });
         super::secrets::mask(&mut text, &self.0.mask, false);
         Some((text, dropped))
     }
@@ -168,7 +169,7 @@ pub(in crate::app) enum LogChange {
 }
 
 /// 返回字节串 `bytes` 去掉末尾不完整的 UTF-8 字符后的长度。
-fn complete_end(bytes: &[u8]) -> usize {
+pub(super) fn complete_end(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let lead = (len.saturating_sub(4)..len)
         .rev()
@@ -294,6 +295,11 @@ pub(in crate::app) fn exit_text(exit: &BackgroundExit) -> String {
     }
 }
 
+/// 返回带当前时间的一行：`[2026-12-08 09:30:05] text`。
+pub(in crate::app) fn stamped(text: &str) -> String {
+    format!("[{}] {text}", date_time(SystemTime::now()))
+}
+
 /// 返回一次运行的结束一行：当前时间和结束方式 `exit`。
 pub(in crate::app) fn end_line(exit: &BackgroundExit) -> String {
     format!("[{}] {}", date_time(SystemTime::now()), exit_text(exit))
@@ -301,7 +307,12 @@ pub(in crate::app) fn end_line(exit: &BackgroundExit) -> String {
 
 impl App {
     /// 返回插件 `plugin` 的显示名称，插件已不在列表中时为其标识。
-    fn plugin_display_name(&self, plugin: &str) -> String {
+    pub(crate) fn plugin_display_name(&self, plugin: &str) -> String {
+        self.plugin_name_ref(plugin).to_owned()
+    }
+
+    /// 借用已安装插件的名称或对应标识。
+    pub(crate) fn plugin_name_ref<'a>(&'a self, plugin: &'a str) -> &'a str {
         let catalog = self
             .plugins
             .as_ref()
@@ -309,10 +320,7 @@ impl App {
         let found = catalog.and_then(|catalog| {
             (catalog.plugins.iter()).find(|installed| installed_id(installed) == Some(plugin))
         });
-        found.map_or_else(
-            || plugin.to_owned(),
-            |installed| installed.name().to_owned(),
-        )
+        found.map_or(plugin, |installed| installed.name())
     }
 
     /// 插件列表更新后，不再更新已不在列表中的插件的记录标签。
@@ -321,7 +329,7 @@ impl App {
         let installed: Vec<&str> = catalog
             .map(|catalog| catalog.plugins.iter().filter_map(installed_id).collect())
             .unwrap_or_default();
-        (self.plugin_command_runs.logs).forget_tabs(|plugin| installed.contains(&plugin));
+        (self.plugin_runtime.command_runs.logs).forget_tabs(|plugin| installed.contains(&plugin));
     }
 
     /// 记下插件 `plugin` 的运行 `run`（命令标题为 `title`）开始，在输出记录中写入开始时间和
@@ -331,7 +339,11 @@ impl App {
             return;
         }
         let line = format!("[{}] {title}", date_time(SystemTime::now()));
-        let change = self.plugin_command_runs.logs.start(plugin, run, &line);
+        let change = self
+            .plugin_runtime
+            .command_runs
+            .logs
+            .start(plugin, run, &line);
         self.show_plugin_log_change(plugin, change);
     }
 
@@ -351,7 +363,7 @@ impl App {
             let line = t!("plugin-log-resumed", title = title);
             format!("[{}] {line}", date_time(SystemTime::now()))
         };
-        let logs = &mut self.plugin_command_runs.logs;
+        let logs = &mut self.plugin_runtime.command_runs.logs;
         let mut change = logs.write(plugin, run, text, resumed);
         // 开头的说明是第一次出现，整个记录需要重新显示。
         if dropped && logs.mark_trimmed(plugin) {
@@ -362,7 +374,7 @@ impl App {
 
     /// 把各次后台运行途中已读完的输出行写入所属插件的输出记录。
     pub(in crate::app) fn drain_plugin_output(&mut self) {
-        let taken: Vec<_> = (self.plugin_command_runs.running.commands())
+        let taken: Vec<_> = (self.plugin_runtime.command_runs.running.commands())
             .filter_map(|running| {
                 let text = running.live.take(false)?;
                 Some((
@@ -378,7 +390,7 @@ impl App {
 
     /// 按记录的变化 `change` 更新打开着的插件 `plugin` 的记录标签。
     fn show_plugin_log_change(&mut self, plugin: &str, change: LogChange) {
-        let Some(&tab) = self.plugin_command_runs.logs.tabs.get(plugin) else {
+        let Some(&tab) = self.plugin_runtime.command_runs.logs.tabs.get(plugin) else {
             return;
         };
         let title = t!("plugin-log-title", name = self.plugin_display_name(plugin));
@@ -388,7 +400,8 @@ impl App {
             }
             LogChange::Replaced => {
                 let text = self
-                    .plugin_command_runs
+                    .plugin_runtime
+                    .command_runs
                     .logs
                     .text(plugin)
                     .unwrap_or_default();
@@ -403,13 +416,18 @@ impl App {
 
     /// 在只读标签中打开插件 `plugin` 的输出记录，没有记录时说明尚未运行。
     pub(in crate::app) fn show_plugin_log(&mut self, plugin: &str) {
-        let title = t!("plugin-log-title", name = self.plugin_display_name(plugin));
-        let text = (self.plugin_command_runs.logs.text(plugin))
+        let text = (self.plugin_runtime.command_runs.logs.text(plugin))
             .unwrap_or_else(|| t!("plugin-log-empty").to_owned());
-        let logs = &mut self.plugin_command_runs.logs;
+        self.show_plugin_log_text(plugin, &text);
+    }
+
+    /// 在插件 `plugin` 的输出记录标签中显示 `text`，已有该标签时复用。
+    pub(in crate::app) fn show_plugin_log_text(&mut self, plugin: &str, text: &str) {
+        let title = t!("plugin-log-title", name = self.plugin_display_name(plugin));
+        let logs = &mut self.plugin_runtime.command_runs.logs;
         let tab = self
             .editor
-            .show_output_at(logs.tabs.get(plugin).copied(), &title, &text);
+            .show_output_at(logs.tabs.get(plugin).copied(), &title, text);
         logs.tabs.insert(plugin.to_owned(), tab);
         // 失败通知的「查看输出」打开的正是这份记录，从别处打开后同样收起这些通知。
         self.dismiss_notices_with(&NoticeAction::PluginLog(plugin.to_owned()));
@@ -419,12 +437,20 @@ impl App {
         self.request_redraw();
     }
 
-    /// 插件设置页「输出记录」一行的「查看」：打开第 `index` 个插件的输出记录。
+    /// 插件设置页「输出记录」一行的「查看」：打开第 `index` 个插件的输出记录。独立设置窗口把
+    /// 本窗口记录的正文交给编辑窗口显示。
     pub(in crate::app) fn show_plugin_page_log(&mut self, index: usize) {
         if self.settings.listed.plugin_logged(index) == 0 {
             return;
         }
-        if let Some(plugin) = self.plugin_id_at(index) {
+        let Some(plugin) = self.plugin_id_at(index) else {
+            return;
+        };
+        if self.is_settings_window() {
+            let text = (self.plugin_runtime.command_runs.logs.text(&plugin))
+                .unwrap_or_else(|| t!("plugin-log-empty").to_owned());
+            self.hand_to_editor(crate::winc::EditorRequest::PluginLog(plugin, text));
+        } else {
             self.show_plugin_log(&plugin);
         }
     }

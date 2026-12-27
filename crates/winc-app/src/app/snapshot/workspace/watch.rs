@@ -20,10 +20,7 @@ fn touch_later(path: &Path) {
 fn changes(dir: &Path, paths: &[&str]) -> Changes {
     Changes {
         paths: paths.iter().map(|p| dir.join(p)).collect(),
-        rescan: false,
-        git: false,
-        repository: false,
-        git_config: false,
+        ..Default::default()
     }
 }
 
@@ -182,6 +179,29 @@ fn background_rereads_keep_only_the_latest_and_skip_edited_documents() {
 }
 
 #[test]
+fn keeping_mine_drops_a_disk_version_still_being_read() {
+    let dir = sample_folder("watch-keep-mine");
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("short.rs"));
+    let index = app.editor.active.unwrap();
+    let id = app.editor.documents[index].id;
+    app.run(Command::Insert("mine ".into()));
+
+    let ticket = app.disk.rereads.reencodes.issue(id);
+    let take = app.editor.documents[index].begin_take_disk_version();
+    let taken = DiskBack::Taken(take.unwrap().read());
+    app.resolve_conflict(crate::app::ConflictAction::KeepMine);
+    let sender = app.disk.rereads.results.0.clone();
+    sender.send((id, ticket, taken)).unwrap();
+    app.poll_rereads();
+    let text = app.editor.documents[index].text().rope().unwrap();
+    assert!(text.to_string().starts_with("mine "));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn large_files_save_in_the_background_and_skip_their_own_write() {
     let dir = sample_folder("watch-large-save");
     let dir = winc_config::files::canonicalize(&dir).unwrap();
@@ -212,4 +232,22 @@ fn large_files_save_in_the_background_and_skip_their_own_write() {
     app.disk.saves.running.remove(&id);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rescan_picks_up_missed_project_excludes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".winc")).unwrap();
+    std::fs::create_dir(root.join("build")).unwrap();
+    let mut app = app_with(&root, false);
+    let visible = |app: &App| tree_names(app).iter().any(|name| name == "build");
+    assert!(visible(&app));
+    let config = root.join(".winc/config.json");
+    std::fs::write(&config, r#"{"files":{"exclude":["build/"]}}"#).unwrap();
+    app.reload_from_disk();
+    assert!(!visible(&app));
+    std::fs::remove_file(config).unwrap();
+    app.apply_changes(changes(&root, &[".winc/config.json"]));
+    assert!(visible(&app));
 }

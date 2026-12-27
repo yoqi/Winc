@@ -114,6 +114,79 @@ fn workbook(rows: usize, note: &str) -> Vec<u8> {
 }
 
 #[test]
+fn find_searches_table_cells_and_steps_between_matches() {
+    let dir = search_folder("table-find");
+    let path = dir.join("销售.xlsx");
+    std::fs::write(&path, workbook(30, "备注")).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_tables();
+
+    // 表格标签里 ⌘F 打开的是表格查找：只读，不能替换。
+    app.open_search(false);
+    assert!(app.bars.find.open && app.table_find_active());
+    assert!(!app.can_replace());
+
+    // 一处命中：选中的是那一格。
+    app.bars.find.input.set_text("城市 7");
+    app.bars.search.query = "城市 7".to_owned();
+    app.search_changed();
+    assert_eq!(app.preview.table_search.total(), 1);
+    assert_eq!(selection(&app), ((6, 0), (6, 0)));
+
+    // 多处命中：从当前格起的第一处，回车到下一处、⇧回车回到上一处。
+    app.bars.find.input.set_text("城市");
+    app.bars.search.query = "城市".to_owned();
+    app.search_changed();
+    assert_eq!(selection(&app), ((6, 0), (6, 0)));
+    app.find_next(false);
+    assert_eq!(selection(&app), ((7, 0), (7, 0)));
+    app.find_next(true);
+    assert_eq!(selection(&app), ((6, 0), (6, 0)));
+
+    // 表头中的文字也能找到。
+    app.bars.find.input.set_text("销量");
+    app.bars.search.query = "销量".to_owned();
+    app.search_changed();
+    assert_eq!(selection(&app), ((0, 1), (0, 1)));
+
+    // 关闭查找条后表格查找不再活动，命中不再高亮。
+    app.close_search();
+    assert!(!app.table_find_active());
+    paint(&mut app);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn find_in_split_table_follows_the_focused_side() {
+    use winc_editor::PreviewMode;
+
+    let dir = search_folder("table-find-split");
+    let path = dir.join("data.csv");
+    std::fs::write(&path, "name,city\nAlice,Paris\nBob,Berlin\n").unwrap();
+    let mut app = app_with(&path, false);
+    app.set_preview_mode(PreviewMode::Split);
+    app.wait_for_tables();
+
+    // 分栏时键盘默认在左侧文字上：⌘F 查找文本，不是表格。
+    app.open_search(false);
+    assert!(!app.table_find_active());
+    app.close_search();
+
+    // 点一下表格，键盘交给表格：⌘F 查找单元格。
+    let at = cell_center(&app, 2, 1);
+    click(&mut app, at);
+    app.open_search(false);
+    assert!(app.table_find_active());
+    app.bars.find.input.set_text("paris");
+    app.bars.search.query = "paris".to_owned();
+    app.search_changed();
+    assert_eq!(selection(&app), ((1, 1), (1, 1)));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn damaged_workbooks_say_why() {
     let dir = search_folder("table-damaged");
     let path = dir.join("坏的.xlsx");
@@ -269,7 +342,7 @@ fn cells_are_selected_copied_and_merged_cells_read_in_full() {
     click(&mut app, at);
     assert_eq!(selection(&app), ((0, 1), (29, 1)));
     app.focus = Focus::Editor;
-    app.run_action(crate::keymap::Action::SelectAll);
+    app.run_action(winc_keymap::Action::SelectAll);
     assert_eq!(selection(&app), ((0, 0), (29, 3)));
     table_key(&mut app, Escape, false);
     assert_eq!(selection(&app), ((29, 3), (29, 3)));
@@ -293,6 +366,99 @@ fn cells_are_selected_copied_and_merged_cells_read_in_full() {
     let body = app.preview.table_layout.body;
     let shown = y - view.scroll.1 as f32;
     assert!(shown < body.bottom() && shown > body.y);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sqlite_database_opens_as_table_and_handles_invalid_file() {
+    let dir = search_folder("sqlite-preview");
+    let valid_path = dir.join("demo.sqlite");
+    // 最小 2 页 SQLite 3 数据库：第 1 页 sqlite_schema（表 items -> 第 2 页），第 2 页 1 行数据。
+    let mut db = vec![0u8; 1024];
+    db[0..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&512u16.to_be_bytes());
+    db[18] = 1;
+    db[19] = 1;
+    db[21] = 64;
+    db[22] = 32;
+    db[23] = 32;
+    db[28..32].copy_from_slice(&2u32.to_be_bytes());
+    db[56..60].copy_from_slice(&1u32.to_be_bytes());
+
+    let push_page = |buf: &mut [u8], header_off: usize, rowid: u8, record: &[u8]| {
+        buf[header_off] = 0x0D;
+        buf[header_off + 3..header_off + 5].copy_from_slice(&1u16.to_be_bytes());
+        let mut cell = Vec::with_capacity(record.len() + 2);
+        cell.push(record.len() as u8);
+        cell.push(rowid);
+        cell.extend_from_slice(record);
+        let at = 512 - cell.len();
+        buf[at..512].copy_from_slice(&cell);
+        buf[header_off + 5..header_off + 7].copy_from_slice(&(at as u16).to_be_bytes());
+        buf[header_off + 8..header_off + 10].copy_from_slice(&(at as u16).to_be_bytes());
+    };
+    let sql = b"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)";
+    let mut schema_rec = vec![7, 23, 23, 23, 1, (sql.len() * 2 + 13) as u8];
+    schema_rec[0] = schema_rec.len() as u8;
+    schema_rec.extend_from_slice(b"tableitemsitems");
+    schema_rec.push(2);
+    schema_rec.extend_from_slice(sql);
+    push_page(&mut db[0..512], 100, 1, &schema_rec);
+
+    // items 第 1 行：rowid=9，record=[NULL, "Winc"]
+    let mut row_rec = vec![3, 0, (4 * 2 + 13) as u8];
+    row_rec.extend_from_slice(b"Winc");
+    push_page(&mut db[512..1024], 0, 9, &row_rec);
+
+    std::fs::write(&valid_path, &db).unwrap();
+    let mut app = app_with(&valid_path, false);
+    app.wait_for_tables();
+    paint(&mut app);
+
+    let view = app.editor.active().unwrap().table.as_ref().unwrap();
+    let table = view.table().expect("sqlite table loaded");
+    assert_eq!(table.sheets.len(), 1);
+    assert_eq!(table.sheets[0].name, "items");
+    assert_eq!(
+        table.sheets[0]
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.type_name.as_str(), h.primary_key))
+            .collect::<Vec<_>>(),
+        [("id", "INTEGER", true), ("name", "TEXT", false)]
+    );
+    assert_eq!(table.sheets[0].row(0).collect::<Vec<_>>(), ["9", "Winc"]);
+
+    // 非 SQLite 的 .db 文件清晰报错而不崩溃。
+    let bad_path = dir.join("broken.db");
+    std::fs::write(&bad_path, b"not a sqlite file").unwrap();
+    app.open_path(&bad_path);
+    app.wait_for_tables();
+    paint(&mut app);
+    let view = app.editor.active().unwrap().table.as_ref().unwrap();
+    assert!(matches!(view.state, TableState::Failed(_)));
+
+    // 多表工作簿底栏左侧显示「全部表」列表图标，点击弹出菜单可切换工作表。
+    let multi_path = dir.join("multi.xlsx");
+    std::fs::write(&multi_path, workbook(5, "备注")).unwrap();
+    app.open_path(&multi_path);
+    app.wait_for_tables();
+    paint(&mut app);
+    let btn = app.preview.table_layout.sheets_btn;
+    assert!(btn.w > 0.0 && btn.h > 0.0, "multi-sheet list button shown");
+    click(&mut app, (btn.x + btn.w / 2.0, btn.y + btn.h / 2.0));
+    let menu = app
+        .overlays
+        .context_menu
+        .as_ref()
+        .expect("sheets menu opened");
+    assert_eq!(menu.entries.len(), 2);
+    app.run_menu_command(crate::app::input::context_menu::MenuCommand::ShowTableSheet(1));
+    assert_eq!(
+        app.editor.active().unwrap().table.as_ref().unwrap().sheet,
+        1
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

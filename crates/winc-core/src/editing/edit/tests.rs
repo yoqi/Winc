@@ -15,6 +15,7 @@ const OPTIONS: EditOptions<'static> = EditOptions {
     line_comment: Some("# "),
     block_comment: None,
     single_quote_string: true,
+    brackets: None,
 };
 
 fn run(
@@ -497,6 +498,24 @@ fn block_comment_wraps_and_unwraps_the_selection() {
     }
 }
 
+/// 制表符和空格混用时，注释前缀按显示列对齐，不插进缩进中间。
+#[test]
+fn line_comments_align_by_display_column() {
+    let options = EditOptions {
+        line_comment: Some("// "),
+        ..OPTIONS
+    };
+    let toggle = |text: &str| {
+        let end = Rope::from_str(text).len_chars();
+        run(text, Selection::new(0, end), |t, s| {
+            toggle_comment(t, s, &options)
+        })
+        .0
+    };
+    assert_eq!(toggle("\tfoo\n    bar"), "\t// foo\n    // bar");
+    assert_eq!(toggle("\t\tfoo\n    bar"), "\t// \tfoo\n    // bar");
+}
+
 #[test]
 fn consecutive_deletes_undo_as_one_unit() {
     let mut rope = Rope::from_str("abcdefghij\nxyz");
@@ -551,4 +570,126 @@ fn consecutive_deletes_undo_as_one_unit() {
     history.undo(&mut rope).unwrap();
     history.undo(&mut rope).unwrap();
     assert_eq!(rope.to_string(), "abcdefghij\nxyz");
+}
+
+/// 字符串与注释中的括号是普通文字，单独的引号字符不算字符串。
+#[test]
+fn newline_ignores_brackets_in_strings_and_comments() {
+    let options = EditOptions {
+        line_comment: Some("//"),
+        block_comment: Some(("/*", "*/")),
+        single_quote_string: false,
+        ..OPTIONS
+    };
+    // `|` 是光标的位置。
+    let enter = |line: &str| {
+        let at = line.find('|').unwrap();
+        let text = line.replacen('|', "", 1);
+        run(&text, Selection::point(at), |t, s| {
+            Some(newline(t, s, &options))
+        })
+        .0
+    };
+    assert_eq!(enter("let s = \"{|}\";"), "let s = \"{\n}\";");
+    assert_eq!(enter("foo(\"{|}\")"), "foo(\"{\n}\")");
+    assert_eq!(enter("// {|"), "// {\n");
+    assert_eq!(enter("/* { */|"), "/* { */\n");
+    assert_eq!(enter("foo(a, // {|"), "foo(a, // {\n    ");
+    assert_eq!(enter("if x {|}"), "if x {\n    \n}");
+    assert_eq!(enter("if c == '\"' {|}"), "if c == '\"' {\n    \n}");
+    assert_eq!(
+        enter("if c == '\"' {| return \"hi\"; }"),
+        "if c == '\"' {\n     return \"hi\"; }"
+    );
+    assert_eq!(
+        enter(r"if (/^\//.test(x)) {|"),
+        "if (/^\\//.test(x)) {\n    "
+    );
+    // JSX/TSX 等带 `tag_indent` 的语言，字符串或注释内的标签不触发额外缩进。
+    let mut jsx = options;
+    jsx.tag_indent = true;
+    let enter_jsx = |line: &str| {
+        let at = line.find('|').unwrap();
+        let text = line.replacen('|', "", 1);
+        run(&text, Selection::point(at), |t, s| {
+            Some(newline(t, s, &jsx))
+        })
+        .0
+    };
+    assert_eq!(enter_jsx("\"<div>|\""), "\"<div>\n\"");
+    assert_eq!(enter_jsx("// <div>|"), "// <div>\n");
+    assert_eq!(enter_jsx("<div>|"), "<div>\n    ");
+}
+
+#[test]
+fn tab_aligns_to_block_indent_at_line_start() {
+    let tab = |text: &str, sel: Selection, opts: &EditOptions<'_>| {
+        run(text, sel, |t, s| Some(indent(t, s, opts)))
+    };
+    let code = "function run(ready) {\n    if (ready) {\n\n    }\n}\n";
+    let line3 = "function run(ready) {\n    if (ready) {\n".len();
+
+    // 空行行首按一次 Tab 直接对齐到 8 格，再按一次恢复逐级缩进（12 格）。
+    let (out, after, _) = tab(code, Selection::point(line3), &OPTIONS);
+    assert_eq!(
+        out,
+        "function run(ready) {\n    if (ready) {\n        \n    }\n}\n"
+    );
+    assert_eq!(after, Selection::point(line3 + 8));
+
+    let (out2, after2, _) = tab(&out, after, &OPTIONS);
+    assert_eq!(
+        out2,
+        "function run(ready) {\n    if (ready) {\n            \n    }\n}\n"
+    );
+    assert_eq!(after2, Selection::point(line3 + 12));
+
+    // 已有部分空格（2 格）按一次 Tab 补齐到 8 格。
+    let partial = "function run(ready) {\n    if (ready) {\n  \n    }\n}\n";
+    let (out, after, _) = tab(partial, Selection::point(line3 + 2), &OPTIONS);
+    assert_eq!(
+        out,
+        "function run(ready) {\n    if (ready) {\n        \n    }\n}\n"
+    );
+    assert_eq!(after, Selection::point(line3 + 8));
+
+    // 行首缩进不足的代码行一次补齐；已对齐的代码行在 col 0 按 Tab 仍正常加一级。
+    let under = "function run(ready) {\n    if (ready) {\n  foo();\n    }\n}\n";
+    let (out, after, _) = tab(under, Selection::point(line3), &OPTIONS);
+    assert_eq!(
+        out,
+        "function run(ready) {\n    if (ready) {\n        foo();\n    }\n}\n"
+    );
+    assert_eq!(after, Selection::point(line3 + 8));
+
+    let (out, _, _) = tab(&out, Selection::point(line3), &OPTIONS);
+    assert_eq!(
+        out,
+        "function run(ready) {\n    if (ready) {\n            foo();\n    }\n}\n"
+    );
+
+    // 右括号行对齐到块起始层级（4 格），不缩进到块内部（8 格）。
+    let closing = "function run(ready) {\n    if (ready) {\n}\n}\n";
+    let (out, after, _) = tab(closing, Selection::point(line3), &OPTIONS);
+    assert_eq!(out, "function run(ready) {\n    if (ready) {\n    }\n}\n");
+    assert_eq!(after, Selection::point(line3 + 4));
+
+    // 行内按 Tab 保持按制表位补齐。
+    let inline = "function run(ready) {\n    if (ready) {\n        foo()\n    }\n}\n";
+    let (out, _, _) = tab(inline, Selection::point(line3 + 12), &OPTIONS);
+    assert_eq!(
+        out,
+        "function run(ready) {\n    if (ready) {\n        foo(    )\n    }\n}\n"
+    );
+
+    // 制表符缩进模式下直接补齐两级制表符。
+    let tab_opts = EditOptions {
+        indent_unit: "\t",
+        ..OPTIONS
+    };
+    let tabs = "function run(ready) {\n\tif (ready) {\n\n\t}\n}\n";
+    let tab_line3 = "function run(ready) {\n\tif (ready) {\n".len();
+    let (out, after, _) = tab(tabs, Selection::point(tab_line3), &tab_opts);
+    assert_eq!(out, "function run(ready) {\n\tif (ready) {\n\t\t\n\t}\n}\n");
+    assert_eq!(after, Selection::point(tab_line3 + 2));
 }

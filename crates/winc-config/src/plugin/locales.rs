@@ -1,6 +1,7 @@
 //! 插件多语言翻译表的解析与清单引用替换。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use winc_i18n::{Locale, t};
 
@@ -51,41 +52,54 @@ impl LocaleTables {
     }
 
     fn chain(&self, locale: Locale) -> Vec<&LocaleTable> {
-        let exact = locale.tag();
-        let language = exact.split('-').next().unwrap_or(exact);
-        let mut seen = BTreeSet::new();
-        let mut chain = Vec::new();
-        for tag in [exact, language] {
-            if let Some((stored, table)) = self.tables.get_key_value(tag)
-                && seen.insert(stored.as_str())
-            {
-                chain.push(table);
-            }
-        }
-        // 同一语言的其他翻译表先取文字相同的，再取地区相同的，其余按标签顺序。
-        let mut related: Vec<(&String, &LocaleTable)> = (self.tables.iter())
-            .filter(|(tag, _)| tag.split('-').next() == Some(language))
-            .collect();
-        related.sort_by_key(|(tag, _)| {
-            (
-                script_of(tag) != script_of(exact),
-                region_of(tag) != region_of(exact),
-            )
-        });
-        for (tag, table) in related {
-            if seen.insert(tag.as_str()) {
-                chain.push(table);
-            }
-        }
-        for tag in ["en-US", "en"] {
-            if let Some((stored, table)) = self.tables.get_key_value(tag)
-                && seen.insert(stored.as_str())
-            {
-                chain.push(table);
-            }
-        }
-        chain
+        let tags = self.tables.keys().map(String::as_str);
+        fallback_tags(tags, locale)
+            .into_iter()
+            .filter_map(|tag| self.tables.get(tag))
+            .collect()
     }
+}
+
+/// 按界面语言 `locale` 的回退顺序排列规范化后的语言标签 `tags`。
+///
+/// 顺序为与界面语言完全相同的标签、仅主语言的标签、同一语言的其他标签（先取文字相同的，
+/// 再取地区相同的，其余按标签顺序），最后是 `en-US` 与 `en`。其他语言的标签不在结果中，
+/// 重复的标签只保留一次。
+pub fn fallback_tags<'a>(tags: impl IntoIterator<Item = &'a str>, locale: Locale) -> Vec<&'a str> {
+    let tags: BTreeSet<&str> = tags.into_iter().collect();
+    let exact = locale.tag();
+    let language = exact.split('-').next().unwrap_or(exact);
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    for tag in [exact, language] {
+        if let Some(stored) = tags.get(tag)
+            && seen.insert(*stored)
+        {
+            order.push(*stored);
+        }
+    }
+    let mut related: Vec<&str> = (tags.iter().copied())
+        .filter(|tag| tag.split('-').next() == Some(language))
+        .collect();
+    related.sort_by_key(|tag| {
+        (
+            script_of(tag) != script_of(exact),
+            region_of(tag) != region_of(exact),
+        )
+    });
+    for tag in related {
+        if seen.insert(tag) {
+            order.push(tag);
+        }
+    }
+    for tag in ["en-US", "en"] {
+        if let Some(stored) = tags.get(tag)
+            && seen.insert(*stored)
+        {
+            order.push(*stored);
+        }
+    }
+    order
 }
 
 /// 返回规范化标签的文字。没有写出文字时，中文按地区推断为简体或繁体，其他语言返回 `None`。
@@ -242,13 +256,17 @@ pub(super) fn apply(plugin: &mut Plugin, locales: &LocaleTables, locale: Locale)
     resolve(&mut plugin.name, REQUIRED, problems);
     resolve(&mut plugin.description, None, problems);
     let message = Some(MAX_REQUIREMENT_MESSAGE_CHARS);
-    let own = plugin
-        .commands
-        .iter_mut()
-        .flat_map(|command| &mut command.requires);
+    let accepts = plugin.pickers.iter_mut().flat_map(|p| &mut p.accept);
+    let own = (plugin.commands.iter_mut().chain(accepts)).flat_map(|command| &mut command.requires);
     for requirement in plugin.requires.iter_mut().chain(own) {
         if let Some(text) = &mut requirement.message {
             resolve(text, message, problems);
+        }
+    }
+    let servers = plugin.language_servers.iter_mut();
+    for server in servers.filter_map(|tool| tool.server.as_mut()) {
+        for text in Arc::make_mut(server).texts() {
+            resolve(text, REQUIRED, problems);
         }
     }
     for setting in &mut plugin.settings {
@@ -275,6 +293,15 @@ pub(super) fn apply(plugin: &mut Plugin, locales: &LocaleTables, locale: Locale)
             resolve(confirm, Some(MAX_CONFIRM_CHARS), problems);
         }
     }
+    for picker in &mut plugin.pickers {
+        resolve(&mut picker.title, REQUIRED, problems);
+        for command in picker.commands.iter_mut().chain(&mut picker.accept) {
+            command.run.name.clone_from(&picker.title);
+            if let Some(confirm) = &mut command.confirm {
+                resolve(confirm, Some(MAX_CONFIRM_CHARS), problems);
+            }
+        }
+    }
     for menu in &mut plugin.menus {
         if let Some(title) = &mut menu.title {
             resolve(title, REQUIRED, problems);
@@ -282,6 +309,9 @@ pub(super) fn apply(plugin: &mut Plugin, locales: &LocaleTables, locale: Locale)
     }
     for button in &mut plugin.buttons {
         resolve(&mut button.title, REQUIRED, problems);
+    }
+    for page in &mut plugin.pages {
+        resolve(&mut page.title, REQUIRED, problems);
     }
     for dialog in &mut plugin.dialogs {
         resolve(&mut dialog.title, REQUIRED, problems);

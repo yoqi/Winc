@@ -23,40 +23,41 @@ impl App {
             return;
         };
         let row = view.row_of(side, line);
-        let cell = self.diff_cell_at(view, side, row, x);
+        let scroll = self.editor.documents[index].scroll_x;
+        let origin = self.diff_parts(view).panes[side].text.x + DIFF_TEXT_PAD - scroll;
+        let units = self.metrics.text_x(origin).units(x);
         let source = view
-            .new
-            .path
-            .clone()
-            .filter(|_| side == RIGHT)
+            .editable_path(side)
+            .map(Path::to_owned)
             .and_then(|path| self.diff_source(&path, false));
         if let Some(source) = source {
             let tab_width = self.editor.active_tab_width();
             let doc = &mut self.editor.documents[source];
-            let col = doc.cell_to_col(line, cell, tab_width);
+            let line = line.min(doc.text().line_count().saturating_sub(1));
+            let col = doc.x_to_col(line, units, tab_width);
             let pos = doc.text().line_col_to_pos(line, col);
             doc.collapse_selections();
-            doc.selection = Selection::point(pos);
+            doc.selection =
+                Selection::point(winc_core::movement::snap_to_grapheme(doc.text(), pos));
             doc.goal_cell = None;
         }
         let read = source
             .is_none()
-            .then(|| self.diff_read_pos(side, line, cell))
+            .then(|| self.diff_read_pos(side, line, units))
             .flatten();
         let doc = &mut self.editor.documents[index];
         let Some(view) = doc.diff.as_deref_mut() else {
             return;
         };
-        view.editing = source.is_some();
+        view.editing = source.map(|_| side);
         view.read_selection = read.map(|pos| ReadSelection {
             side,
             range: (pos, pos),
         });
-        let share = self.diff.split_share;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell, share);
-        let visible = f64::from(parts.body.h / self.fonts.line_height);
+        let visible =
+            f64::from(diff_body_height(self.layout.editor, view) / self.fonts.line_height);
         let row = row as f64;
-        let top = if view.is_unified() {
+        let top = if view.shares_scroll() {
             view.pos_of(side, row) - depth
         } else {
             view.pos_of_top(side, (row - depth).max(0.0), visible)
@@ -77,17 +78,16 @@ impl App {
         if self.config.sticky_scroll == Some(false) {
             return 0.0;
         }
-        let tab_width = self.editor.tab_width;
+        let tab_width = self.editor.active_tab_width();
         let lh = self.fonts.line_height;
         let editor = self.layout.editor;
-        let cell = self.metrics.cell;
         let Some(view) = self.editor.documents[index].diff.as_deref_mut() else {
             return 0.0;
         };
         if view.collapses() {
             return 0.0;
         }
-        let body = diff_parts(editor, view, cell, self.diff.split_share).body.h / lh;
+        let body = diff_body_height(editor, view) / lh;
         let max = sticky_limit(body as usize);
         let own = view.side_mut(side).scope_depth(line, tab_width).min(max);
         if view.is_unified() {
@@ -95,11 +95,25 @@ impl App {
         }
         let other = if side == LEFT { RIGHT } else { LEFT };
         let visible = f64::from(body);
-        let row = view.row_of(side, line) as f64 - own as f64;
-        let top = view.side_scroll(other, view.pos_of_top(side, row.max(0.0), visible), visible);
-        let beside = view.line_at(other, (top + own as f64).floor() as usize);
+        let row = view.row_of(side, line) as f64;
+        let beside = if view.is_aligned() {
+            view.row_at(other, view.pos_of(side, row))
+        } else {
+            let top = view.pos_of_top(side, (row - own as f64).max(0.0), visible);
+            view.side_scroll(other, top, visible) + own as f64
+        };
+        let beside = view.line_at(other, beside.floor() as usize);
         let deeper = beside.map_or(0, |l| view.side_mut(other).scope_depth(l, tab_width));
         own.max(deeper.min(max)) as f64
+    }
+
+    /// 刚打开的差异标签 `index` 滚动到第一处改动。固定在顶部的行按版面计算，因此在重新排版之后
+    /// 调用。
+    pub(in crate::app) fn show_first_hunk(&mut self, index: usize) {
+        if let Some(top) = self.diff_hunk_scroll(index, 0) {
+            set_scroll_line(&mut self.editor.documents[index], top);
+        }
+        self.clamp_scroll();
     }
 
     /// 返回标签 `index` 中的差异跳转到第 `hunk` 段改动时的滚动位置；没有这段改动时为 `None`。

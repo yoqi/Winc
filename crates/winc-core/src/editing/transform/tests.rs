@@ -26,6 +26,26 @@ fn run(
 }
 
 #[test]
+fn toggle_case_switches_selection_or_word_between_upper_and_lower() {
+    let toggle = |t: &Rope, s| change_case(t, s, Case::Toggle);
+    // 选中含小写字母的文本 -> 全大写；再切换 -> 全小写。
+    let (out, sel) = run("hello World!", Selection::new(0, 11), toggle).unwrap();
+    assert_eq!(out, "HELLO WORLD!");
+    assert_eq!(sel, Selection::new(0, 11));
+    let (out, _) = run(&out, sel, toggle).unwrap();
+    assert_eq!(out, "hello world!");
+    // 未选中时切换光标所在的词，光标留在原位。
+    let (out, sel) = run("let camelCase = 1;", Selection::point(7), toggle).unwrap();
+    assert_eq!(out, "let CAMELCASE = 1;");
+    assert_eq!(sel, Selection::point(7));
+    let (out, sel) = run(&out, sel, toggle).unwrap();
+    assert_eq!(out, "let camelcase = 1;");
+    assert_eq!(sel, Selection::point(7));
+    // 无大小写区分的文本不产生事务。
+    assert!(run("12345", Selection::point(2), toggle).is_none());
+}
+
+#[test]
 fn sorting_sorts_the_selected_lines_or_the_whole_file() {
     let sort = |t: &Rope, s| sort_lines(t, s, false);
     // 选区在一行之内：排整个文件，末尾的空行不动；比较时忽略大小写，相同时小写在前。
@@ -53,6 +73,31 @@ fn sorting_sorts_the_selected_lines_or_the_whole_file() {
     assert_eq!(sel, Selection::point(4));
     let (_, sel) = run("bbb\na\n", Selection::point(3), sort).unwrap();
     assert_eq!(sel, Selection::point(1), "列超过新行的长度时停在行尾");
+}
+
+#[test]
+fn removing_lines_keeps_line_endings_and_the_final_newline_state() {
+    let dups = remove_duplicate_lines;
+    let blanks = remove_blank_lines;
+    // 选区在一行之内：处理整个文件，CRLF 保留，末尾的换行符不是空行。
+    let (out, sel) = run("a\r\nb\r\na\r\nb\r\n", Selection::point(1), dups).unwrap();
+    assert_eq!(out, "a\r\nb\r\n");
+    assert_eq!(sel, Selection::point(1));
+    let (out, _) = run(" \r\na\r\n\t\r\nb\r\n\r\n", Selection::point(0), blanks).unwrap();
+    assert_eq!(out, "a\r\nb\r\n");
+    assert!(run("a\nb\n", Selection::point(0), blanks).is_none());
+    // 最后一行没有换行符：删掉它时前一行的换行符一并删去，文件末尾仍没有换行符。
+    let (out, _) = run("a\nb\na", Selection::point(0), dups).unwrap();
+    assert_eq!(out, "a\nb");
+    let (out, _) = run("a\n\n  ", Selection::point(0), blanks).unwrap();
+    assert_eq!(out, "a");
+    // 选区覆盖多行：只处理选中的行，选区端点落在有效位置。
+    let (out, sel) = run("x\nx\n\n\nx\n", Selection::new(2, 6), dups).unwrap();
+    assert_eq!(out, "x\nx\n\nx\n");
+    assert_eq!(sel, Selection::new(2, 5));
+    let (out, sel) = run("x\nx\n\n\nx\n", Selection::new(2, 6), blanks).unwrap();
+    assert_eq!(out, "x\nx\nx\n");
+    assert_eq!(sel, Selection::new(2, 4));
 }
 
 #[test]
@@ -115,13 +160,53 @@ fn expanding_through_deep_nesting_shares_one_budget() {
     let text = Rope::from_str(&format!("({}{}Z)", "(".repeat(n), ")".repeat(n)));
     // 选区从最内层括号之间到 `Z` 之后：内层的每一对都在选区里结束，要一层层向外找。
     let sel = Selection::new(n + 1, 2 * n + 2);
-    let grown = expand_selection(&text, sel).unwrap();
+    let grown = expand_selection(&text, sel, |_, _| false).unwrap();
     // 预算在找到最外层之前耗尽：直接扩大到整行，不选最外层括号内的内容。
     assert_eq!((grown.from(), grown.to()), (0, 2 * n + 3));
     // 层数少时找得到最外层，选中其中的内容。
     let text = Rope::from_str("(((()))Z)");
-    let wider = expand_selection(&text, Selection::new(4, 8)).unwrap();
+    let wider = expand_selection(&text, Selection::new(4, 8), |_, _| false).unwrap();
     assert_eq!((wider.from(), wider.to()), (1, 8));
+}
+
+/// 内层有未闭合的左括号时，跳过它继续找到外层配对的括号。
+#[test]
+fn expand_selection_skips_unmatched_inner_opener() {
+    let text = Rope::from_str("outer(a + [b)");
+    let word = expand_selection(&text, Selection::point(11), |_, _| false).unwrap();
+    assert_eq!((word.from(), word.to()), (11, 12));
+    let inner = expand_selection(&text, word, |_, _| false).unwrap();
+    assert_eq!((inner.from(), inner.to()), (6, 12));
+    let outer = expand_selection(&text, inner, |_, _| false).unwrap();
+    assert_eq!((outer.from(), outer.to()), (5, 13));
+}
+
+/// 字符串内的括号不与外面的括号配对，生命周期的单引号不算字符串。
+#[test]
+fn expand_selection_ignores_brackets_inside_strings() {
+    let steps = |line: &str, at| {
+        let text = Rope::from_str(line);
+        let mut sel = Selection::point(at);
+        let mut seen = Vec::new();
+        while let Some(wider) = expand_selection(&text, sel, |_, _| false) {
+            seen.push(text.slice(wider.range()).to_string());
+            sel = wider;
+        }
+        seen
+    };
+    let want = ["a", "a)b", "\"a)b\"", "(\"a)b\")", "fn(\"a)b\")"];
+    assert_eq!(steps("fn(\"a)b\")", 4), want);
+    assert_eq!(steps("call('x)y', c)", 12)[1], "'x)y', c");
+    assert_eq!(steps("\"f(a)\"", 3)[..3], ["a", "(a)", "f(a)"]);
+    let lifetimes = steps("f(x: &'a str, y: &'a str)", 9);
+    assert_eq!(lifetimes[1], "x: &'a str, y: &'a str");
+    let anon = steps("f(x: &'_ str, y: &'_ str)", 9);
+    assert_eq!(anon[1], "x: &'_ str, y: &'_ str");
+    // 单个生命周期后的双引号串与字符字面量仍正确识别。
+    let after_lifetime = steps("fn f(x: &'a str) { bar(\"a)b\"); }", 25);
+    assert_eq!(after_lifetime[..3], ["a", "a)b", "\"a)b\""]);
+    let with_char = steps("fn f<'a>(c: char) { if c == '\"' { call(); } }", 35);
+    assert!(with_char.iter().any(|s| s == " call(); "));
 }
 
 /// 按 `java.util.Properties` 读出的值（UTF-16 码元）；转义残缺或末尾是反斜杠时返回 `None`。

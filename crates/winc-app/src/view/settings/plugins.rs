@@ -1,5 +1,7 @@
-//! 已安装插件、插件设置和社区插件列表的绘制。
+//! 已安装插件、插件设置和插件列表的绘制。
 
+mod markdown;
+mod marketplace;
 mod provides;
 mod required;
 mod runs;
@@ -11,13 +13,16 @@ use winc_i18n::t;
 use super::{center, draw_button, draw_search_box, draw_switch, label, outline, two_lines};
 use crate::app::{App, Focus, MenuButton};
 use crate::icons;
-use crate::layout::{
-    CommunityView, PluginStarter, Setting, SettingRow, SettingsLayout, SettingsPart,
-    description_room, plugin_check_rect, plugin_detail_lines, plugin_doc_buttons,
-    plugin_header_menu_rect, plugin_menu_rect, plugin_row_menu_rect, plugin_search_rect,
-};
-use crate::theme::*;
 use crate::view::{ButtonRole, draw_action_button, ellipsize, ui_text, ui_text_small};
+use winc_layout::{
+    Setting, SettingRow, SettingsLayout, SettingsPart, description_room, plugin_check_rect,
+    plugin_detail_lines, plugin_doc_buttons, plugin_header_menu_rect, plugin_row_menu_rect,
+    plugin_search_rect,
+};
+use winc_theme::*;
+
+pub(crate) use markdown::CachedMdLayout;
+pub(super) use marketplace::{draw_split_body, draw_tab_bar};
 
 /// 绘制插件专用行，返回是否已由本函数处理。多选设置只由本函数绘制勾选框，名称与说明仍按普通
 /// 设置行绘制，因此返回 `false`。
@@ -30,15 +35,6 @@ pub(super) fn draw_plugin_row(
     match row.setting {
         Setting::Plugin(index) => draw_plugin(app, frame, row, index, clip),
         Setting::PluginHeader(index) => draw_plugin_header(app, frame, row, index, clip),
-        Setting::PluginsEmpty => {
-            let text = if app.settings.listed.plugin_filter.is_empty() {
-                app.plugin_catalog_problem()
-                    .unwrap_or_else(|| row.setting.label())
-            } else {
-                t!("settings-plugin-no-matches")
-            };
-            draw_muted(app, frame, row.row.inset(SETTINGS_INSET, 0.0), text, clip);
-        }
         Setting::PluginGlobalScope
         | Setting::PluginProject
         | Setting::PluginKeysNote(_)
@@ -64,49 +60,19 @@ pub(super) fn draw_plugin_row(
         Setting::PluginRun(plugin, run) => runs::draw_run(app, frame, row, (plugin, run), clip),
         Setting::PluginLog(plugin) => runs::draw_log(app, frame, row, plugin, clip),
         Setting::PluginShown(_, index) => shown::draw_shown(app, frame, row, index, clip),
+        Setting::PluginFilePage(_, index) => shown::draw_file_page(app, frame, row, index, clip),
         Setting::PluginDetails(index) => {
             if let Some(text) = app.settings.listed.plugin_detail_text.get(index) {
                 draw_details(app, frame, row.row, text, app.palette.text_muted, clip);
             }
         }
-        Setting::PluginUpdateAll => draw_update_all_row(app, frame, row, clip),
-        Setting::CommunityNotice => draw_details(
-            app,
-            frame,
-            row.row,
-            t!("settings-plugin-community-notice"),
-            app.palette.text_muted,
-            clip,
-        ),
-        Setting::CommunityRefresh => draw_community_refresh(app, frame, row, clip),
-        Setting::CommunityStatus => {
-            draw_status_row(app, frame, row, clip);
-        }
-        Setting::CommunityLoad => {
-            draw_action_button(
-                app,
-                frame,
-                row.control,
-                row.setting.label(),
-                ButtonRole::Normal,
-                true,
-                app.settings.hover == Some(SettingsPart::Action(row.setting)),
-            );
-        }
-        Setting::CommunityRetry => {
-            draw_retry_row(app, frame, row, clip);
-        }
-        Setting::CommunityPlugin(index) => {
-            draw_community_plugin(app, frame, row, index, clip);
-        }
-        Setting::PluginStarter(starter) => draw_starter(app, frame, row, starter, clip),
         Setting::PluginRememberedEmpty(_) => {
             draw_remembered_empty(app, frame, row, clip);
         }
         Setting::PluginRememberedValue(plugin, index) => {
             draw_remembered_value(app, frame, row, plugin, index, clip);
         }
-        Setting::PluginValue(_, _, winc_config::plugin::SettingType::Flags) => {
+        Setting::PluginValue(_, _, winc_config::plugin::SettingType::Flags, _) => {
             draw_plugin_checks(app, frame, row, clip);
             return false;
         }
@@ -131,7 +97,7 @@ fn draw_plugin_checks(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: 
             if focused == Some(index) {
                 let cy = rect.y + rect.h / 2.0;
                 let ring = Rect::new(rect.x - 1.0, cy - 7.0, 14.0, 14.0).inset(-2.0, -2.0);
-                outline(frame, app.palette.accent, ring, RADIUS_ROW + 2.0, clip);
+                outline(frame, app.palette.accent, ring, 5.0, clip);
             }
         }
     });
@@ -205,12 +171,7 @@ pub(super) fn draw_breadcrumb(
 ) {
     let p = &*app.palette;
     let header = layout.header;
-    let clip = Rect::new(
-        header.x,
-        header.y,
-        (layout.close.x - header.x).max(0.0),
-        header.h,
-    );
+    let clip = SettingsLayout::breadcrumb_clip(header, layout.close);
     let focused = app.settings.keyboard
         && app.focus == Focus::Settings
         && app.settings.selected == Setting::PluginBreadcrumb;
@@ -269,24 +230,38 @@ fn draw_plugin(app: &App, frame: &mut Frame<'_>, row: &SettingRow, index: usize,
     if let Some(rect) = update {
         let hovered = app.settings.hover == Some(SettingsPart::PluginUpdate(index));
         let text = t!("settings-plugin-update");
-        draw_action_button(app, frame, rect, text, ButtonRole::Normal, true, hovered);
+        let fill = p.accent.alpha(if hovered { 0.22 } else { 0.14 });
+        frame.rect_clipped(rect, RADIUS_ROW, fill, clip);
+        let tw = frame.measure(Font::ui(app.fonts.ui), text);
+        let tx = (center(rect).0 - tw / 2.0).round();
+        ui_text(frame, app, tx, rect, text, p.accent, clip.intersect(rect));
     }
     let name = ellipsize(frame, name, app.fonts.ui, room);
     ui_text(frame, app, x, top, &name, p.text, clip);
     let color = if warning { p.warning } else { p.text_muted };
-    let lines = crate::layout::wrap_text(detail, room, |s| {
+    let lines = winc_layout::wrap_text(detail, room, |s| {
         frame.measure(Font::ui(app.fonts.ui_small), s)
     });
     for (i, line) in lines.into_iter().enumerate() {
         let at = Rect::new(x, bottom.y + i as f32 * SETTINGS_DESC_LINE, room, bottom.h);
-        // 单独绘制分隔点，使它不受相邻文字的字形影响。
+        // 单独绘制分隔点，使它不受相邻文字的字形影响；含版本升级箭头（→）的片段用强调色突出。
         let mut left = x;
         for piece in line.split_inclusive('·') {
             if let Some(text) = piece.strip_suffix('·') {
-                left = ui_text_small(frame, app, left, at, text, color, clip);
+                let ink = if !warning && text.contains('→') {
+                    p.accent
+                } else {
+                    color
+                };
+                left = ui_text_small(frame, app, left, at, text, ink, clip);
                 left = ui_text_small(frame, app, left, at, "·", color, clip);
             } else {
-                ui_text_small(frame, app, left, at, piece, color, clip);
+                let ink = if !warning && piece.contains('→') {
+                    p.accent
+                } else {
+                    color
+                };
+                ui_text_small(frame, app, left, at, piece, ink, clip);
             }
         }
     }
@@ -294,63 +269,6 @@ fn draw_plugin(app: &App, frame: &mut Frame<'_>, row: &SettingRow, index: usize,
         draw_switch(app, frame, row, clip);
     }
     draw_plugin_menu(app, frame, index, plugin_row_menu_rect(row), clip);
-}
-
-/// 绘制没有安装插件时的一个入门操作：名称、说明与右侧的按钮。
-fn draw_starter(
-    app: &App,
-    frame: &mut Frame<'_>,
-    row: &SettingRow,
-    starter: PluginStarter,
-    clip: Rect,
-) {
-    let p = &*app.palette;
-    let x = row.row.x + SETTINGS_INSET;
-    let (top, bottom) = two_lines(Rect {
-        h: SETTINGS_ROW_TALL,
-        ..row.row
-    });
-    let room = description_room(row.row, row.control);
-    let name = ellipsize(frame, starter.label(), app.fonts.ui, room);
-    ui_text(frame, app, x, top, &name, p.text, clip);
-    let small = Font::ui(app.fonts.ui_small);
-    let lines = crate::layout::wrap_text(starter.description(), room, |s| frame.measure(small, s));
-    for (i, line) in lines.into_iter().enumerate() {
-        let at = Rect::new(x, bottom.y + i as f32 * SETTINGS_DESC_LINE, room, bottom.h);
-        ui_text_small(frame, app, x, at, line, p.text_muted, clip);
-    }
-    let hovered = app.settings.hover == Some(SettingsPart::Action(row.setting));
-    let role = ButtonRole::Normal;
-    draw_action_button(
-        app,
-        frame,
-        row.control,
-        starter.button(),
-        role,
-        true,
-        hovered,
-    );
-}
-
-/// 绘制插件列表顶部的可用更新数与「全部更新」按钮。
-fn draw_update_all_row(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
-    let count = app.settings.listed.plugin_update_count();
-    let room = description_room(row.row, row.control);
-    let text = t!("settings-plugin-updates-available", count = count);
-    let text = ellipsize(frame, &text, app.fonts.ui, room);
-    let x = row.row.x + SETTINGS_INSET;
-    ui_text(frame, app, x, row.row, &text, app.palette.text, clip);
-    let enabled = !app.plugin_update_all_running();
-    let hovered = enabled && app.settings.hover == Some(SettingsPart::Action(row.setting));
-    draw_action_button(
-        app,
-        frame,
-        row.control,
-        t!("settings-plugin-update-all"),
-        ButtonRole::Normal,
-        enabled,
-        hovered,
-    );
 }
 
 fn draw_plugin_menu(app: &App, frame: &mut Frame<'_>, index: usize, rect: Rect, clip: Rect) {
@@ -441,11 +359,6 @@ fn draw_plugin_header(
     draw_plugin_menu(app, frame, index, menu, clip);
 }
 
-fn draw_muted(app: &App, frame: &mut Frame<'_>, row: Rect, text: &str, clip: Rect) {
-    let text = ellipsize(frame, text, app.fonts.ui_small, row.w);
-    ui_text_small(frame, app, row.x, row, &text, app.palette.text_muted, clip);
-}
-
 fn draw_details(
     app: &App,
     frame: &mut Frame<'_>,
@@ -471,136 +384,16 @@ fn draw_details(
 
 fn draw_community_refresh(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
     let p = &*app.palette;
-    let enabled = !app.community_loading();
+    let loading = app.community_loading();
+    let enabled = !loading;
     let hovered = enabled && app.settings.hover == Some(SettingsPart::Action(row.setting));
     let color = if enabled { p.text_muted } else { p.text_dim };
     draw_button(frame, p, row.control, clip, hovered, false);
-    icons::refresh(frame, center(row.control), color, clip);
-}
-
-fn draw_status_row(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
-    let text = match &app.settings.listed.community {
-        CommunityView::Loading => t!("settings-plugin-community-loading"),
-        _ if !app.settings.listed.plugin_filter.is_empty() => t!("settings-plugin-no-matches"),
-        _ => t!("settings-plugin-community-empty"),
-    };
-    draw_muted(app, frame, row.row.inset(SETTINGS_INSET, 0.0), text, clip);
-}
-
-fn draw_retry_row(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
-    let p = &*app.palette;
-    let x = row.row.x + SETTINGS_INSET;
-    let (top, bottom) = two_lines(Rect {
-        h: SETTINGS_ROW_TALL,
-        ..row.row
-    });
-    let room = crate::layout::description_room(row.row, row.control);
-    icons::warning(frame, (x + 6.0, top.y + top.h / 2.0), p.warning, clip);
-    let heading = ellipsize(
-        frame,
-        t!("settings-plugin-error"),
-        app.fonts.ui,
-        (room - 18.0).max(0.0),
-    );
-    ui_text(frame, app, x + 18.0, top, &heading, p.warning, clip);
-    let message = match &app.settings.listed.community {
-        CommunityView::Error(message) => message.as_str(),
-        _ => "",
-    };
-    let lines = crate::layout::wrap_text(message, room, |text| {
-        frame.measure(Font::ui(app.fonts.ui_small), text)
-    });
-    for (i, line) in lines.into_iter().enumerate() {
-        let at = Rect::new(x, bottom.y + i as f32 * SETTINGS_DESC_LINE, room, bottom.h);
-        ui_text_small(frame, app, x, at, line, p.text_muted, clip);
+    if loading {
+        icons::refresh_turned(frame, center(row.control), icons::spin_turn(), color, clip);
+    } else {
+        icons::refresh(frame, center(row.control), color, clip);
     }
-    let hovered = app.settings.hover == Some(SettingsPart::Action(row.setting));
-    draw_action_button(
-        app,
-        frame,
-        row.control,
-        t!("settings-plugin-community-retry"),
-        ButtonRole::Normal,
-        true,
-        hovered,
-    );
-}
-
-fn draw_community_plugin(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    row: &SettingRow,
-    index: usize,
-    clip: Rect,
-) {
-    let Some(item) = (match &app.settings.listed.community {
-        CommunityView::Loaded(items) => items.get(index),
-        _ => None,
-    }) else {
-        return;
-    };
-    let p = &*app.palette;
-    let x = row.row.x + SETTINGS_INSET;
-    let (top, bottom) = two_lines(Rect {
-        h: SETTINGS_ROW_TALL,
-        ..row.row
-    });
-    let menu = plugin_menu_rect(row.control);
-    let room = crate::layout::description_room(row.row, menu);
-    let name = ellipsize(frame, &item.title, app.fonts.ui, room);
-    ui_text(frame, app, x, top, &name, p.text, clip);
-
-    let mut line_index = 0usize;
-    if !item.description.is_empty() {
-        let lines = crate::layout::wrap_text(&item.description, room, |text| {
-            frame.measure(Font::ui(app.fonts.ui_small), text)
-        });
-        for line in lines {
-            let at = Rect::new(
-                x,
-                bottom.y + line_index as f32 * SETTINGS_DESC_LINE,
-                room,
-                bottom.h,
-            );
-            ui_text_small(frame, app, x, at, line, p.text_muted, clip);
-            line_index += 1;
-        }
-    }
-
-    let meta_rect = Rect::new(
-        x,
-        bottom.y + line_index as f32 * SETTINGS_DESC_LINE,
-        room,
-        bottom.h,
-    );
-    let meta = ellipsize(frame, &item.meta, app.fonts.ui_small, room);
-    ui_text_small(frame, app, x, meta_rect, &meta, p.text_dim, clip);
-
-    if app.settings.hover == Some(SettingsPart::CommunityMenu(index)) {
-        frame.rect_clipped(menu, RADIUS_ROW, p.hover, clip);
-    }
-    icons::more(
-        frame,
-        (menu.x + menu.w / 2.0, menu.y + menu.h / 2.0),
-        p.text_muted,
-        clip,
-    );
-
-    let label = match (item.installed, item.update) {
-        (None, _) => t!("settings-plugin-community-install"),
-        (Some(_), true) => t!("settings-plugin-update"),
-        (Some(_), false) => t!("common-open"),
-    };
-    let hovered = app.settings.hover == Some(SettingsPart::Action(row.setting));
-    draw_action_button(
-        app,
-        frame,
-        row.control,
-        label,
-        ButtonRole::Normal,
-        true,
-        hovered,
-    );
 }
 
 fn draw_remembered_empty(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {

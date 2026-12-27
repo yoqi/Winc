@@ -14,8 +14,8 @@ use crate::app::git::form::{FormDialog, FormKind, FormPlan};
 use crate::app::git::question::{QuestionInput, QuestionValue, QuestionView};
 use crate::app::input::context_menu::{MenuButton, MenuCommand, MenuEntry, MenuTarget};
 use crate::app::status::breadcrumb::MENU_TITLE_INSET;
-use crate::app::{App, NoticeKind, StatusItem, TextField};
-use crate::layout::DialogPart;
+use crate::app::{App, BarButtonId, NoticeKind, TextField};
+use winc_layout::DialogPart;
 
 /// 转发对话框「正在转发」时 `FormDialog::running` 的取值：它不是 Git 操作的编号，只表示按钮
 /// 暂不可用。
@@ -32,19 +32,6 @@ fn remote_text(host: &str, port: u16) -> String {
 /// 本机一侧的地址：`localhost:5174`。
 fn local_text(local: u16) -> String {
     format!("localhost:{local}")
-}
-
-/// 读出对话框中填写的本机端口：1 到 65535 之间的数，空着时为 `Ok(None)`，其他写法为 `Err`。
-fn local_port(text: &str) -> Result<Option<u16>, ()> {
-    match text.trim() {
-        "" => Ok(None),
-        text => text
-            .parse()
-            .ok()
-            .filter(|&port| port > 0)
-            .map(Some)
-            .ok_or(()),
-    }
 }
 
 impl QuestionView {
@@ -102,7 +89,7 @@ impl App {
     pub(in crate::app) fn forward_port_plan(&self, dialog: &FormDialog) -> FormPlan {
         let remote = dialog.name.text().trim();
         let parsed = ForwardPort::parse(remote);
-        let local = local_port(dialog.second.text());
+        let local = super::parse_port(dialog.second.text());
         let (problem, problem_in) = if !remote.is_empty() && parsed.is_none() {
             (Some(t!("workspace-port-dialog-invalid-remote")), None)
         } else if local.is_err() {
@@ -132,7 +119,7 @@ impl App {
         };
         let (Some(port), Ok(local)) = (
             ForwardPort::parse(dialog.name.text()),
-            local_port(dialog.second.text()),
+            super::parse_port(dialog.second.text()),
         ) else {
             return;
         };
@@ -202,7 +189,7 @@ impl App {
                 } else {
                     let message = t!(
                         "terminal-port-forward-failed",
-                        host = target.as_str(),
+                        host = target.display_name(),
                         remote = remote,
                         error = error
                     );
@@ -246,12 +233,21 @@ impl App {
 
     /// 点击状态栏的远程按钮：打开着远端目录且连接可用时弹出转发的菜单，否则打开主机面板。
     pub(in crate::app) fn open_remote_status(&mut self) {
-        let Some(target) = self.port_host() else {
+        let button = BarButtonId::Builtin(winc_keymap::Action::RemoteConnect);
+        let Some(rect) = self.bar_button_rect(button) else {
             return self.open_remote_picker();
         };
-        let item = StatusItem::Remote;
-        let Some(&(rect, _)) = self.hits.status.iter().find(|&&(_, i)| i == item) else {
-            return;
+        self.open_remote_menu_at(MenuButton::Bar(button), rect);
+    }
+
+    /// 在状态栏区域 `rect` 处弹出远程菜单（端口转发 / 切换主机 / 断开连接），连接不可用时打开主机面板。
+    pub(in crate::app) fn open_remote_menu_at(
+        &mut self,
+        button: MenuButton,
+        rect: cpui_render::Rect,
+    ) {
+        let Some(target) = self.port_host() else {
+            return self.open_remote_picker();
         };
         let forwards = remote::port_forwards(&target);
         let pending = (self.remote.unrestored.iter())
@@ -259,11 +255,7 @@ impl App {
             .map(|(_, port)| port.clone())
             .collect();
         let at = (rect.x - MENU_TITLE_INSET, rect.y);
-        self.open_button_menu(
-            MenuButton::Status(item),
-            MenuTarget::Ports(target, forwards, pending),
-            at,
-        );
+        self.open_button_menu(button, MenuTarget::Ports(target, forwards, pending), at);
         // 窗口内的菜单附在状态栏上方，不遮挡状态栏。
         let bar = self.layout.status;
         self.align_popup(rect.x, Some((bar.y, bar.bottom())));
@@ -382,7 +374,7 @@ impl App {
                 self.flash(t!(
                     "workspace-port-forgotten",
                     remote = remote,
-                    host = target.as_str()
+                    host = target.display_name()
                 ));
             }
             _ => {}

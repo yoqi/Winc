@@ -76,9 +76,9 @@ impl App {
             return;
         };
         let track = list.track;
-        if let Some(thumb) = crate::layout::scrollbar_thumb(track, 0.0, content) {
+        if let Some(thumb) = winc_layout::scrollbar_thumb(track, 0.0, content) {
             let max = content - track.h;
-            let to = crate::layout::scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
+            let to = winc_layout::scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
             let first = (to / list.row).round() as isize;
             list.shift += first - list.first as isize;
             self.request_redraw();

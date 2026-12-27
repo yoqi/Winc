@@ -19,8 +19,8 @@ use winc_editor::{Command, EntryKind, segment_name};
 
 use crate::app::{App, Drag, Focus, ResultRow};
 use crate::field::{TextField, Unit};
-use crate::keymap::{self, Action, Context, Lookup, Os, Stroke};
-use crate::theme::KEYS_ROW;
+use winc_keymap::{Action, Context, Lookup, Os, Stroke};
+use winc_theme::KEYS_ROW;
 
 /// 文件树键入跳转的重置间隔（毫秒，取自调参）。
 ///
@@ -70,8 +70,17 @@ impl App {
     /// 处理顺序：取消文件树拖动、关闭「⋯」菜单、设置浮层（模态）、键位表中的快捷键，
     /// 最后按焦点分发。
     pub(in crate::app) fn on_key(&mut self, event: &KeyEvent) {
+        let composed = ime::composed_with_space(event, self.pointer.modifiers);
+        let event = composed.as_ref().unwrap_or(event);
         self.key_pressed(event);
+        self.sweep_ghost_text();
         self.settle_tree();
+        if self.plugins.is_some()
+            && event.state == ElementState::Pressed
+            && !matches!(event.logical_key, Key::Named(NamedKey::Escape))
+        {
+            self.keyboard_page_interaction();
+        }
     }
 
     /// [`Self::on_key`] 中按键本身的处理。
@@ -80,7 +89,15 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        if self.lsp_tip_key(event) {
+        self.clear_ime_empty_wait();
+        // 模态提示框先于下层的筛选、取色和拖动处理按键。
+        let altgr = self.types_altgr(event);
+        let cmd = self.command_held() && !altgr;
+        if self.alert_key(&event.logical_key, cmd) || self.lsp_tip_key(event) {
+            return;
+        }
+        if self.overlays.project_icon_dialog.is_some() {
+            self.project_icon_dialog_key(&event.logical_key);
             return;
         }
         if self.overlays.color_picker.is_some() {
@@ -96,28 +113,21 @@ impl App {
                 _ => {}
             }
         }
-        if event.logical_key == Key::Named(NamedKey::Escape) && self.close_log_refs_popover() {
+        // 对话框、设置、命令面板和菜单盖着完整引用弹窗时，Escape 先交给它们。
+        if event.logical_key == Key::Named(NamedKey::Escape)
+            && !self.overlays.has_dialog()
+            && !self.overlays.picker.open
+            && !self.settings.open
+            && self.popup().is_none()
+            && self.close_log_refs_popover()
+        {
             return;
         }
-        if self.preview.table_layout.filter_popover.is_some() {
-            let m = self.pointer.modifiers;
-            let cmd = if cfg!(target_os = "macos") {
-                m.super_key()
-            } else {
-                m.control_key()
-            };
-            if self.table_filter_key(&event.logical_key, cmd) {
-                return;
-            }
+        if self.table_filter_takes_input() && self.table_filter_key(&event.logical_key, cmd) {
+            return;
         }
         self.dismiss_hover_card();
 
-        let m = self.pointer.modifiers;
-        let cmd = if cfg!(target_os = "macos") {
-            m.super_key()
-        } else {
-            m.control_key()
-        };
         let base = self.key_base(event);
         let stroke = self.stroke_of(
             &event.logical_key,
@@ -141,9 +151,25 @@ impl App {
             return;
         }
         if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.commit_dragging().is_some()
+        {
+            self.cancel_commit_drag();
+            return;
+        }
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
             && self.pointer.drag == Drag::MarkdownBlock
         {
             self.cancel_markdown_block_drag();
+            return;
+        }
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.tab_dragging() {
+            self.cancel_tab_drag();
+            return;
+        }
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.dragged_terminal_id().is_some()
+        {
+            self.cancel_terminal_tab_drag();
             return;
         }
 
@@ -155,8 +181,7 @@ impl App {
             self.dismiss_hint();
             self.dismiss_lsp_hover();
         }
-        // 窗口内的提示框、菜单打开时，按键只给它们。
-        if self.alert_key(&event.logical_key, cmd) || self.popup_key(event) {
+        if self.popup_key(event) {
             return;
         }
         // 就地重命名时回车确认、`Esc` 取消，先于 Vim 层和键位表。
@@ -172,22 +197,17 @@ impl App {
             self.on_key_plugin_input(event, &base, cmd);
             return;
         }
-        // 设置浮层是模态的：打开期间只处理它自己的按键，其他快捷键不会传到下层。
-        if self.settings.open {
-            self.on_key_settings(event, &base, cmd);
-            return;
-        }
-        // 新建工作树对话框也是模态窗口。
+        // 独立设置页上的表单优先接收按键，Esc 只取消当前操作。
         if self.overlays.form_dialog.is_some() {
             if self.picker_chooses_form_base() {
-                if cmd && base == "v" {
-                    self.paste();
-                } else {
-                    self.on_key_picker(event, &base, cmd);
-                }
+                self.on_key_picker(event, &base, cmd);
                 return;
             }
             self.on_key_dialog(event, &base, cmd);
+            return;
+        }
+        if self.settings.open {
+            self.on_key_settings(event, &base, cmd);
             return;
         }
 
@@ -201,20 +221,29 @@ impl App {
         // 链接地址的补全列表开着时，选择、写入和关掉列表的键先给它。
         if self.suggest_key(&event.logical_key)
             || matches!(event.logical_key, Key::Named(NamedKey::Escape))
-                && (self.escape_lsp_completion() || self.dismiss_lsp_signature())
+                && self.dismiss_editor_completion_on_escape()
         {
             return;
         }
+        // 幽灵文本可见时由编辑器接管 Tab 接受、Esc 取消。
+        if self.ghost_key(&event.logical_key) {
+            return;
+        }
+        self.code_editor_key(&event.logical_key, event.physical_key, altgr);
 
         // Vim 模式开启时，编辑区的按键先交给 Vim 层，列表中的移动按键换成方向键；Vim 层不处理
         // 的按键继续按原有的顺序处理。
         // 两步组合键的第二步仍由键位表处理；Vim 没有带 `Alt` 的命令，应用绑定的 `Alt` 组合归应用。
-        // 就地重命名期间按键照常输入，不交给 Vim 层。
+        // 就地重命名期间按键照常输入，不交给 Vim 层。插件预览中只有焦点所在的树形列表使用列表
+        // 按键。
+        let preview = self.preview_has_focus();
         if self.vim.is_some()
             && !self.lsp_renaming()
-            && self.pending_chord.is_none()
+            && self.input.pending_chord.is_none()
             && !self.alt_shortcut(event, &base)
-            && (self.vim_key_event(event) || self.vim_list_key(&event.logical_key, &base))
+            && (!preview && self.vim_key_event(event)
+                || (!preview || self.page_tree_focused())
+                    && self.vim_list_key(&event.logical_key, &base))
         {
             return;
         }
@@ -235,11 +264,16 @@ impl App {
         }
 
         match self.focus {
+            Focus::Editor if self.preview_has_focus() => {
+                self.page_key(&event.logical_key);
+            }
             Focus::Editor => self.on_key_editor(&EditorKey::of(event), cmd),
             Focus::Search | Focus::Replace => self.on_key_search(event, &base, cmd),
             Focus::Prompt => self.on_key_prompt(event, &base, cmd),
             Focus::Picker => self.on_key_picker(event, &base, cmd),
-            Focus::SearchDialog | Focus::SearchMask => self.on_key_search_dialog(event, &base, cmd),
+            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude => {
+                self.on_key_search_dialog(event, &base, cmd)
+            }
             Focus::SearchDock => self.on_key_search_dock(&event.logical_key),
             Focus::Setting
             | Focus::Settings
@@ -248,7 +282,7 @@ impl App {
             | Focus::PluginSearch
             | Focus::Dialog
             | Focus::PluginInput => {}
-            Focus::Tree => self.on_key_tree(&event.logical_key),
+            Focus::Tree => self.on_key_tree(&event.logical_key, altgr),
             Focus::TreeFilter => self.on_key_tree_filter(event, &base, cmd),
             Focus::GlobalQuery
             | Focus::GlobalReplace
@@ -262,11 +296,15 @@ impl App {
             Focus::GitPanel if self.log_active() => self.log_key(&event.logical_key),
             Focus::GitPanel => {}
             Focus::Terminal => self.on_key_terminal(event),
-            // 这两个输入框使用终端的键位表，Linux 的 Ctrl+V 留给终端中的程序、不在表中，在此处理。
-            Focus::TerminalFind | Focus::TerminalRename if cmd && base == "v" => self.paste(),
             Focus::TerminalFind => self.on_key_terminal_find(event, &base, cmd),
             Focus::TerminalRename => self.on_key_terminal_rename(event, &base, cmd),
             Focus::TabRename => self.on_key_tab_rename(event, &base, cmd),
+            Focus::PageField => self.on_key_page_field(event, &base, cmd),
+            Focus::SidebarPage => self.on_key_sidebar_page(event),
+            Focus::PanelPage => self.on_key_panel_page(event),
+            Focus::DockPage => self.on_key_dock_page(event),
+            Focus::SectionPage(doc) => self.on_key_section_page(doc, event),
+            Focus::Debug => {}
         }
     }
 
@@ -292,7 +330,7 @@ impl App {
         if is_modifier(key) && self.lsp_tip_held() {
             return true;
         }
-        if self.lsp_tip_selected() && self.pending_chord.is_none() {
+        if self.lsp_tip_selected() && self.input.pending_chord.is_none() {
             let copy = stroke.is_some_and(|stroke| {
                 matches!(self.lookup_shortcut(stroke, None), Lookup::Run(actions)
                     if actions.contains(&Action::Copy))
@@ -321,7 +359,7 @@ impl App {
             Focus::Tree => Context::Tree,
             Focus::CommitList => Context::Changes,
             // 对话框用搜索面板的键位：切换大小写、全字、正则。
-            Focus::SearchDialog | Focus::SearchMask => Context::Panel,
+            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude => Context::Panel,
             // 终端的查找框、标签上改名字的输入框也按终端的键位：`⌘W` 关的是终端标签，`⌘F` 回到
             // 终端的查找，不进入编辑区（编辑用的快捷键见 `run_action`，留给输入框）。
             Focus::Terminal | Focus::TerminalFind | Focus::TerminalRename => Context::Terminal,
@@ -331,10 +369,10 @@ impl App {
     }
 
     /// 按键 `event` 不含修饰键时输入的字符，快捷键和输入框里的组合键（Ctrl+V 等）按它识别；
-    /// 非拉丁字母的键盘上按住修饰键时换成美式键盘上的字符，见 [`keymap::base_of`]。
+    /// 非拉丁字母的键盘上按住修饰键时换成美式键盘上的字符，见 [`winc_keymap::base_of`]。
     pub(in crate::app) fn key_base(&self, event: &KeyEvent) -> String {
         let plain = event.key_without_modifiers();
-        keymap::base_of(&plain, event.physical_key, self.pointer.modifiers)
+        winc_keymap::base_of(&plain, event.physical_key, self.pointer.modifiers)
     }
 
     /// 将一次按键转换为 [`Stroke`]，参数含义见 [`Stroke::from_event`]。
@@ -348,10 +386,25 @@ impl App {
         location: KeyLocation,
     ) -> Option<Stroke> {
         let composing = !self.ime.preedit.is_empty() || !self.ime.field_preedit.is_empty();
-        if composing && *key == Key::Named(NamedKey::Process) {
+        let recording = self.settings.key_edit.is_some() || self.settings.recording;
+        if composing && !recording && *key == Key::Named(NamedKey::Process) {
             return None;
         }
         Stroke::from_event(key, base, physical, location, self.pointer.modifiers)
+    }
+
+    /// Windows 上按键 `event` 是否为以左侧的 `Ctrl`+`Alt` 代替 `AltGr` 键入的字符。没有绑定快捷键的
+    /// 这种组合按输入处理，两个修饰键不起作用。
+    ///
+    /// 只计入与不含修饰键时不同的可见字符，不区分二者的布局上的组合不算输入。
+    pub(in crate::app) fn types_altgr(&self, event: &KeyEvent) -> bool {
+        cfg!(windows)
+            && self.pointer.modifiers.control_key()
+            && self.pointer.modifiers.alt_key()
+            && event.text.as_deref().is_some_and(|text| {
+                !text.chars().any(char::is_control)
+                    && event.key_without_modifiers().to_text() != Some(text)
+            })
     }
 
     /// 按键 `event` 是否为应用在当前上下文中绑定的 `Alt` 组合；`Ctrl`+`Alt`（AltGr）不算。
@@ -376,14 +429,14 @@ impl App {
     ///
     /// 窗口失去焦点时调用：第二段不会再来，等待留到回来以后会吞掉第一次按键。
     pub(in crate::app) fn cancel_chord(&mut self) {
-        if self.pending_chord.take().is_some() {
+        if self.input.pending_chord.take().is_some() {
             self.request_redraw();
         }
     }
 
     /// 返回等待第二段的组合键中已按下的第一段；没有在等待时返回 `None`。
     pub(in crate::app) fn pending_stroke(&self) -> Option<Stroke> {
-        self.pending_chord.map(|chord| chord.first)
+        self.input.pending_chord.map(|chord| chord.first)
     }
 
     /// 等待第二段时状态栏显示的提示；没有在等待时返回 `None`。
@@ -396,7 +449,7 @@ impl App {
 
     /// 等待第二段超时时放弃等待，撤下提示；返回下一次需要检查的时刻，没有在等待时返回 `None`。
     pub(in crate::app) fn chord_tick(&mut self, now: Instant) -> Option<Instant> {
-        let until = self.pending_chord?.until;
+        let until = self.input.pending_chord?.until;
         if now < until {
             return Some(until);
         }
@@ -409,6 +462,7 @@ impl App {
     /// 点击、命令面板或菜单移走焦点后，后续按键属于新的位置，不再作为第二段。
     pub(in crate::app) fn drop_moved_chord(&mut self) {
         if self
+            .input
             .pending_chord
             .is_some_and(|chord| chord.focus != self.focus)
         {
@@ -421,25 +475,25 @@ impl App {
     /// 是快捷键则执行并返回 `true`；是两步组合键的第一步则等待第二步，同样返回 `true`。
     /// 不是快捷键时返回 `false`，按键交给焦点所在的部件。
     pub(in crate::app) fn on_shortcut(&mut self, stroke: Stroke) -> bool {
-        let table = keymap::current();
+        let table = winc_keymap::current();
 
         // 程序开始运行或输入策略改变后，旧的组合键等待不能继续截获程序输入。
         if self.focus == Focus::Terminal
-            && self.pending_chord.is_some()
+            && self.input.pending_chord.is_some()
             && (!self.terminal_at_prompt()
                 || self.config.terminal_application_priority == Some(true))
         {
             self.cancel_chord();
         }
 
-        if let Some(chord) = self.pending_chord.take() {
+        if let Some(chord) = self.input.pending_chord.take() {
             self.request_redraw();
             // 等待已经作废：这次按键按原来的含义处理。
             let first = chord.first;
             if !chord.holds(self.focus) {
                 return self.on_shortcut(stroke);
             }
-            if stroke.key == keymap::KeyCode::Escape {
+            if stroke.key == winc_keymap::KeyCode::Escape {
                 return true;
             }
             if let Some(key) = self.plugin_key(stroke, Some(first))
@@ -465,7 +519,7 @@ impl App {
         // 不移动，上下键仍然在列表里选文件。
         if self.focus == Focus::CommitList
             && (self.diff_active() || self.combined_active())
-            && let Lookup::Run(actions) = keymap::lookup(&table, stroke, None, Context::Editor)
+            && let Lookup::Run(actions) = winc_keymap::lookup(&table, stroke, None, Context::Editor)
             && let Some(&action) = actions.iter().find(|a| a.navigates_diff())
         {
             return self.run_action(action);
@@ -493,7 +547,7 @@ impl App {
                 // 操作，不在等待结束后再次出现。
                 self.status.message = None;
                 self.status.until = None;
-                self.pending_chord = Some(PendingChord::new(stroke, self.focus));
+                self.input.pending_chord = Some(PendingChord::new(stroke, self.focus));
                 // 第二段可能在下一帧之前到来，立即停用输入法（见 `update_ime_area`）。
                 self.update_ime_area();
                 self.request_redraw();
@@ -529,6 +583,9 @@ impl App {
             if !event.repeat {
                 self.setup_key(event.key);
             }
+            return;
+        }
+        if self.page_key(event.key) {
             return;
         }
         // 面板模式下日志在 Git 面板中，按键经 `Focus::GitPanel` 交给它。
@@ -616,7 +673,10 @@ impl App {
             // Markdown 源代码中列表项、引用续写记号（`App::source_markdown_enter`）。
             Key::Named(NamedKey::Enter) if !shift && self.source_markdown_enter() => return,
             Key::Named(NamedKey::Enter) => Command::Newline,
+            // Markdown 源代码中列表项的层级（`App::source_markdown_list_shift`）。
+            Key::Named(NamedKey::Tab) if self.source_markdown_list_shift(shift) => return,
             Key::Named(NamedKey::Tab) if shift => Command::Outdent,
+            Key::Named(NamedKey::Tab) if self.expand_snippet_prefix() => return,
             Key::Named(NamedKey::Tab) => Command::Indent,
             Key::Named(NamedKey::Backspace) => Command::Backspace { word },
             Key::Named(NamedKey::Delete) => Command::Delete { word },
@@ -753,7 +813,7 @@ impl App {
                 let page = self.search_dialog_page();
                 self.search_dialog_select(selected.saturating_sub(page));
             }
-            // `Tab` 在查询和文件掩码之间切换；掩码隐藏时先显示出来。
+            // `Tab` 在查询、文件掩码和「排除」之间依次切换，`⇧Tab` 反向。隐藏时先显示出来。
             Key::Named(NamedKey::Tab) => {
                 if !self.search_dialog.open {
                     return;
@@ -761,8 +821,14 @@ impl App {
                 if !self.search_dialog.mask_on {
                     return self.toggle_search_mask();
                 }
-                let focus = match self.focus {
-                    Focus::SearchDialog => Focus::SearchMask,
+                let shift = self.pointer.modifiers.shift_key();
+                let focus = match (self.focus, shift) {
+                    (Focus::SearchDialog, false) | (Focus::SearchExclude, true) => {
+                        Focus::SearchMask
+                    }
+                    (Focus::SearchDialog, true) | (Focus::SearchMask, false) => {
+                        Focus::SearchExclude
+                    }
                     _ => Focus::SearchDialog,
                 };
                 self.set_focus(focus);
@@ -952,14 +1018,10 @@ impl App {
 
     /// 处理对话框自身响应的按键（见 [`App::on_key_dialog`]）；按键须交给名称输入框时返回 `false`。
     pub(in crate::app) fn dialog_key(&mut self, key: &Key, base: &str, cmd: bool) -> bool {
-        let on_name = self.overlays.form_dialog.as_ref().is_none_or(|d| {
-            matches!(
-                d.focus,
-                crate::layout::DialogPart::Branch
-                    | crate::layout::DialogPart::Second
-                    | crate::layout::DialogPart::Third
-            )
-        });
+        if self.branch_suggestion_key(key) {
+            return true;
+        }
+        let on_name = self.dialog_text_focused();
         // 交互式变基的信息框是多行的：回车换行，⌘回车开始变基。
         let multiline = on_name
             && (self.overlays.form_dialog.as_ref())
@@ -980,14 +1042,7 @@ impl App {
             Key::Named(NamedKey::Enter) if on_name => self.submit_form_dialog(),
             Key::Named(NamedKey::Enter | NamedKey::Space) if !on_name => self.form_activate(),
             _ if !on_name => {}
-            _ if cmd && base == "v" => self.paste(),
-            _ => {
-                // 名称即将被修改，上一次提交失败的原因不再适用。
-                if let Some(dialog) = &mut self.overlays.form_dialog {
-                    dialog.error = None;
-                }
-                return false;
-            }
+            _ => return false,
         }
         true
     }
@@ -1009,7 +1064,6 @@ impl App {
             }
             Key::Named(NamedKey::Tab) => {}
             _ if cmd && matches!(base, "," | "w") => self.close_settings(),
-            _ if cmd && base == "v" => self.paste(),
             _ if cmd && base == "f" => {
                 self.settings.keys_query.select_all();
                 self.reset_blink();
@@ -1024,15 +1078,17 @@ impl App {
     /// 录制按键时，按键写入搜索框，`Esc` 停止录制；不录制时，`Esc` 先清空搜索框，搜索框为空时
     /// 关闭设置。「录制按键」的快捷键在两种状态下都用于开关录制。
     pub(in crate::app) fn keys_page_stroke(&mut self, stroke: Stroke) -> bool {
-        let action = match keymap::lookup(&keymap::current(), stroke, None, Context::Keys) {
+        let action = match winc_keymap::lookup(&winc_keymap::current(), stroke, None, Context::Keys)
+        {
             Lookup::Run(actions) => actions.first().copied(),
             _ => None,
         };
-        if action == Some(keymap::Action::RecordKeys) {
+        if action == Some(winc_keymap::Action::RecordKeys) {
             self.toggle_recording();
             return true;
         }
-        let escape = stroke.key == keymap::KeyCode::Escape && stroke.mods == keymap::Mods::NONE;
+        let escape =
+            stroke.key == winc_keymap::KeyCode::Escape && stroke.mods == winc_keymap::Mods::NONE;
         if self.settings.recording {
             if escape {
                 self.toggle_recording();
@@ -1075,8 +1131,16 @@ impl App {
                 return;
             }
             // 位置浮窗中 `⌘↩` 把列出的条目放进辅助栏，与在文件中查找的对话框相同。
-            Key::Named(NamedKey::Enter) if cmd && self.overlays.picker.places.is_some() => {
+            Key::Named(NamedKey::Enter) if cmd && self.overlays.picker.places().is_some() => {
                 self.pin_places();
+                return;
+            }
+            Key::Named(NamedKey::Enter) if self.overlays.picker.log_choices.is_some() => {
+                self.apply_log_choices();
+                return;
+            }
+            Key::Named(NamedKey::Tab) if self.overlays.picker.log_choices.is_some() => {
+                self.toggle_log_choice();
                 return;
             }
             Key::Named(NamedKey::Enter) => {
@@ -1115,7 +1179,7 @@ impl App {
     /// macOS：`⌥` 按词，`⌘←` / `⌘→` 到开头末尾，`⌘⌫` 删到开头；其他平台 `Ctrl` 按词。
     /// `Shift` 扩展选区。
     ///
-    /// `⌘V` 粘贴是全局快捷键，按焦点分派，见 `App::paste`。
+    /// `⌘V` 粘贴（Windows 和 Linux 上还有 `⇧Insert`）按焦点分派，见 `App::paste`。
     pub(in crate::app) fn on_key_field(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         let shift = self.pointer.modifiers.shift_key();
         let mac = cfg!(target_os = "macos");
@@ -1126,6 +1190,12 @@ impl App {
         } else {
             Unit::Char
         };
+
+        if (cmd && base == "v")
+            || (!mac && shift && event.logical_key == Key::Named(NamedKey::Insert))
+        {
+            return self.paste();
+        }
 
         if cmd {
             match base {
@@ -1226,7 +1296,7 @@ impl App {
                     && let Some(text) = &event.text
                     && !text.chars().any(char::is_control)
                 {
-                    self.edit_field(|f| f.insert(text));
+                    self.insert_field_text(text);
                 }
             }
         }
@@ -1238,13 +1308,13 @@ impl App {
     /// 按住 `⇧` 时均扩展选区；`←` `→` 折叠、展开或跳到上一级目录；键入字母、数字跳到名称以其
     /// 开头的行（见 [`TYPE_RESET`]）；`Esc` 先将多选收回为当前行，再次按下时回到编辑区。
     /// 打开、重命名、删除在键位表中定义。
-    pub(in crate::app) fn on_key_tree(&mut self, key: &Key) {
+    pub(in crate::app) fn on_key_tree(&mut self, key: &Key, altgr: bool) {
         let shift = self.pointer.modifiers.shift_key();
-        let plain = !(self.pointer.modifiers.super_key()
-            || self.pointer.modifiers.control_key()
-            || self.pointer.modifiers.alt_key());
+        let plain = !self.pointer.modifiers.super_key()
+            && (altgr
+                || !(self.pointer.modifiers.control_key() || self.pointer.modifiers.alt_key()));
         // 翻一屏移动的行数为可见整行数减一，翻页后原来的最后一行仍然可见。
-        let page = ((self.layout.tree.h / crate::theme::TREE_ROW).floor() as usize)
+        let page = ((self.layout.tree.h / winc_theme::TREE_ROW).floor() as usize)
             .saturating_sub(1)
             .max(1);
         let Some(ws) = &mut self.editor.workspace else {
@@ -1255,6 +1325,10 @@ impl App {
         let count = ws.rows().len();
 
         if count == 0 {
+            // 过滤后一行也没有时，`Esc` 同样关掉过滤框。
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.close_tree_filter();
+            }
             return;
         }
 

@@ -21,7 +21,7 @@ use winc_preview::markdown::{self, Markdown};
 use winc_preview::svg;
 
 use super::images::system_glyphs;
-use targets::{download, is_remote, load_downloaded};
+use targets::{download, is_remote, load_data_image, load_downloaded};
 pub(crate) use targets::{image_path, local_target, percent_decode};
 use winit::keyboard::{Key, NamedKey};
 
@@ -45,8 +45,10 @@ mod paste;
 pub(crate) mod resize;
 mod rule;
 mod scroll;
+mod selection;
 pub(crate) mod slash;
 pub(crate) mod suggest;
+mod table;
 mod targets;
 pub(crate) mod toolbar;
 mod viewer;
@@ -73,12 +75,13 @@ enum Done {
     ),
     /// docx、EPUB 文档、所依据的文档版本、转换并解析的结果或失败的原因。
     Converted(DocumentId, u64, Result<Converted, String>),
-    /// 图片（解析后的本地路径）、读取结果。
-    Loaded(PathBuf, Result<Arc<Picture>, String>),
-    /// 图片、按显示大小（物理像素）绘制的像素。
-    Drawn(PathBuf, Arc<Pixels>),
-    /// 图片、未能绘制的大小（物理像素）：重新读取图片失败。
-    Undrawn(PathBuf, (u32, u32)),
+    /// 请求时的图片版本（见 [`MarkdownPreview::images_version`]）、图片（解析后的本地路径）、
+    /// 读取结果。
+    Loaded(u64, PathBuf, Result<Arc<Picture>, String>),
+    /// 请求时的图片版本、图片、按显示大小（物理像素）绘制的像素。
+    Drawn(u64, PathBuf, Arc<Pixels>),
+    /// 请求时的图片版本、图片、未能绘制的大小（物理像素）：重新读取图片失败。
+    Undrawn(u64, PathBuf, (u32, u32)),
 }
 
 pub(crate) use winc_typeset::ImageSlot;
@@ -147,6 +150,27 @@ pub enum TocTarget {
     Heading(usize),
     /// 标题列表右上角的图钉：钉住后列表一直展开，再点一次取消。
     Pin,
+    /// 钉住目录的右边缘分隔线：拖动调整目录宽度，双击恢复自动宽度。
+    Divider,
+}
+
+/// 标题列表中文字不为空的一个标题。
+#[derive(Debug)]
+pub(crate) struct TocTitle {
+    pub(crate) level: u8,
+    /// 显示的文字，含编号。
+    pub(crate) text: String,
+    /// 所在顶层块的序号。
+    pub(crate) block: usize,
+}
+
+/// 标题列表的内容，按解析结果的序号和是否编号缓存。
+pub(crate) struct TocTitles {
+    pub(crate) serial: usize,
+    pub(crate) numbered: bool,
+    pub(crate) titles: Arc<[TocTitle]>,
+    /// 量过的标题数、字号、缩放比例，以及各行缩进与文字宽度之和的最大值。换字体时清除。
+    pub(crate) widest: Option<((usize, f32, f32), f32)>,
 }
 
 /// 当前标签的 Markdown 预览。
@@ -166,6 +190,8 @@ pub(crate) struct MarkdownPreview {
     pub area: cpui_render::Rect,
     /// 预览的文档；当前标签改变时重新开始。
     pub doc: Option<DocumentId>,
+    /// 已确认不在围栏内的行首（文档、版本、行号），连续编辑时从这里继续检查。
+    outside_fence: std::cell::Cell<Option<(DocumentId, u64, usize)>>,
     /// 最近一次解析的结果。
     pub parsed: Option<Arc<Markdown>>,
     /// `parsed` 的序号：每次换上新的解析结果或就地重新解析其中的块都加 1，排版据此判断结果
@@ -173,6 +199,8 @@ pub(crate) struct MarkdownPreview {
     pub(crate) parse_serial: usize,
     /// 标题编号和它所依据的解析结果的序号，见 [`App::heading_numbers`]。
     numbers: Option<(usize, Arc<markdown::numbers::HeadingNumbers>)>,
+    /// 标题列表中的标题，文字或编号的设置变化后重新整理。
+    pub(crate) toc_titles: Option<TocTitles>,
     /// LaTeX 原文各行在转换出的 Markdown 中的位置；Markdown 为 `None`。
     pub lines: Option<Arc<LineMap>>,
     /// 最新解析过的文档版本号（`revision`）。
@@ -214,8 +242,12 @@ pub(crate) struct MarkdownPreview {
     pub toggled: HashSet<u64>,
     /// 刚点击的折叠块标题的地址：只重排其所在的块。
     pub toggled_now: Option<String>,
-    /// 点击 `其他.md#标题` 打开的文档与目标标题：该文档排版完成后滚动到该标题。
-    pub pending_anchor: Option<(DocumentId, String)>,
+    /// 点击 `其他.md#标题` 打开的文档与目标标题：该文档排版完成后滚动到该标题。在同一文档内跳转
+    /// 时另有跳转前的阅读位置（见 [`App::markdown_top_line`]）。
+    pub pending_anchor: Option<(DocumentId, String, Option<f32>)>,
+    /// 后退、前进要回到的文档和阅读位置：排版完成后预览滚动到该处，见
+    /// [`App::scroll_to_pending_reading`]。
+    reading: Option<(DocumentId, f32)>,
     /// 最近一次横向滚动的表格：（顶层块序号，块中表格的序号），见 `view::markdown` 的
     /// `Laid::hscroll`。
     pub last_table: Option<(usize, usize)>,
@@ -252,12 +284,16 @@ pub(crate) struct MarkdownPreview {
     pub toc_current: Option<usize>,
     /// 展开的标题列表列出的一段，供滚轮滚动。
     pub toc_list: scroll::TocList,
+    /// 拖动钉住目录右边缘期间的临时宽度（逻辑像素）；未拖动时为 `None`，松开后写入状态文件。
+    pub toc_drag_width: Option<f32>,
+    /// 当前预览区域允许的钉住目录最大宽度（逻辑像素），由排版时按窗口与正文保底宽度算出。
+    pub toc_max_width: f32,
     /// 分帧排版的状态。
     pub catch_up: scroll::CatchUp,
     /// 点击过的标题在正文中的底色：标题的序号与淡出的时钟。
     pub toc_flash: Option<(usize, crate::app::animation::Clock)>,
-    /// 跳转到的脚注或脚注引用在正文中的底色：范围（上边缘和高度，相对内容顶部，逻辑像素）与
-    /// 淡出的时钟。
+    /// 跳转到的标题、脚注或脚注引用在正文中的底色：范围（上边缘和高度，相对内容顶部，逻辑像素）
+    /// 与淡出的时钟。
     pub anchor_flash: Option<((f32, f32), crate::app::animation::Clock)>,
     /// 全屏查看中的图；未打开全屏查看时为 `None`。
     pub diagram: Option<DiagramView>,
@@ -283,7 +319,9 @@ pub(crate) struct MarkdownPreview {
     pub find_doc: Option<winc_editor::Document>,
     /// `find_doc` 的装入次数：每次装入使用新的文档标识，原有的查找结果随之作废。
     find_serial: u64,
-    /// 分栏时上一次两侧对齐的状态：文档、源代码的滚动行、预览的总高度。
+    /// 查找匹配在滚动条上对应的内容位置。
+    find_marks: Option<scroll::FindMarks>,
+    /// 分栏时上一次两侧对齐的状态：文档、对齐到像素的源代码滚动行、预览高度与视口高度之差。
     ///
     /// 左侧滚动（滚轮、光标移出屏幕、输入）或预览重排后，下一帧按左侧重新对齐右侧；
     /// 在右侧滚动时直接对齐左侧，并记录该状态。
@@ -420,9 +458,11 @@ impl Default for MarkdownPreview {
         let (sender, receiver) = mpsc::channel();
         Self {
             doc: None,
+            outside_fence: Default::default(),
             parsed: None,
             parse_serial: 0,
             numbers: None,
+            toc_titles: None,
             lines: None,
             checked: None,
             pending: None,
@@ -443,6 +483,7 @@ impl Default for MarkdownPreview {
             toggled: HashSet::new(),
             toggled_now: None,
             pending_anchor: None,
+            reading: None,
             toc_fade: None,
             toc_rest: None,
             copied: None,
@@ -456,6 +497,8 @@ impl Default for MarkdownPreview {
             toc_picked: None,
             toc_current: None,
             toc_list: scroll::TocList::default(),
+            toc_drag_width: None,
+            toc_max_width: 0.0,
             catch_up: scroll::CatchUp::default(),
             toc_flash: None,
             anchor_flash: None,
@@ -470,6 +513,7 @@ impl Default for MarkdownPreview {
             menu_source: None,
             find_doc: None,
             find_serial: 0,
+            find_marks: None,
             synced: None,
             live_drag: None,
             goal: None,
@@ -537,17 +581,10 @@ impl MarkdownPreview {
         }
     }
 
-    /// 丢弃已读取的图片（联网设置改变时调用）：下次绘制时重新排版并重新读取。
-    pub fn forget_images(&mut self) {
-        self.images.clear();
-        self.urls.clear();
-        self.images_version += 1;
-    }
-
     /// 将预览切换为文档 `doc`（不再显示预览时为 `None`）。
     ///
     /// 释放上一个文档的解析结果、排版和图片，再次显示时重新解析和排版；滚动位置保留。约 1 MB 的
-    /// 文档，这些合计约 10 MB；单张解码后的图片最多约 26 MB（2560 × 2560 RGBA），
+    /// 文档，这些合计约 10 MB。单张解码后的图片最多约 64 MB（长截图），
     /// 网络图片再次预览时从磁盘缓存读取。
     fn reset(&mut self, doc: Option<DocumentId>) {
         self.leave_book();
@@ -555,6 +592,7 @@ impl MarkdownPreview {
         self.parsed = None;
         self.parse_serial = self.parse_serial.wrapping_add(1);
         self.numbers = None;
+        self.toc_titles = None;
         self.lines = None;
         self.checked = None;
         self.pending = None;
@@ -562,6 +600,7 @@ impl MarkdownPreview {
         self.layout = None;
         self.memo = Default::default();
         self.find_doc = None;
+        self.find_marks = None;
         self.motion = None;
         self.drag = drag::DragState::default();
         self.forget_images();
@@ -586,53 +625,6 @@ struct Fenced {
     empty: bool,
     /// 内容各行的行号。
     content: std::ops::Range<usize>,
-}
-
-/// 返回第 `line` 行末尾（换行符之前）的位置（字符偏移）。
-fn line_end(rope: &ropey::Rope, line: usize) -> usize {
-    let text = rope.line(line);
-    let ending = text
-        .chars_at(text.len_chars())
-        .reversed()
-        .take_while(|c| matches!(c, '\n' | '\r'))
-        .count();
-    rope.line_to_char(line) + text.len_chars() - ending
-}
-
-/// `lines` 中的各行结束后是否处于围栏代码块内。
-///
-/// 依据 `CommonMark` 统计开、闭围栏：行首最多 3 个空格，之后为至少 3 个反引号或波浪号；
-/// 闭围栏与开围栏字符相同、长度不短于开围栏，且其后没有其他字符。
-fn in_fence<'a>(lines: impl Iterator<Item = ropey::RopeSlice<'a>>) -> bool {
-    let mut open: Option<(u8, usize)> = None;
-    for line in lines {
-        // 一行在 rope 的同一块里时不复制。
-        let text = std::borrow::Cow::<str>::from(line);
-        let text = text.trim_end_matches(['\n', '\r']);
-        let trimmed = text.trim_start_matches(' ');
-        if text.len() - trimmed.len() > 3 {
-            continue;
-        }
-        let Some(&mark) = trimmed
-            .as_bytes()
-            .first()
-            .filter(|b| matches!(b, b'`' | b'~'))
-        else {
-            continue;
-        };
-        let run = trimmed.bytes().take_while(|&b| b == mark).count();
-        if run < 3 {
-            continue;
-        }
-        match open {
-            None if mark == b'~' || !trimmed[run..].contains('`') => open = Some((mark, run)),
-            Some((m, n)) if m == mark && run >= n && trimmed[run..].trim().is_empty() => {
-                open = None
-            }
-            _ => {}
-        }
-    }
-    open.is_some()
 }
 
 /// 返回当前标签的 Markdown 预览区域。不显示时返回 `None`。
@@ -696,6 +688,27 @@ impl App {
         if self.preview.markdown.doc != Some(id) {
             self.preview.markdown.reset(Some(id));
             self.keep_markdown_drag_current();
+        }
+        // Markdown 只看预览时沿用与 EPUB 相同的块级阅读位置记录，恢复会话后回到上次阅读处；
+        // 切回分栏时离开记录，避免与分栏的源码滚动同步互相覆盖。
+        if let Some(doc) = self.editor.active()
+            && doc.unsupported.is_none()
+            && doc.preview_kind() == Some(PreviewKind::Markdown)
+        {
+            if doc.preview_mode() == PreviewMode::Preview {
+                if !self.preview.markdown.book.tracking()
+                    && let Some(path) = doc.path.clone()
+                {
+                    let fresh = !self.preview.markdown.scrolls.contains_key(&id)
+                        && !matches!(
+                            self.preview.markdown.pending_anchor,
+                            Some((target, ..)) if target == id
+                        );
+                    self.begin_book(path, fresh);
+                }
+            } else if self.preview.markdown.book.tracking() {
+                self.preview.markdown.leave_book();
+            }
         }
         let options = self.markdown_options();
         let md = &mut self.preview.markdown;
@@ -797,14 +810,27 @@ impl App {
         // 只重新解析改动所在的块。绘制之前没有其他地方持有 `parsed`，就地修改不复制。
         if let (Some(parsed), Some(checked), Some(cost)) = (md.parsed.as_mut(), md.checked, md.cost)
             && let Some(edit) = doc.byte_edit_since(checked)
-            && Arc::make_mut(parsed).reparse_local(
+            && let Some(keep_sections) = Arc::make_mut(parsed).reparse_local(
                 (edit.old, edit.new),
                 (rope.len_bytes(), inline_bytes(rope.len_bytes(), cost)),
                 |at| rope.byte_to_line(at),
                 |range| rope.byte_slice(range).to_string(),
             )
         {
-            md.parse_serial = md.parse_serial.wrapping_add(1);
+            let previous = md.parse_serial;
+            md.parse_serial = previous.wrapping_add(1);
+            if keep_sections {
+                if let Some(laid) = &mut md.layout
+                    && laid.sections_source == previous
+                {
+                    laid.sections_source = md.parse_serial;
+                }
+                if let Some(toc) = &mut md.toc_titles
+                    && toc.serial == previous
+                {
+                    toc.serial = md.parse_serial;
+                }
+            }
             md.pending = None;
             md.checked = Some(revision);
             return true;
@@ -831,6 +857,15 @@ impl App {
         while let Ok(done) = self.preview.markdown.receiver.try_recv() {
             let md = &mut self.preview.markdown;
             match done {
+                // 请求之后图片已作废（切换了文档、重新转换或联网设置变化），同一路径可能对应
+                // 另一张图片，丢弃结果。
+                Done::Loaded(version, ..)
+                | Done::Drawn(version, ..)
+                | Done::Undrawn(version, ..)
+                    if version != md.images_version =>
+                {
+                    continue;
+                }
                 Done::Parsed(id, revision, parsed, cost, lines) => {
                     if md.doc != Some(id) || md.pending != Some(revision) {
                         continue;
@@ -877,8 +912,7 @@ impl App {
                         }
                     }
                 }
-                Done::Loaded(path, result) => {
-                    // 读取期间图片已作废（切换了文档或联网设置变化），丢弃结果。
+                Done::Loaded(_, path, result) => {
                     if !matches!(md.images.get(&path), Some(ImageSlot::Loading)) {
                         continue;
                     }
@@ -896,7 +930,7 @@ impl App {
                     md.images.insert(path.clone(), slot);
                     md.loaded.push(path);
                 }
-                Done::Drawn(path, drawn) => {
+                Done::Drawn(_, path, drawn) => {
                     if let Some(ImageSlot::Ready {
                         pixels, drawing, ..
                     }) = md.images.get_mut(&path)
@@ -908,10 +942,12 @@ impl App {
                         pixels.truncate(SIZES);
                     }
                 }
-                Done::Undrawn(path, size) => {
+                Done::Undrawn(_, path, size) => {
                     if let Some(ImageSlot::Ready { drawing, .. }) = md.images.get_mut(&path) {
                         drawing.retain(|&d| d != size);
                     }
+                    // 画面没有变化，等下一次重绘时再请求：为此重绘会立即再次请求，循环不止。
+                    continue;
                 }
             }
             changed = true;
@@ -934,6 +970,7 @@ impl App {
     /// 滚动到该标题。
     fn open_markdown_file(&mut self, path: &Path, url: &str, lsp_source: Option<LspSource>) {
         let source = self.editor.active().map(|d| (d.id, d.preview_mode()));
+        let from = self.markdown_top_line();
         let count = self.editor.documents.len();
         let anchor = url
             .split_once('#')
@@ -952,7 +989,10 @@ impl App {
             }
             match anchor {
                 Some(anchor) if shown_area(app).is_none() => drop(app.go_to_heading(&anchor)),
-                Some(anchor) => app.preview.markdown.pending_anchor = Some((id, anchor)),
+                Some(anchor) => {
+                    let from = from.filter(|_| source.is_some_and(|(source, _)| source == id));
+                    app.preview.markdown.pending_anchor = Some((id, anchor, from));
+                }
                 None => {}
             }
         });
@@ -999,6 +1039,18 @@ impl App {
             self.preview.markdown.selection = None;
             return false;
         }
+        self.scroll_markdown_key(key, cmd, area, true)
+    }
+
+    /// 以当前视口为基准用键盘滚动 Markdown 预览（↑↓、`PageUp`/`PageDown`、`Home`/`End`、
+    /// `⌘↑`/`⌘↓`，`allow_space` 为真时含空格翻页），不触发编辑态或光标显示。
+    pub(super) fn scroll_markdown_key(
+        &mut self,
+        key: &Key,
+        cmd: bool,
+        area: cpui_render::Rect,
+        allow_space: bool,
+    ) -> bool {
         let step = self.fonts.line_height * 2.0;
         let page = (area.h * 0.9).max(step);
         let back = self.pointer.modifiers.shift_key();
@@ -1012,10 +1064,10 @@ impl App {
             Key::Named(NamedKey::ArrowDown) => y + step,
             Key::Named(NamedKey::PageUp) => y - page,
             Key::Named(NamedKey::PageDown) => y + page,
-            Key::Named(NamedKey::Space) if back => y - page,
-            Key::Named(NamedKey::Space) => y + page,
-            Key::Character(c) if c == " " && back => y - page,
-            Key::Character(c) if c == " " => y + page,
+            Key::Named(NamedKey::Space) if allow_space && back => y - page,
+            Key::Named(NamedKey::Space) if allow_space => y + page,
+            Key::Character(c) if allow_space && c == " " && back => y - page,
+            Key::Character(c) if allow_space && c == " " => y + page,
             Key::Named(NamedKey::Home) => 0.0,
             Key::Named(NamedKey::End) => f32::MAX,
             _ => return false,
@@ -1090,287 +1142,6 @@ impl App {
         self.preview.markdown.motion = self.clock(duration).map(motion);
     }
 
-    /// 处理预览上的鼠标按下：获取焦点并从该处开始选择文字；双击选中一个词，按住 ⇧ 时扩展选区。
-    ///
-    /// 可编辑的预览中改为放置文档的光标，见 [`App::click_live`]。
-    pub(in crate::app) fn click_markdown(&mut self, x: f32, y: f32) {
-        self.set_focus(crate::app::Focus::Editor);
-        // 内容一栏两侧的空白：分栏时将键盘焦点交给预览，但不放置光标、不开始选择，保留已有选区。
-        if !crate::app::preview::markdown::laid::in_content(self, x, y) {
-            if !self.markdown_live() {
-                self.preview.markdown.focused = true;
-                self.request_redraw();
-            }
-            return;
-        }
-        if self.markdown_live() {
-            self.click_live(x, y);
-            return;
-        }
-        self.preview.markdown.focused = true;
-        self.request_redraw();
-        let Some(at) = crate::app::preview::markdown::laid::offset_at(self, x, y) else {
-            self.preview.markdown.selection = None;
-            return;
-        };
-        let count = self.click_count(x, y);
-        let shift = self.pointer.modifiers.shift_key();
-        let unit = self.markdown_unit(at, count);
-        self.preview.markdown.drag_unit = unit.map(|range| (count, range));
-        self.preview.markdown.selection = match self.preview.markdown.selection {
-            _ if count >= 2 => unit,
-            Some((anchor, _)) if shift => Some((anchor, at)),
-            _ => Some((at, at)),
-        };
-        self.pointer.drag = crate::app::Drag::MarkdownText;
-        // 分栏时源代码的光标移到点中的字上。随后输入的文字插入此处，焦点回到源代码。只看
-        // 预览时光标不可见，不移动。
-        if count == 1
-            && !shift
-            && shown_area(self).is_some_and(|a| a != self.layout.editor)
-            && let Some(source) = self.current_source_at(x, y)
-        {
-            self.place_caret_at_source(source);
-            // 预览不随左侧滚动：点中的字保持在鼠标下方。
-            if let (Some(laid), Some(doc)) =
-                (self.preview.markdown.layout.as_ref(), self.editor.active())
-            {
-                self.preview.markdown.synced = Some((doc.id, doc.scroll_line, laid.height()));
-            }
-        }
-    }
-
-    /// 文字光标在原文中的位置（字节偏移）；解析结果不是当前版本时为 `None`。
-    pub(crate) fn markdown_caret_source(&self) -> Option<usize> {
-        let doc = self.editor.active()?;
-        if self.preview.markdown.checked != Some(doc.revision) {
-            return None;
-        }
-        let rope = doc.text().rope()?;
-        Some(rope.char_to_byte(doc.selection.head.min(rope.len_chars())))
-    }
-
-    /// 返回预览上 `(x, y)` 处的字在原文中的位置（字节偏移）；解析结果不是当前版本时为 `None`
-    /// （刚输入的文字尚未解析，位置可能已错开）。
-    fn current_source_at(&self, x: f32, y: f32) -> Option<usize> {
-        let doc = self.editor.active()?;
-        // docx、LaTeX 的预览由转换得到，位置不对应文档中的文字。
-        let converted = doc.unsupported.is_some() || self.preview.markdown.lines.is_some();
-        if converted || self.preview.markdown.checked != Some(doc.revision) {
-            return None;
-        }
-        crate::app::preview::markdown::laid::source_at(self, x, y)
-    }
-
-    /// 将文字光标放到原文第 `source` 个字节处；光标所在行不可见时滚动到距顶部三分之一处。
-    fn place_caret_at_source(&mut self, source: usize) {
-        let Some(doc) = self.editor.active_mut() else {
-            return;
-        };
-        let Some(rope) = doc.text().rope() else {
-            return;
-        };
-        let pos = rope.byte_to_char(source.min(rope.len_bytes()));
-        doc.goal_cell = None;
-        doc.record_cursors();
-        doc.collapse_selections();
-        doc.selection = winc_core::Selection::point(pos);
-        let line = doc.text().pos_to_line_col(pos).0;
-        self.scroll_to_line(line, 1.0 / 3.0, true);
-        self.request_redraw();
-    }
-
-    /// 执行「在源代码中显示」：将光标放到右键点中的字在原文中的位置，键盘焦点回到文字；
-    /// 只看预览时改为分栏，预览保留在旁边。
-    pub(in crate::app) fn reveal_markdown_source(&mut self) {
-        let Some(source) = self.preview.markdown.menu_source.take() else {
-            return;
-        };
-        if self.editor.active().map(|d| d.preview_mode()) == Some(PreviewMode::Preview) {
-            self.set_preview_mode(PreviewMode::Split);
-        }
-        self.preview.markdown.focused = false;
-        self.set_focus(crate::app::Focus::Editor);
-        self.place_caret_at_source(source);
-    }
-
-    /// 处理预览上的右键点击，返回是否弹出预览菜单。
-    ///
-    /// 预览获得焦点，点击位置在选区外时取消选区。可编辑的预览中改为将文档的光标移到该处
-    /// （点在文档的选区内时不移动）。
-    pub(in crate::app) fn markdown_context_target(&mut self, x: f32, y: f32) -> bool {
-        let pictures = &self.hits.markdown_pictures;
-        let picture = (pictures.iter().rev()).find(|(r, _)| r.contains(x, y));
-        self.preview.markdown.menu_picture = picture.map(|(_, path)| path.clone());
-        let on_control = self
-            .markdown_link_at(x, y)
-            .is_some_and(|i| self.markdown_link_is_control(i));
-        if !self.preview.markdown.area.contains(x, y) || (on_control && picture.is_none()) {
-            return false;
-        }
-        self.set_focus(crate::app::Focus::Editor);
-        if self.markdown_live() {
-            self.preview.markdown.menu_image = self.image_at(x, y);
-            self.preview.markdown.menu_source =
-                crate::app::preview::markdown::laid::source_at(self, x, y);
-            if let Some(source) = self.preview.markdown.menu_source
-                && let Some(doc) = self.editor.active_mut()
-                && let Some(rope) = doc.text().rope()
-            {
-                let pos = rope.byte_to_char(source.min(rope.len_bytes()));
-                if !(doc.selection.from()..=doc.selection.to()).contains(&pos) {
-                    doc.selection = winc_core::Selection::point(pos);
-                    doc.goal_cell = None;
-                }
-            }
-            self.request_redraw();
-            return true;
-        }
-        self.preview.markdown.focused = true;
-        self.preview.markdown.menu_source = self.current_source_at(x, y);
-        let at = crate::app::preview::markdown::laid::offset_at(self, x, y);
-        let inside = self
-            .preview
-            .markdown
-            .selection
-            .zip(at)
-            .is_some_and(|((a, b), at)| (a.min(b)..=a.max(b)).contains(&at));
-        if !inside {
-            self.preview.markdown.selection = None;
-        }
-        self.request_redraw();
-        true
-    }
-
-    /// 返回连击 `count` 次时第 `at` 个字符处选中的范围：双击为词，三击为行；单击时为 `None`。
-    fn markdown_unit(&self, at: usize, count: u8) -> Option<(usize, usize)> {
-        match count {
-            2 => self.markdown_word(at),
-            3 => self.preview.markdown.layout.as_ref()?.line_range(at),
-            _ => None,
-        }
-    }
-
-    /// 返回双击处的词：连续的字母数字、连续的中日韩文字，或单个其他字符。
-    fn markdown_word(&self, at: usize) -> Option<(usize, usize)> {
-        let laid = self.preview.markdown.layout.as_ref()?;
-        const REACH: usize = 64;
-        let from = at.saturating_sub(REACH);
-        let text: Vec<char> = laid
-            .text(from, (at + REACH).min(laid.chars()))
-            .chars()
-            .collect();
-        let i = at - from;
-        let class = |c: char| {
-            if c.is_alphanumeric() && (c as u32) < 0x2E80 || c == '_' {
-                1
-            } else if c.is_alphanumeric() {
-                2
-            } else {
-                0
-            }
-        };
-        let kind = class(*text.get(i)?);
-        if kind == 0 {
-            return Some((at, at + 1));
-        }
-        let start = text[..i]
-            .iter()
-            .rposition(|&c| class(c) != kind)
-            .map_or(0, |p| p + 1);
-        let end = text[i..]
-            .iter()
-            .position(|&c| class(c) != kind)
-            .map_or(text.len(), |p| i + p);
-        Some((from + start, from + end))
-    }
-
-    /// 处理拖动选择文字：拖出上下边缘时随之滚动。
-    pub(in crate::app) fn drag_markdown(&mut self, x: f32, y: f32) {
-        let area = self.preview.markdown.area;
-        if y < area.y {
-            self.scroll_markdown((area.y - y).min(60.0));
-        } else if y > area.bottom() {
-            self.scroll_markdown(-(y - area.bottom()).min(60.0));
-        }
-        let y = y.clamp(area.y, (area.bottom() - 1.0).max(area.y));
-        if self.markdown_live() {
-            self.drag_live(x, y);
-            self.request_redraw();
-            return;
-        }
-        if let Some(at) = crate::app::preview::markdown::laid::offset_at(self, x, y)
-            && let Some((anchor, _)) = self.preview.markdown.selection
-        {
-            self.preview.markdown.selection = Some(match self.preview.markdown.drag_unit {
-                Some((count, (start, end))) => {
-                    let here = self.markdown_unit(at, count).unwrap_or((at, at));
-                    if here.0 < start {
-                        (end, here.0)
-                    } else {
-                        (start, here.1.max(end))
-                    }
-                }
-                None => (anchor, at),
-            });
-        }
-        self.request_redraw();
-    }
-
-    /// 返回预览中选中的文字；没有选中时返回 `None`。
-    pub(crate) fn markdown_selected_text(&self) -> Option<String> {
-        let (a, b) = self.preview.markdown.selection?;
-        let text = self
-            .preview
-            .markdown
-            .layout
-            .as_ref()?
-            .text(a.min(b), a.max(b));
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// 选中预览中的全部文字（⌘A）。
-    pub(crate) fn markdown_select_all(&mut self) {
-        let chars = self
-            .preview
-            .markdown
-            .layout
-            .as_ref()
-            .map_or(0, |l| l.chars());
-        self.preview.markdown.selection = Some((0, chars));
-        self.request_redraw();
-    }
-
-    /// 返回查找用的预览文字（见 [`MarkdownPreview::find_doc`]），尚未装入时立即装入。
-    ///
-    /// 尚未排版时返回 `None`。
-    pub(crate) fn markdown_find_doc(&mut self) -> Option<&winc_editor::Document> {
-        if self.preview.markdown.find_doc.is_none() {
-            let text = crate::app::preview::markdown::laid::full_text(self)?;
-            let md = &mut self.preview.markdown;
-            md.find_serial += 1;
-            // 与实际文档、差异所用的标识互不重叠。
-            let id = DocumentId(u64::MAX - 1 - md.find_serial);
-            md.find_doc = Some(winc_editor::Document::from_text(id, &text));
-        }
-        self.preview.markdown.find_doc.as_ref()
-    }
-
-    /// 选中预览中第 `from` 到 `to` 个字符（查找跳转到的匹配）并滚动使其可见：已在屏幕内时
-    /// 不滚动，否则滚动到距顶部三分之一屏处。
-    pub(crate) fn select_in_markdown(&mut self, from: usize, to: usize) {
-        self.preview.markdown.selection = Some((from, to));
-        if let Some(y) = crate::app::preview::markdown::laid::offset_top(self, from) {
-            let md = &mut self.preview.markdown;
-            let scroll = md.scroll();
-            if y < scroll || y + 40.0 > scroll + md.area.h {
-                let y = y - md.area.h / 3.0;
-                self.glide_pane_to(ScrollTarget::Markdown, y);
-            }
-        }
-        self.request_redraw();
-    }
-
     /// 在切换显示方式之前调用：返回只看预览时预览顶部对应的原文行号（小数）。
     ///
     /// 切换为源代码或分栏后，文字滚动到该行（[`App::scroll_text_to`]）；不是只看预览或尚未
@@ -1383,21 +1154,21 @@ impl App {
         let old = doc.preview_mode();
         self.preview.markdown.followed = None;
         self.preview.markdown.editing = None;
+        self.preview.markdown.reading = None;
         if old == mode || !doc.preview_kind().is_some_and(PreviewKind::typeset) {
             return None;
         }
         if mode == PreviewMode::Preview {
             self.preview.markdown.align = Some(doc.id);
+            // 开始编辑之前预览不画选区：收为选区终点处的光标，输入不会替换看不见的文字。
+            if let Some(doc) = self.editor.active_mut() {
+                doc.collapse_selections();
+                doc.selection = winc_core::Selection::point(doc.selection.head);
+            }
             return None;
         }
-        let laid = self.preview.markdown.layout.as_ref()?;
-        (old == PreviewMode::Preview && self.preview.markdown.doc == Some(doc.id)).then(|| {
-            let (scroll, lines) = (self.preview.markdown.scroll(), &self.preview.markdown.lines);
-            match lines {
-                Some(map) => map.source_of(f64::from(laid.line_of_y(scroll, map.count))) as f32,
-                None => laid.line_of_y(scroll, doc.text().line_count()),
-            }
-        })
+        self.markdown_top_line()
+            .filter(|_| old == PreviewMode::Preview)
     }
 }
 
@@ -1415,7 +1186,7 @@ pub(super) fn preview_line(
 }
 
 /// 返回显示行 `row` 对应的原文行号（小数：自动换行折成多段的行按段数等分）。
-pub(super) fn text_line(doc: &winc_editor::Document, row: f64) -> f32 {
+pub(in crate::app) fn text_line(doc: &winc_editor::Document, row: f64) -> f32 {
     let row = row.max(0.0);
     let (line, part) = doc.line_and_part(row as usize);
     let rows = doc.rows_of(line).max(1) as f64;
